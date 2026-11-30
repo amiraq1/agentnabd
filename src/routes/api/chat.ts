@@ -5,12 +5,11 @@ import { createFileRoute } from "@tanstack/react-router";
  *
  * الواجهة ترسل حمولة خاصة بها (model/mode/tools/project/systemPrompt/messages)
  * لا تطابق صيغة OpenAI، فيترجم هذا المسار الطلب إلى استدعاء متوافق مع
- * OpenAI على GitHub Models ويعيد بث SSE كما هو إلى الواجهة.
+ * OpenAI على UnoRouter ويعيد بث SSE كما هو إلى الواجهة.
  *
- * المفتاح لا يعيش في الكود أبدًا: يُقرأ من متغير البيئة GITHUB_TOKEN
- * (في Vercel: Project Settings → Environment Variables) — رمز وصول شخصي
- * كلاسيكي من GitHub (بلا صلاحيات إضافية).
- * النماذج هنا من الطبقة المجانية في GitHub Models — بلا بطاقة وبلا شحن.
+ * المفتاح لا يعيش في الكود أبدًا: يُقرأ من متغير البيئة UNOROUTER_API_KEY
+ * (في Vercel: Project Settings → Environment Variables).
+ * كل النماذج هنا مجانية (لاحقة :free) — بلا بطاقة وبلا شحن.
  * عند حد الطلبات (429) أو عطل مزود (5xx) ينتقل المسار تلقائيًا إلى
  * النموذج المجاني التالي في السلسلة.
  *
@@ -21,37 +20,37 @@ import { createFileRoute } from "@tanstack/react-router";
  */
 
 const UPSTREAM =
-  process.env.GITHUB_MODELS_BASE_URL?.replace(/\/$/, "") ||
-  "https://models.github.ai/inference";
+  process.env.UNOROUTER_BASE_URL?.replace(/\/$/, "") ||
+  "https://api.unorouter.com/v1";
 const UPSTREAM_URL = `${UPSTREAM}/chat/completions`;
 
 /** مهلة محاولة واحدة قبل الانتقال إلى النموذج التالي (30 ثانية). */
 const ATTEMPT_TIMEOUT_MS = 30_000;
 
-/** معرّف نموذج الواجهة ← معرّف GitHub Models المجاني. */
+/** معرّف نموذج الواجهة ← معرّف UnoRouter المجاني. */
 const MODEL_MAP: Record<string, string> = {
-  auto: "openai/gpt-4o-mini",
-  anthropic: "deepseek/DeepSeek-R1",
-  google: "meta/Llama-3.3-70B-Instruct",
-  openai: "openai/gpt-4o",
-  openrouter: "openai/gpt-4o-mini",
-  local: "openai/gpt-4o-mini",
+  auto: "deepseek-v4.1-flash:free",
+  anthropic: "claude-haiku-5-5:free",
+  google: "gemini-3-flash:free",
+  openai: "gpt-4o:free",
+  openrouter: "deepseek-v4.1-flash:free",
+  local: "deepseek-v4.1-flash:free",
 };
 
 /** سلسلة التبديل عند حد الطلبات أو عطل مزود. */
 const FALLBACKS = [
-  "openai/gpt-4o-mini",
-  "deepseek/DeepSeek-V3-0324",
-  "meta/Llama-3.3-70B-Instruct",
-  "microsoft/Phi-4",
+  "deepseek-v4.1-flash:free",
+  "minimax-m3.1-flash:free",
+  "glm-5.3-flash:free",
+  "qwen3.8-max:free",
 ];
 
 const PLAIN = { "content-type": "text/plain; charset=utf-8" };
 
 const NO_KEY_AR =
-  "تعذّر الاتصال بالنموذج: مسار /api/chat غير مهيأ بعد — أضف GITHUB_TOKEN كمتغير بيئة في Vercel ثم أعد النشر.";
+  "تعذّر الاتصال بالنموذج: مسار /api/chat غير مهيأ بعد — أضف UNOROUTER_API_KEY كمتغير بيئة في Vercel ثم أعد النشر.";
 const BAD_KEY_AR =
-  "تعذّر الاتصال بالنموذج: رمز GitHub مرفوض — تحقق من GITHUB_TOKEN في Vercel.";
+  "تعذّر الاتصال بالنموذج: مفتاح UnoRouter مرفوض — تحقق من UNOROUTER_API_KEY في Vercel.";
 const FAILED_AR =
   "تعذّر الاتصال بالنموذج: كل النماذج المجانية مشغولة حاليًا — جرّب بعد دقيقة.";
 
@@ -99,7 +98,7 @@ export const Route = createFileRoute("/api/chat")({
   server: {
     handlers: {
       POST: async ({ request }) => {
-        const apiKey = process.env.GITHUB_TOKEN?.trim();
+        const apiKey = process.env.UNOROUTER_API_KEY?.trim();
         if (!apiKey) {
           return new Response(NO_KEY_AR, { status: 200, headers: PLAIN });
         }
