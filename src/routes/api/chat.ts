@@ -1,22 +1,23 @@
 import { createFileRoute } from "@tanstack/react-router";
+import {
+  ChatPayloadSchema,
+  MAX_BODY_BYTES,
+  MAX_OUTPUT_TOKENS,
+  buildUpstreamMessages,
+  createSlidingWindowRateLimiter,
+  extractClientIp,
+  isAuthorizedAccess,
+  isJsonContentType,
+  isSameOriginRequest,
+  readBoundedJson,
+} from "@/lib/nabd/chat.server";
 
 /**
- * POST /api/chat — الباكند الخاص بواجهة Nabd Agent.
+ * POST /api/chat — الباكند المحصّن لواجهة Nabd Agent.
  *
- * الواجهة ترسل حمولة خاصة بها (model/mode/tools/project/systemPrompt/messages)
- * لا تطابق صيغة OpenAI، فيترجم هذا المسار الطلب إلى استدعاء متوافق مع
- * OpenAI على UnoRouter ويعيد بث SSE كما هو إلى الواجهة.
- *
- * المفتاح لا يعيش في الكود أبدًا: يُقرأ من متغير البيئة UNOROUTER_API_KEY
- * (في Vercel: Project Settings → Environment Variables).
- * كل النماذج هنا مجانية (لاحقة :free) — بلا بطاقة وبلا شحن.
- * عند حد الطلبات (429) أو عطل مزود (5xx) ينتقل المسار تلقائيًا إلى
- * النموذج المجاني التالي في السلسلة.
- *
- * ملاحظة إصدار: في @tanstack/react-start ‏1.168 لا يوجد
- * createAPIFileRoute — مسارات الخادم تُبنى بـ createFileRoute مع
- * server.handlers (انظر node_modules/@tanstack/start-client-core/
- * skills/start-core/server-routes/SKILL.md).
+ * يتحقق من نفس الأصل، ونوع المحتوى JSON، وحد المعدل، ومخطط Zod الصارم،
+ * ويُبقي تعليمات النظام حصرية للخادم مع تمرير تفضيلات المستخدم والمرفقات
+ * داخل وسوم مفصولة في رسالة مستخدم، مع التبديل عبر سلسلة النماذج عند الفشل.
  */
 
 const UPSTREAM =
@@ -24,10 +25,9 @@ const UPSTREAM =
   "https://api.unorouter.com/v1";
 const UPSTREAM_URL = `${UPSTREAM}/chat/completions`;
 
-/** مهلة محاولة واحدة قبل الانتقال إلى النموذج التالي (30 ثانية). */
-const ATTEMPT_TIMEOUT_MS = 30_000;
+const ATTEMPT_TIMEOUT_MS = 20_000;
+const TOTAL_TIMEOUT_MS = 60_000;
 
-/** معرّف نموذج الواجهة ← معرّف UnoRouter المجاني. */
 const MODEL_MAP: Record<string, string> = {
   auto: "gemini-3-flash:free",
   anthropic: "claude-haiku-5-5:free",
@@ -38,10 +38,8 @@ const MODEL_MAP: Record<string, string> = {
 };
 
 /**
- * سلسلة التبديل عند أي فشل — بما فيه 401/403. ثبت حيًا 2026-11-30
- * أن بعض النماذج المجانية ترفض المفتاح نفسه (deepseek-v4.1-flash
- * وgpt-4o يرجّعان 401) بينما غيرها يقبله (gemini-3-flash وclaude-haiku-5-5
- * يبثّان بنجاح)، فالتبديل لا يتوقف عند خطأ المصادقة.
+ * سلسلة التبديل عند أي فشل — بما فيه 401/403 لكل نموذج على حدة (بعض النماذج
+ * المجانية ترفض المفتاح بينما تقبله نماذج أخرى مثل gemini-3-flash وclaude-haiku-5-5).
  */
 const FALLBACKS = [
   "gemini-3-flash:free",
@@ -53,118 +51,93 @@ const FALLBACKS = [
 
 const PLAIN = { "content-type": "text/plain; charset=utf-8" };
 
-const NO_KEY_AR =
-  "تعذّر الاتصال بالنموذج: مسار /api/chat غير مهيأ بعد — أضف UNOROUTER_API_KEY كمتغير بيئة في Vercel ثم أعد النشر.";
-const BAD_KEY_AR =
-  "تعذّر الاتصال بالنموذج: مفتاح UnoRouter مرفوض — تحقق من UNOROUTER_API_KEY في Vercel.";
-const FAILED_AR =
-  "تعذّر الاتصال بالنموذج: كل النماذج المجانية مشغولة حاليًا — جرّب بعد دقيقة.";
-
-interface ChatMessage {
-  role: "system" | "user" | "assistant";
-  content: string;
-}
-
-interface AppPayload {
-  model?: unknown;
-  systemPrompt?: unknown;
-  temperature?: unknown;
-  messages?: unknown;
-  attachmentContext?: unknown;
-}
-
-function asMessages(value: unknown): ChatMessage[] {
-  if (!Array.isArray(value)) return [];
-  const out: ChatMessage[] = [];
-  for (const item of value) {
-    if (!item || typeof item !== "object") continue;
-    const { role, content } = item as { role?: unknown; content?: unknown };
-    if (typeof content !== "string" || !content) continue;
-    if (role === "user" || role === "assistant" || role === "system") {
-      out.push({ role, content });
-    }
-  }
-  return out;
-}
-
-function asAttachmentContext(value: unknown): { name: string; content: string }[] {
-  if (!Array.isArray(value)) return [];
-  const out: { name: string; content: string }[] = [];
-  for (const item of value) {
-    if (!item || typeof item !== "object") continue;
-    const { name, content } = item as { name?: unknown; content?: unknown };
-    if (typeof name === "string" && typeof content === "string" && content) {
-      out.push({ name, content });
-    }
-  }
-  return out;
-}
+const rateLimiter = createSlidingWindowRateLimiter();
 
 export const Route = createFileRoute("/api/chat")({
   server: {
     handlers: {
       POST: async ({ request }) => {
+        if (!isSameOriginRequest(request)) {
+          return new Response("تم رفض الطلب: غير مسموح بالطلبات عبر النطاقات.", {
+            status: 403,
+            headers: PLAIN,
+          });
+        }
+
+        if (!isJsonContentType(request)) {
+          return new Response("نوع المحتوى غير مدعوم: يجب إرسال application/json.", {
+            status: 415,
+            headers: PLAIN,
+          });
+        }
+
+        const clientIp = extractClientIp(request);
+        const limit = rateLimiter.check(clientIp);
+        if (!limit.allowed) {
+          return new Response("تم تجاوز حد الطلبات المسموح — حاول بعد قليل.", {
+            status: 429,
+            headers: {
+              ...PLAIN,
+              "retry-after": String(limit.retryAfterSec),
+            },
+          });
+        }
+
+        if (!isAuthorizedAccess(request, process.env.NABD_ACCESS_TOKEN)) {
+          return new Response("غير مصرح: رمز الوصول مفقود أو غير صالح.", {
+            status: 401,
+            headers: { ...PLAIN, "www-authenticate": "Bearer" },
+          });
+        }
+
         const apiKey = process.env.UNOROUTER_API_KEY?.trim();
         if (!apiKey) {
-          return new Response(NO_KEY_AR, { status: 200, headers: PLAIN });
+          console.error("[chat] Missing upstream API key configuration");
+          return new Response("تعذّر الاتصال بالنموذج: خدمة المحادثة غير مهيأة حالياً.", {
+            status: 503,
+            headers: PLAIN,
+          });
         }
 
-        let payload: AppPayload;
-        try {
-          payload = (await request.json()) as AppPayload;
-        } catch {
-          return new Response("تعذّر قراءة الطلب: JSON غير صالح.", {
+        const parsedBody = await readBoundedJson(request, MAX_BODY_BYTES);
+        if (!parsedBody.ok) {
+          const message =
+            parsedBody.reason === "too_large"
+              ? "حجم الطلب يتجاوز الحد المسموح."
+              : "تعذّر قراءة الطلب: JSON غير صالح.";
+          return new Response(message, { status: 400, headers: PLAIN });
+        }
+
+        const validated = ChatPayloadSchema.safeParse(parsedBody.data);
+        if (!validated.success) {
+          return new Response("بيانات الطلب غير صالحة أو تتجاوز الحدود المسموحة.", {
             status: 400,
             headers: PLAIN,
           });
         }
 
-        const history = asMessages(payload.messages).filter((m) => m.role !== "system");
-        if (!history.some((m) => m.role === "user")) {
-          return new Response("لا توجد رسالة مستخدم في الطلب.", {
-            status: 400,
-            headers: PLAIN,
-          });
-        }
-
-        const systemParts: string[] = [];
-        if (typeof payload.systemPrompt === "string" && payload.systemPrompt.trim()) {
-          systemParts.push(payload.systemPrompt.trim());
-        }
-        const attachments = asAttachmentContext(payload.attachmentContext);
-        if (attachments.length > 0) {
-          systemParts.push(
-            `سياق المرفقات:\n${attachments
-              .map((a) => `--- ${a.name} ---\n${a.content}`)
-              .join("\n")}`,
-          );
-        }
-
-        const messages: ChatMessage[] = [
-          ...(systemParts.length > 0
-            ? [{ role: "system" as const, content: systemParts.join("\n\n") }]
-            : []),
-          ...history,
-        ];
-
-        const temperature =
-          typeof payload.temperature === "number" && Number.isFinite(payload.temperature)
-            ? Math.min(2, Math.max(0, payload.temperature))
-            : 0.4;
-
-        const preferred =
-          MODEL_MAP[typeof payload.model === "string" ? payload.model : ""] ??
-          MODEL_MAP.auto;
+        const messages = buildUpstreamMessages(validated.data);
+        const temperature = validated.data.temperature ?? 0.4;
+        const preferred = MODEL_MAP[validated.data.model ?? ""] ?? MODEL_MAP.auto;
         const chain = [...new Set([preferred, ...FALLBACKS])];
 
+        const totalDeadline = AbortSignal.timeout(TOTAL_TIMEOUT_MS);
         let lastStatus = 0;
+
         for (const model of chain) {
-          // مهلة مستقلة لكل محاولة + إلغاء العميل: انتهاء المهلة يعامل
-          // كفشل محاولة (ننتقل للنموذج التالي)، أما إلغاء العميل فيوقف كل شيء.
+          if (request.signal.aborted) {
+            return new Response("", { status: 499, headers: PLAIN });
+          }
+          if (totalDeadline.aborted) {
+            break;
+          }
+
           const attemptSignal = AbortSignal.any([
             request.signal,
+            totalDeadline,
             AbortSignal.timeout(ATTEMPT_TIMEOUT_MS),
           ]);
+
           let upstream: Response;
           try {
             upstream = await fetch(UPSTREAM_URL, {
@@ -174,19 +147,28 @@ export const Route = createFileRoute("/api/chat")({
                 authorization: `Bearer ${apiKey}`,
                 accept: "text/event-stream",
               },
-              body: JSON.stringify({ model, messages, temperature, stream: true }),
+              body: JSON.stringify({
+                model,
+                messages,
+                temperature,
+                max_tokens: MAX_OUTPUT_TOKENS,
+                stream: true,
+              }),
               signal: attemptSignal,
             });
-          } catch {
+          } catch (err) {
             if (request.signal.aborted) {
               return new Response("", { status: 499, headers: PLAIN });
             }
-            // مهلة أو عطل شبكة: جرّب النموذج التالي.
+            console.error("[chat] Upstream attempt failed", {
+              model,
+              timedOut: totalDeadline.aborted,
+              error: err instanceof Error ? err.message : String(err),
+            });
             continue;
           }
 
           if (upstream.ok && upstream.body) {
-            // تمرير بث SSE كما هو — الواجهة تفكّ إطارات OpenAI بنفسها.
             return new Response(upstream.body, {
               status: 200,
               headers: {
@@ -198,23 +180,30 @@ export const Route = createFileRoute("/api/chat")({
           }
 
           lastStatus = upstream.status;
-          // لا نرجع فورًا عند 401/403: بعض النماذج المجانية ترفض المفتاح
-          // بينما غيرها يقبله (ثبت حيًا 2026-11-30 أن deepseek-v4.1-flash
-          // وgpt-4o يرجّعان 401 بينما gemini-3-flash وclaude-haiku-5-5
-          // يبثّان بنجاح)، فنجرّب النموذج التالي في السلسلة.
-          console.warn("[api/chat] upstream", upstream.status, "model", model);
           try {
             await upstream.text();
           } catch {
-            // تجاهل — سننتقل إلى النموذج التالي.
+            // Ignore body read error while handling upstream failure.
           }
+
+          console.error("[chat] Upstream attempt returned error status", {
+            model,
+            status: upstream.status,
+          });
         }
 
+        console.error("[chat] Exhausted upstream fallback chain", {
+          lastStatus,
+          totalTimedOut: totalDeadline.aborted,
+        });
         if (lastStatus === 401 || lastStatus === 403) {
-          return new Response(BAD_KEY_AR, { status: 200, headers: PLAIN });
+          return new Response("تعذّر الاتصال بالنموذج: تعذّر التحقق مع مزوّد الخدمة.", {
+            status: 502,
+            headers: PLAIN,
+          });
         }
-        return new Response(`${FAILED_AR} (آخر حالة HTTP: ${lastStatus})`, {
-          status: 200,
+        return new Response("تعذّر الاتصال بالنموذج حالياً — جرّب بعد قليل.", {
+          status: 503,
           headers: PLAIN,
         });
       },
