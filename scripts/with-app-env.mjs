@@ -20,7 +20,7 @@
  * `process.env`, which is why the merge has to happen before Vite starts.
  */
 import { spawn } from "node:child_process";
-import { readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { constants as osConstants } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -104,14 +104,51 @@ export function isMainModule(moduleUrl) {
   }
 }
 
+/**
+ * Resolve local workspace CLI binaries directly through Node when available so
+ * `vite` works reliably on Windows without relying on `.cmd` PATH resolution.
+ */
+export function resolveWrappedCommand(
+  command,
+  args,
+  root = projectRoot(),
+  options = {},
+) {
+  const exists = options.exists ?? existsSync;
+  const platform = options.platform ?? process.platform;
+  const execPath = options.execPath ?? process.execPath;
+
+  if (command === "vite") {
+    const viteBin = join(root, "node_modules", "vite", "bin", "vite.js");
+    if (exists(viteBin)) {
+      return { executable: execPath, args: [viteBin, ...args], shell: false };
+    }
+  }
+
+  if (platform === "win32" && !command.includes("/") && !command.includes("\\")) {
+    const cmdShim = join(root, "node_modules", ".bin", `${command}.cmd`);
+    if (exists(cmdShim)) {
+      return { executable: cmdShim, args, shell: true };
+    }
+  }
+
+  return { executable: command, args, shell: false };
+}
+
 function main(argv) {
   const [command, ...args] = argv;
   if (!command) {
     console.error("usage: node scripts/with-app-env.mjs <command> [args…]");
     process.exit(2);
   }
-  const env = mergeAppEnv(readAppEnv(projectRoot()), process.env);
-  const child = spawn(command, args, { stdio: "inherit", env });
+  const root = projectRoot();
+  const env = mergeAppEnv(readAppEnv(root), process.env);
+  const resolved = resolveWrappedCommand(command, args, root);
+  const child = spawn(resolved.executable, resolved.args, {
+    stdio: "inherit",
+    env,
+    shell: resolved.shell,
+  });
   // The dev server is long-running and is stopped by signalling this wrapper.
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
     process.on(signal, () => child.kill(signal));

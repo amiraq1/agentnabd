@@ -11,6 +11,7 @@ import {
   parseAppEnv,
   projectRoot,
   readAppEnv,
+  resolveWrappedCommand,
 } from "./with-app-env.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -125,4 +126,19 @@ test("the CLI still runs when invoked through a symlinked path", async () => {
     PRINT_FLAG,
   ]);
   assert.equal(stdout, "false");
+});
+
+test("resolves vite through Node directly when vite.js exists", () => {
+  const fakeRoot = join(tmpdir(), "fake-root");
+  const viteBin = join(fakeRoot, "node_modules", "vite", "bin", "vite.js");
+  const resolved = resolveWrappedCommand("vite", ["build"], fakeRoot, {
+    exists: (p) => p === viteBin,
+    platform: "win32",
+    execPath: "C:\\node.exe",
+  });
+  assert.deepEqual(resolved, {
+    executable: "C:\\node.exe",
+    args: [viteBin, "build"],
+    shell: false,
+  });
 });
