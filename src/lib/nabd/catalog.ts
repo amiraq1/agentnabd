@@ -9,9 +9,13 @@ export type InspectorTab = "trace" | "terminal" | "context";
 export type StreamSpeed = "fast" | "normal" | "instant";
 export type Tone = "teal" | "amber" | "ink";
 
+export type ToolImplementationStatus = "implemented" | "partially_implemented" | "not_implemented";
+
 export interface ModelInfo {
   id: string;
   name: string;
+  provider: string;
+  upstreamModel: string;
   tag: string;
   tone: Tone;
   desc: string;
@@ -22,6 +26,8 @@ export interface ToolInfo {
   name: string;
   desc: string;
   policy: Policy;
+  implementationStatus?: ToolImplementationStatus;
+  availabilityNote?: string;
 }
 
 export interface Project {
@@ -60,6 +66,12 @@ export interface ApprovalGate {
   tool: string;
   reason: string;
   command: string;
+  approvalId?: string;
+  requestId?: string;
+  toolCallId?: string;
+  argsHash?: string;
+  expiresAt?: number;
+  validatedArgs?: Record<string, unknown>;
 }
 
 export interface AgentPlan {
@@ -76,6 +88,12 @@ export interface ChatMessage {
   time: string;
   streaming?: boolean;
   error?: boolean;
+  incomplete?: boolean;
+  provider?: string;
+  actualModel?: string;
+  fallbackFrom?: string;
+  fallbackReason?: string;
+  requestId?: string;
   attachments?: string[];
   feedback?: "up" | null;
   agentPlan?: AgentPlan;
@@ -101,7 +119,7 @@ export interface Settings {
 }
 
 export interface DialogState {
-  type: "tools" | "settings" | "project" | "preview" | "command";
+  type: "tools" | "settings" | "project" | "preview" | "command" | "auth";
   fileId?: string;
 }
 
@@ -119,84 +137,108 @@ const TEXT_LIKE =
 export const MODELS: ModelInfo[] = [
   {
     id: "auto",
-    name: "التوجيه التلقائي",
-    tag: "ذكي",
+    name: "التوجيه التلقائي (UnoRouter)",
+    provider: "unorouter",
+    upstreamModel: "gemini-3-flash:free",
+    tag: "تلقائي",
     tone: "teal",
-    desc: "يختار النموذج الأنسب حسب تعقيد المهمة",
+    desc: "يبدأ بـ gemini-3-flash:free عبر UnoRouter مع إظهار أي تبديل عند التعذر",
   },
   {
     id: "anthropic",
-    name: "Claude 3.7 Sonnet",
+    name: "Claude Haiku 5.5 (UnoRouter)",
+    provider: "unorouter",
+    upstreamModel: "claude-haiku-5-5:free",
     tag: "برمجة",
     tone: "amber",
-    desc: "تحليل الشيفرة وتدقيق البنية المعمارية",
+    desc: "النموذج الفعلي: claude-haiku-5-5:free عبر مزوّد UnoRouter",
   },
   {
     id: "google",
-    name: "Gemini 2.5 Pro",
-    tag: "سياق طويل",
+    name: "Gemini 3 Flash (UnoRouter)",
+    provider: "unorouter",
+    upstreamModel: "gemini-3-flash:free",
+    tag: "سريع",
     tone: "teal",
-    desc: "ملفات كبيرة وبحث متعدد المصادر",
+    desc: "النموذج الفعلي: gemini-3-flash:free عبر مزوّد UnoRouter",
   },
   {
     id: "openai",
-    name: "GPT-4o / o3",
+    name: "GPT-4o Free (UnoRouter)",
+    provider: "unorouter",
+    upstreamModel: "gpt-4o:free",
     tag: "متوازن",
     tone: "ink",
-    desc: "استدلال منظم وإجابات مباشرة",
+    desc: "النموذج الفعلي: gpt-4o:free عبر مزوّد UnoRouter",
   },
   {
     id: "openrouter",
-    name: "OpenRouter",
-    tag: "متعدد",
+    name: "مسار UnoRouter الافتراضي",
+    provider: "unorouter",
+    upstreamModel: "gemini-3-flash:free",
+    tag: "سحابي",
     tone: "ink",
-    desc: "وصول موحّد لنماذج مفتوحة وتجارية",
+    desc: "يستخدم gemini-3-flash:free عبر UnoRouter (ليس اتصالاً مباشراً بـ OpenRouter)",
   },
   {
     id: "local",
-    name: "نموذج محلي",
+    name: "نموذج محلي (معزول)",
+    provider: "local",
+    upstreamModel: "LOCAL_LLM_MODEL",
     tag: "خصوصية",
     tone: "teal",
-    desc: "تشغيل داخل الشبكة بدون خروج البيانات",
+    desc: "يتصل فقط بـ LOCAL_LLM_BASE_URL داخل شبكتك دون إرسال بيانات للسحابة أو fallback سحابي",
   },
 ];
 
 export const DEFAULT_TOOLS: ToolInfo[] = [
   {
-    id: "web",
-    name: "البحث في الويب",
-    desc: "توثيق حديث ومصادر عامة",
-    policy: "auto",
-  },
-  {
-    id: "browser",
-    name: "المتصفح الآمن",
-    desc: "فتح الصفحات ضمن قائمة نطاقات مسموحة",
-    policy: "ask",
-  },
-  {
     id: "files",
     name: "ملفات مساحة العمل",
-    desc: "قراءة المرفقات وكتابة المخرجات",
+    desc: "قراءة وبحث في مرفقات الجلسة وملفات المصدر المصرّح بها (بدون كتابة على القرص)",
     policy: "auto",
+    implementationStatus: "partially_implemented",
+    availabilityNote: "متاحة جزئياً: قراءة وبحث آمن في المرفقات والملفات المصرّح بها فقط",
   },
   {
-    id: "terminal",
-    name: "الطرفية المعزولة",
-    desc: "أوامر البناء والاختبار داخل بيئة مقيدة",
+    id: "web",
+    name: "الويب والتوثيق العام",
+    desc: "جلب روابط HTTPS العامة الآمنة (مع حماية SSRF) والبحث عند ضبط مزوّد بحث",
     policy: "ask",
-  },
-  {
-    id: "mcp",
-    name: "خوادم MCP",
-    desc: "أدوات وقواعد بيانات خارجية",
-    policy: "off",
+    implementationStatus: "partially_implemented",
+    availabilityNote: "متاحة جزئياً: جلب روابط HTTPS العامة؛ البحث يتطلب TAVILY_API_KEY",
   },
   {
     id: "github",
     name: "تكامل GitHub",
-    desc: "قراءة المستودعات ومراجعة طلبات الدمج",
-    policy: "auto",
+    desc: "قراءة بيانات المستودعات والمشكلات والملفات العامة (قراءة فقط)",
+    policy: "ask",
+    implementationStatus: "partially_implemented",
+    availabilityNote: "متاحة جزئياً: قراءة عامة فقط عبر GitHub API (بدون تعديل أو دمج)",
+  },
+  {
+    id: "terminal",
+    name: "الطرفية المعزولة",
+    desc: "تنفيذ أوامر النظام — غير متاحة لعدم وجود حاوية عزل حقيقية",
+    policy: "off",
+    implementationStatus: "not_implemented",
+    availabilityNote: "غير منفّذة حالياً: تتطلب بيئة عزل حقيقية على الخادم",
+  },
+  {
+    id: "browser",
+    name: "المتصفح الآمن",
+    desc: "تصفح تفاعلي — غير متاح في هذه البيئة",
+    policy: "off",
+    implementationStatus: "not_implemented",
+    availabilityNote: "غير منفّذة حالياً: لا يوجد متصفح معزول مهيأ",
+  },
+  {
+    id: "mcp",
+    name: "خوادم MCP",
+    desc: "بروتوكول MCP — لا توجد خوادم متصلة حالياً",
+    policy: "off",
+    implementationStatus: "not_implemented",
+    availabilityNote: "غير منفّذة حالياً: لا توجد خوادم MCP مربوطة",
   },
 ];
 
@@ -495,7 +537,22 @@ export function formatStamp(ts: number): string {
 }
 
 export function enabledTools(tools: ToolInfo[]): ToolInfo[] {
-  return tools.filter((t) => t.policy !== "off");
+  return tools.filter((t) => t.policy !== "off" && t.implementationStatus !== "not_implemented");
+}
+
+export function reconcileTools(persisted: ToolInfo[] | undefined): ToolInfo[] {
+  const byId = new Map((persisted ?? []).map((t) => [t.id, t]));
+  return DEFAULT_TOOLS.map((def) => {
+    const saved = byId.get(def.id);
+    if (def.implementationStatus === "not_implemented") {
+      return { ...def, policy: "off" };
+    }
+    const policy: Policy =
+      saved?.policy === "auto" || saved?.policy === "ask" || saved?.policy === "off"
+        ? saved.policy
+        : def.policy;
+    return { ...def, policy };
+  });
 }
 
 export async function readFileSafely(file: File): Promise<string> {
@@ -594,91 +651,6 @@ export function reconcileConversations(list: Conversation[] | undefined): Conver
       return next;
     }),
   }));
-}
-
-export function buildSimulatedReply(input: {
-  prompt: string;
-  agent: boolean;
-  modelName: string;
-  projectName: string | null;
-  toolIds: string[];
-  web: boolean;
-  files: { name: string; content: string }[];
-}): string {
-  const { prompt, agent, modelName, projectName, toolIds, web, files } = input;
-  const lower = prompt.toLowerCase();
-  if (prompt.includes("/api/chat") || lower.includes("sse") || lower.includes("go")) {
-    return [
-      "### معالج Go لبث SSE",
-      "",
-      "> يتوافق هذا الشكل مع قارئ `text/event-stream` ومهلة الخمول وإلغاء السياق.",
-      "",
-      "```go",
-      "func ChatHandler(w http.ResponseWriter, r *http.Request) {",
-      '\tw.Header().Set("Content-Type", "text/event-stream; charset=utf-8")',
-      '\tw.Header().Set("Cache-Control", "no-cache")',
-      '\tw.Header().Set("X-Accel-Buffering", "no")',
-      "\tflusher, ok := w.(http.Flusher)",
-      "\tif !ok { return }",
-      "\tselect {",
-      "\tcase <-r.Context().Done():",
-      "\t\treturn",
-      "\tdefault:",
-      '\t\tfmt.Fprintf(w, "data: %s\\n\\n", "مرحباً من خادم Nabd")',
-      "\t\tflusher.Flush()",
-      "\t}",
-      '\tfmt.Fprint(w, "data: [DONE]\\n\\n")',
-      "\tflusher.Flush()",
-      "}",
-      "```",
-      "",
-      `- **النموذج:** ${modelName}`,
-      `- **المشروع:** ${projectName ?? "عام"}`,
-      `- **الأدوات:** \`${toolIds.join(", ") || "لا يوجد"}\``,
-    ].join("\n");
-  }
-
-  if (prompt.includes("MCP") || prompt.includes("مقارنة") || web) {
-    return [
-      "### اتصال مباشر مقابل MCP",
-      "",
-      "| المعيار | API مباشر | بروتوكول MCP |",
-      "| --- | --- | --- |",
-      "| التوسع | مخصص لكل أداة | خوادم بأدوات قياسية |",
-      "| الصلاحيات | داخل كود الخادم | سياسة معزولة لكل أداة |",
-      "| الإطلاق | أسرع للمشروع الصغير | أنسب للوكيل متعدد الأدوات |",
-      "",
-      "---",
-      "",
-      "1. صدّر المحادثة من زر التنزيل في الشريط العلوي.",
-      "2. عدّل سياسة كل أداة من «الأدوات والصلاحيات».",
-    ].join("\n");
-  }
-
-  if (files.length) {
-    const excerpt = files[0]!.content.split("\n").slice(0, 8).join("\n");
-    return [
-      "### قراءة الملفات",
-      "",
-      `دخلت **${files.length}** ملفات إلى سياق الجلسة: ${files.map((f) => f.name).join("، ")}.`,
-      "",
-      "- [x] قُرئ النص داخل المتصفح دون رفعه إلى خادم المعاينة.",
-      "- [ ] الربط الفعلي يتم عند ضبط نقطة `/api/chat`.",
-      "",
-      "```text",
-      excerpt || "(لا يوجد نص مقروء)",
-      "```",
-    ].join("\n");
-  }
-
-  const brief = prompt.length > 110 ? `${prompt.slice(0, 110)}…` : prompt;
-  return [
-    `استُلم الطلب في وضع **${agent ? "الوكيل" : "المحادثة"}** عبر **${modelName}**.`,
-    "",
-    `- **الملخص:** ${brief || "بدون نص"}`,
-    `- **الأدوات النشطة:** ${toolIds.length} (${web ? "البحث مفعّل" : "البحث متوقف"})`,
-    "- **للربط:** ضع مسار `/api/chat` أو عنوان HTTPS في الإعدادات. المعاينة تبث الرد محلياً عند ترك العنوان فارغاً.",
-  ].join("\n");
 }
 
 export async function copyText(text: string): Promise<boolean> {

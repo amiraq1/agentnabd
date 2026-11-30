@@ -11,6 +11,9 @@
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
 import { Route as ApiChatRouteImport } from './routes/api/chat'
+import { Route as ApiAgentApproveRouteImport } from './routes/api/agent/approve'
+import { Route as ApiNabdSessionRouteImport } from './routes/api/nabd/session'
+import { Route as ApiNabdToolsRouteImport } from './routes/api/nabd/tools'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
@@ -22,31 +25,74 @@ const ApiChatRoute = ApiChatRouteImport.update({
   path: '/api/chat',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiAgentApproveRoute = ApiAgentApproveRouteImport.update({
+  id: '/api/agent/approve',
+  path: '/api/agent/approve',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiNabdSessionRoute = ApiNabdSessionRouteImport.update({
+  id: '/api/nabd/session',
+  path: '/api/nabd/session',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiNabdToolsRoute = ApiNabdToolsRouteImport.update({
+  id: '/api/nabd/tools',
+  path: '/api/nabd/tools',
+  getParentRoute: () => rootRouteImport,
+} as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/api/chat': typeof ApiChatRoute
+  '/api/agent/approve': typeof ApiAgentApproveRoute
+  '/api/nabd/session': typeof ApiNabdSessionRoute
+  '/api/nabd/tools': typeof ApiNabdToolsRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/api/chat': typeof ApiChatRoute
+  '/api/agent/approve': typeof ApiAgentApproveRoute
+  '/api/nabd/session': typeof ApiNabdSessionRoute
+  '/api/nabd/tools': typeof ApiNabdToolsRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
   '/api/chat': typeof ApiChatRoute
+  '/api/agent/approve': typeof ApiAgentApproveRoute
+  '/api/nabd/session': typeof ApiNabdSessionRoute
+  '/api/nabd/tools': typeof ApiNabdToolsRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
-  fullPaths: '/' | '/api/chat'
+  fullPaths:
+    | '/'
+    | '/api/chat'
+    | '/api/agent/approve'
+    | '/api/nabd/session'
+    | '/api/nabd/tools'
   fileRoutesByTo: FileRoutesByTo
-  to: '/' | '/api/chat'
-  id: '__root__' | '/' | '/api/chat'
+  to:
+    | '/'
+    | '/api/chat'
+    | '/api/agent/approve'
+    | '/api/nabd/session'
+    | '/api/nabd/tools'
+  id:
+    | '__root__'
+    | '/'
+    | '/api/chat'
+    | '/api/agent/approve'
+    | '/api/nabd/session'
+    | '/api/nabd/tools'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
   ApiChatRoute: typeof ApiChatRoute
+  ApiAgentApproveRoute: typeof ApiAgentApproveRoute
+  ApiNabdSessionRoute: typeof ApiNabdSessionRoute
+  ApiNabdToolsRoute: typeof ApiNabdToolsRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -65,12 +111,36 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiChatRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/agent/approve': {
+      id: '/api/agent/approve'
+      path: '/api/agent/approve'
+      fullPath: '/api/agent/approve'
+      preLoaderRoute: typeof ApiAgentApproveRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/nabd/session': {
+      id: '/api/nabd/session'
+      path: '/api/nabd/session'
+      fullPath: '/api/nabd/session'
+      preLoaderRoute: typeof ApiNabdSessionRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/nabd/tools': {
+      id: '/api/nabd/tools'
+      path: '/api/nabd/tools'
+      fullPath: '/api/nabd/tools'
+      preLoaderRoute: typeof ApiNabdToolsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
   }
 }
 
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   ApiChatRoute: ApiChatRoute,
+  ApiAgentApproveRoute: ApiAgentApproveRoute,
+  ApiNabdSessionRoute: ApiNabdSessionRoute,
+  ApiNabdToolsRoute: ApiNabdToolsRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

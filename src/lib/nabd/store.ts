@@ -8,20 +8,18 @@ import {
   SEED_FILES,
   SEED_PROJECTS,
   STORAGE_NAME,
-  buildSimulatedReply,
   enabledTools,
   modelById,
   normalizeEndpoint,
   nowTime,
   reconcileConversations,
-  type AgentPlan,
+  reconcileTools,
   type ChatMessage,
   type Conversation,
   type DialogState,
   type InspectorTab,
   type Mode,
   type NavKey,
-  type PlanStep,
   type Policy,
   type Project,
   type Settings,
@@ -29,7 +27,13 @@ import {
   type ToolInfo,
   type WorkspaceFile,
 } from "@/lib/nabd/catalog";
-import { streamEndpoint } from "@/lib/nabd/stream";
+import { NabdStreamError, streamSseEvents, type SseEvent } from "@/lib/nabd/stream";
+import { budgetChatContext } from "@/lib/nabd/context";
+import {
+  MAX_PROJECT_DESC_CHARS,
+  MAX_PROJECT_NAME_CHARS,
+  MAX_SYSTEM_PROMPT_CHARS,
+} from "@/lib/nabd/limits";
 
 export interface NabdState {
   theme: ThemeMode;
@@ -53,6 +57,16 @@ export interface NabdState {
   toast: string | null;
   dialog: DialogState | null;
   composerEpoch: number;
+  authStatus: {
+    checked: boolean;
+    authenticated: boolean;
+    authRequired: boolean;
+    authConfigured: boolean;
+    mode: string;
+  };
+  refreshAuthStatus: () => Promise<void>;
+  signInWithToken: (token: string) => Promise<{ ok: true } | { ok: false; error: string }>;
+  signOutSession: () => Promise<void>;
   setTheme: (theme: ThemeMode) => void;
   toggleTheme: () => void;
   setNav: (nav: NavKey) => void;
@@ -82,7 +96,7 @@ export interface NabdState {
   setFeedback: (convId: string, msgId: string) => void;
   sendMessage: (text: string) => Promise<void>;
   stop: () => void;
-  resolveApproval: (convId: string, msgId: string, approved: boolean) => void;
+  resolveApproval: (convId: string, msgId: string, approved: boolean) => Promise<void>;
   regenerate: (convId: string, msgId: string) => void;
 }
 
@@ -120,44 +134,19 @@ function baseData() {
     toast: null as string | null,
     dialog: null as DialogState | null,
     composerEpoch: 0,
+    authStatus: {
+      checked: false,
+      authenticated: false,
+      authRequired: true,
+      authConfigured: false,
+      mode: "unconfigured",
+    },
   };
 }
 
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
 let controller: AbortController | null = null;
-const timers = new Set<ReturnType<typeof setTimeout>>();
 let quotaWarned = false;
-
-function later(fn: () => void, ms: number) {
-  const id = setTimeout(() => {
-    timers.delete(id);
-    fn();
-  }, ms);
-  timers.add(id);
-}
-
-function clearPendingTimers() {
-  timers.forEach((id) => clearTimeout(id));
-  timers.clear();
-}
-
-function sleep(ms: number, signal: AbortSignal) {
-  return new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      signal.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(new DOMException("Aborted", "AbortError"));
-    };
-    if (signal.aborted) {
-      onAbort();
-      return;
-    }
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
-}
 
 function isAbort(err: unknown) {
   return err instanceof DOMException && err.name === "AbortError";
@@ -178,58 +167,42 @@ function patchMessage(conv: Conversation, msgId: string, recipe: (msg: ChatMessa
   };
 }
 
-async function* streamResponse(
+async function* streamChatEvents(
   conv: Conversation,
-  promptText: string,
   attachments: WorkspaceFile[],
   signal: AbortSignal,
-) {
+): AsyncGenerator<SseEvent> {
   const state = useNabd.getState();
   const endpoint = state.settings.endpoint.trim();
-  if (endpoint) {
-    const project = state.projects.find((item) => item.id === state.activeProjectId);
-    const payload = {
-      model: state.selectedModel,
-      mode: state.mode,
-      web: state.webEnabled,
-      tools: enabledTools(state.tools).map((tool) => tool.id),
-      project: project?.name ?? null,
-      systemPrompt: project?.prompt || state.settings.systemPrompt,
-      temperature: state.settings.temperature,
-      attachments: attachments.map((file) => file.name),
-      attachmentContext: attachments.map((file) => ({
-        name: file.name,
-        content: file.content.slice(0, 8000),
-      })),
-      messages: conv.messages
-        .filter((msg) => !msg.streaming && msg.text)
-        .map((msg) => ({ role: msg.role, content: msg.text })),
-    };
-    yield* streamEndpoint({ endpoint, payload, signal });
-    return;
+  if (!endpoint) {
+    throw new NabdStreamError(
+      "لم يتم تحديد نقطة الخادم. اضبط /api/chat أو عنوان HTTPS في الإعدادات.",
+      { code: "no_endpoint" },
+    );
   }
-
   const project = state.projects.find((item) => item.id === state.activeProjectId);
-  const full = buildSimulatedReply({
-    prompt: promptText,
-    agent: state.mode === "agent",
-    modelName: modelById(state.selectedModel).name,
-    projectName: project?.name ?? null,
-    toolIds: enabledTools(state.tools).map((tool) => tool.id),
+  const { payload, report } = budgetChatContext({
+    model: state.selectedModel,
+    mode: state.mode,
     web: state.webEnabled,
-    files: attachments.map((file) => ({ name: file.name, content: file.content })),
+    tools: enabledTools(state.tools).map((tool) => tool.id),
+    toolPolicies: Object.fromEntries(state.tools.map((tool) => [tool.id, tool.policy])),
+    project: project?.name ?? null,
+    systemPrompt: project?.prompt || state.settings.systemPrompt,
+    temperature: state.settings.temperature,
+    attachments: attachments.map((file) => file.name),
+    attachmentContext: attachments.map((file) => ({
+      name: file.name,
+      content: file.content,
+    })),
+    messages: conv.messages
+      .filter((msg) => !msg.streaming && msg.text)
+      .map((msg) => ({ role: msg.role, content: msg.text })),
   });
-  if (state.settings.streamSpeed === "instant") {
-    yield full;
-    return;
+  if (report.truncated && report.notices.length > 0) {
+    useNabd.getState().notify(report.notices[0]!);
   }
-  const delay = state.settings.streamSpeed === "fast" ? 18 : 40;
-  const parts = full.match(/\S+\s*/g) ?? [full];
-  for (const part of parts) {
-    if (signal.aborted) return;
-    await sleep(delay, signal);
-    yield part;
-  }
+  yield* streamSseEvents({ endpoint, payload, signal });
 }
 
 function updateConv(convId: string, recipe: (conv: Conversation) => Conversation) {
@@ -250,7 +223,152 @@ function releaseBusy(ctl: AbortController) {
   useNabd.setState({ busy: false });
 }
 
-async function runStreaming(convId: string, promptText: string, names: string[], mode: Mode) {
+async function consumeSseIntoMessage(
+  convId: string,
+  msgId: string,
+  events: AsyncGenerator<SseEvent>,
+  ctl: AbortController,
+  initialAcc = "",
+) {
+  let acc = initialAcc;
+  let raf = 0;
+  let failure: Error | null = null;
+  let wasAborted = false;
+  const flush = () => {
+    raf = 0;
+    updateConv(convId, (conv) => patchMessage(conv, msgId, (msg) => ({ ...msg, text: acc })));
+  };
+  try {
+    for await (const ev of events) {
+      if (ev.type === "message_start") {
+        updateConv(convId, (c) =>
+          patchMessage(c, msgId, (msg) => ({
+            ...msg,
+            requestId: ev.requestId,
+            provider: ev.provider,
+            actualModel: ev.model,
+            fallbackFrom: ev.fallback ? ev.fallbackFrom : undefined,
+            fallbackReason: ev.fallback ? ev.fallbackReason : undefined,
+          })),
+        );
+        if (ev.fallback && ev.fallbackFrom) {
+          useNabd.getState().notify(`تم التبديل إلى ${ev.model} بعد تعذر ${ev.fallbackFrom}`);
+        }
+      } else if (ev.type === "delta" && ev.text) {
+        acc += ev.text;
+        if (!raf) raf = requestAnimationFrame(flush);
+      } else if (ev.type === "agent_plan") {
+        updateConv(convId, (c) =>
+          patchMessage(c, msgId, (msg) => ({ ...msg, agentPlan: ev.plan })),
+        );
+      } else if (ev.type === "tool_call") {
+        updateConv(convId, (c) => ({
+          ...c,
+          traces: [
+            ...c.traces,
+            {
+              title: `استدعاء أداة: ${ev.toolName}`,
+              tool: ev.toolId,
+              status: "running",
+              duration: "…",
+              detail: JSON.stringify(ev.args),
+            },
+          ],
+          terminalLog: `${c.terminalLog ? `${c.terminalLog}\n` : ""}[TOOL_CALL] ${ev.toolId} ${JSON.stringify(ev.args)}`,
+        }));
+      } else if (ev.type === "approval_required") {
+        useNabd.setState({ inspectorOpen: true, inspectorTab: "trace" });
+        updateConv(convId, (c) => ({
+          ...patchMessage(c, msgId, (msg) => ({
+            ...msg,
+            agentPlan: msg.agentPlan
+              ? { ...msg.agentPlan, status: "awaiting", pendingApproval: ev.approval }
+              : { status: "awaiting", steps: [], pendingApproval: ev.approval },
+          })),
+          terminalLog: `${c.terminalLog ? `${c.terminalLog}\n` : ""}[GATE] ${ev.approval.command} (expires in 5m)`,
+        }));
+      } else if (ev.type === "approval_resolved") {
+        updateConv(convId, (c) => ({
+          ...patchMessage(c, msgId, (msg) => ({
+            ...msg,
+            agentPlan: msg.agentPlan ? { ...msg.agentPlan, pendingApproval: null } : msg.agentPlan,
+          })),
+          terminalLog: `${c.terminalLog ? `${c.terminalLog}\n` : ""}[GATE_RESOLVED] approved=${String(ev.approved)}`,
+        }));
+      } else if (ev.type === "tool_result") {
+        updateConv(convId, (c) => ({
+          ...c,
+          traces: [
+            ...c.traces,
+            {
+              title: ev.ok ? `نتيجة ${ev.toolId}` : `تعذّر ${ev.toolId}`,
+              tool: ev.toolId,
+              status: ev.ok ? "done" : "denied",
+              duration: `${ev.durationMs}ms`,
+              detail: ev.error ?? ev.summary,
+            },
+          ],
+          terminalLog: `${c.terminalLog ? `${c.terminalLog}\n` : ""}[TOOL_RESULT] ${ev.toolId} ok=${String(ev.ok)} (${ev.durationMs}ms): ${ev.error ?? ev.summary}`,
+        }));
+      }
+    }
+  } catch (err) {
+    if (isAbort(err) || ctl.signal.aborted) {
+      wasAborted = true;
+    } else {
+      failure = err instanceof Error ? err : new Error("خطأ غير معروف");
+      if (failure instanceof NabdStreamError && failure.status === 401) {
+        void useNabd.getState().refreshAuthStatus();
+        useNabd.getState().openDialog({ type: "auth" });
+      }
+    }
+  } finally {
+    if (raf) cancelAnimationFrame(raf);
+    releaseBusy(ctl);
+    updateConv(convId, (conv) => {
+      const current = conv.messages.find((msg) => msg.id === msgId);
+      if (!current) return conv;
+      const hasPartialWithIssue = Boolean(acc) && (Boolean(failure) || wasAborted);
+      const isAwaitingApproval = current.agentPlan?.status === "awaiting";
+      const fallbackText = failure
+        ? `تعذّر إتمام الطلب (${failure.message}).`
+        : wasAborted
+          ? "تم إيقاف التوليد قبل استلام أي نص."
+          : isAwaitingApproval
+            ? current.text || "توقف التنفيذ عند بوابة الموافقة الخادمية. راجع المعاملات ثم وافق أو ارفض."
+            : current.agentPlan
+              ? current.text || "اكتملت خطة الوكيل."
+              : "لم يُرجع الخادم أي نص في الاستجابة.";
+
+      return patchMessage(
+        { ...conv, updatedAt: Date.now() },
+        msgId,
+        (msg) => ({
+          ...msg,
+          streaming: false,
+          incomplete: hasPartialWithIssue,
+          error: Boolean(failure) || (!acc && !wasAborted && !msg.agentPlan),
+          agentPlan:
+            wasAborted && msg.agentPlan && msg.agentPlan.status === "running"
+              ? {
+                  ...msg.agentPlan,
+                  status: "stopped",
+                  pendingApproval: null,
+                  steps: msg.agentPlan.steps.map((s) =>
+                    s.status === "running" || s.status === "pending" ? { ...s, status: "stopped" } : s,
+                  ),
+                }
+              : msg.agentPlan,
+          text: hasPartialWithIssue
+            ? `${acc}\n\n---\n> ⚠️ **انقطع البث — الرد أعلاه غير مكتمل**${failure ? ` (${failure.message})` : " (أوقفه المستخدم)"}`
+            : acc || fallbackText,
+        }),
+      );
+    });
+  }
+}
+
+async function runStreaming(convId: string, _promptText: string, names: string[], mode: Mode) {
   const state = useNabd.getState();
   const attachments = state.files.filter((file) => names.includes(file.name));
   const msgId = `a-${Date.now()}`;
@@ -262,258 +380,21 @@ async function runStreaming(convId: string, promptText: string, names: string[],
     time: nowTime(),
     streaming: true,
   };
-  updateConv(convId, (conv) => ({ ...conv, messages: [...conv.messages, draft], updatedAt: Date.now() }));
-  const ctl = holdBusy();
-  let acc = "";
-  let raf = 0;
-  let failure: Error | null = null;
-  const flush = () => {
-    raf = 0;
-    updateConv(convId, (conv) => patchMessage(conv, msgId, (msg) => ({ ...msg, text: acc })));
-  };
-  try {
-    const conv = useNabd.getState().conversations.find((item) => item.id === convId);
-    if (!conv) return;
-    for await (const chunk of streamResponse(conv, promptText, attachments, ctl.signal)) {
-      acc += chunk;
-      if (!raf) raf = requestAnimationFrame(flush);
-    }
-  } catch (err) {
-    if (!isAbort(err)) failure = err instanceof Error ? err : new Error("خطأ غير معروف");
-  } finally {
-    if (raf) cancelAnimationFrame(raf);
-    releaseBusy(ctl);
-    updateConv(convId, (conv) => {
-      const current = conv.messages.find((msg) => msg.id === msgId);
-      if (!current) return conv;
-      if (!acc && !failure) {
-        return { ...conv, messages: conv.messages.filter((msg) => msg.id !== msgId), updatedAt: Date.now() };
-      }
-      return patchMessage(
-        { ...conv, updatedAt: Date.now() },
-        msgId,
-        (msg) => ({
-          ...msg,
-          streaming: false,
-          error: Boolean(failure && !acc),
-          text:
-            acc ||
-            (failure
-              ? `تعذّر الاتصال بالخادم (${failure.message}). تحقق من العنوان في الإعدادات ثم أعد المحاولة.`
-              : msg.text),
-        }),
-      );
-    });
-  }
-}
-
-function initialPlan(modelId: string, attachedNames: string[]): AgentPlan {
-  return {
-    status: "running",
-    pendingApproval: null,
-    steps: [
-      {
-        title: "تحليل الطلب وتحديد النطاق",
-        tool: "router",
-        status: "done",
-        duration: "110ms",
-        detail: `النموذج: ${modelById(modelId).name}`,
-      },
-      {
-        title: "فحص سياق المشروع والملفات",
-        tool: "files",
-        status: "running",
-        duration: "",
-        detail: attachedNames.length ? attachedNames.join("، ") : "قراءة ملفات مساحة العمل",
-      },
-      {
-        title: "تشغيل الفحص في الطرفية المعزولة",
-        tool: "terminal",
-        status: "pending",
-        duration: "",
-        detail: "بانتظار الخطوة السابقة",
-      },
-      {
-        title: "تجميع المخرجات والتحقق منها",
-        tool: "router",
-        status: "pending",
-        duration: "",
-        detail: "",
-      },
-    ],
-  };
-}
-
-function finishAgent(convId: string, msgId: string, promptText: string, names: string[], ctl: AbortController) {
-  if (ctl.signal.aborted) return;
-  const state = useNabd.getState();
-  const project = state.projects.find((item) => item.id === state.activeProjectId);
-  const attachments = state.files.filter((file) => names.includes(file.name));
-  const text = buildSimulatedReply({
-    prompt: promptText,
-    agent: true,
-    modelName: modelById(state.selectedModel).name,
-    projectName: project?.name ?? null,
-    toolIds: enabledTools(state.tools).map((tool) => tool.id),
-    web: state.webEnabled,
-    files: attachments.map((file) => ({ name: file.name, content: file.content })),
-  });
-  updateConv(convId, (conv) => {
-    const next = patchMessage(conv, msgId, (msg) => {
-      if (!msg.agentPlan) return { ...msg, text };
-      const steps: PlanStep[] = msg.agentPlan.steps.map((step, index) => {
-        if (index === 2) {
-          return { ...step, status: "done", duration: "370ms", detail: "اكتمل الفحص داخل البيئة المعزولة" };
-        }
-        if (index === 3) return { ...step, status: "done", duration: "150ms", detail: "تم التحقق من المخرجات" };
-        return step;
-      });
-      return {
-        ...msg,
-        text,
-        agentPlan: { ...msg.agentPlan, status: "done", pendingApproval: null, steps },
-      };
-    });
-    return {
-      ...next,
-      updatedAt: Date.now(),
-      terminalLog: `${conv.terminalLog}\n[OK] Passed (370ms)\n[DONE] Agent finished cleanly.`,
-      traces: [
-        ...conv.traces,
-        {
-          title: "اكتمل التنفيذ",
-          tool: "terminal",
-          status: "done",
-          duration: "370ms",
-          detail: "لا أخطاء، والمخرجات جاهزة",
-        },
-      ],
-    };
-  });
-  releaseBusy(ctl);
-  useNabd.getState().notify("اكتملت خطة الوكيل");
-}
-
-function runAgent(convId: string, promptText: string, names: string[]) {
-  const state = useNabd.getState();
-  const term = state.tools.find((tool) => tool.id === "terminal");
-  const needsApproval = term?.policy === "ask";
-  const msgId = `a-${Date.now()}`;
-  const plan = initialPlan(state.selectedModel, names);
-  const msg: ChatMessage = {
-    id: msgId,
-    role: "assistant",
-    mode: "agent",
-    text: "جارٍ تحليل المهمة وتجهيز خطة التنفيذ.",
-    time: nowTime(),
-    agentPlan: plan,
-  };
   updateConv(convId, (conv) => ({
     ...conv,
+    messages: [...conv.messages, draft],
     updatedAt: Date.now(),
-    messages: [...conv.messages, msg],
-    traces: [
-      {
-        title: "بدء جلسة الوكيل",
-        tool: "router",
-        status: "done",
-        duration: "110ms",
-        detail: promptText.slice(0, 70),
-      },
-    ],
-    terminalLog: `$ nabd-agent plan --model ${state.selectedModel}\n[INFO] Active tools: ${enabledTools(state.tools)
-      .map((tool) => tool.id)
-      .join(", ")}`,
   }));
-  useNabd.setState({ inspectorOpen: true, inspectorTab: "trace" });
+  if (mode === "agent") {
+    useNabd.setState({ inspectorOpen: true, inspectorTab: "trace" });
+  }
   const ctl = holdBusy();
-  ctl.signal.addEventListener(
-    "abort",
-    () => {
-      clearPendingTimers();
-      updateConv(convId, (conv) =>
-        patchMessage(conv, msgId, (current) => {
-          if (!current.agentPlan || current.agentPlan.status !== "running") return current;
-          return {
-            ...current,
-            text: "تم إيقاف تنفيذ الخطة.",
-            agentPlan: {
-              ...current.agentPlan,
-              status: "stopped",
-              pendingApproval: null,
-              steps: current.agentPlan.steps.map((step) =>
-                step.status === "running" || step.status === "pending" ? { ...step, status: "stopped" } : step,
-              ),
-            },
-          };
-        }),
-      );
-      updateConv(convId, (conv) => ({
-        ...conv,
-        terminalLog: `${conv.terminalLog}\n[STOPPED] Cancelled by user.`,
-      }));
-      releaseBusy(ctl);
-    },
-    { once: true },
-  );
-
-  later(() => {
-    if (ctl.signal.aborted) return;
-    if (needsApproval) {
-      updateConv(convId, (conv) => {
-        const next = patchMessage(conv, msgId, (current) => {
-          if (!current.agentPlan) return current;
-          const steps = current.agentPlan.steps.map((step, index) => {
-            if (index === 1) return { ...step, status: "done" as const, duration: "240ms" };
-            if (index === 2) {
-              return { ...step, status: "awaiting" as const, detail: "بانتظار الموافقة قبل تشغيل الطرفية" };
-            }
-            return step;
-          });
-          return {
-            ...current,
-            text: "توقف التنفيذ عند بوابة الموافقة. راجع الأمر ثم تابع أو ارفض.",
-            agentPlan: {
-              ...current.agentPlan,
-              status: "awaiting",
-              steps,
-              pendingApproval: {
-                tool: "terminal",
-                reason: "سياسة الطرفية مضبوطة على «يتطلب موافقة» قبل أوامر الفحص.",
-                command: "go vet ./... && go test -race ./...",
-              },
-            },
-          };
-        });
-        return {
-          ...next,
-          terminalLog: `${conv.terminalLog}\n[GATE] Awaiting approval: go vet ./... && go test -race ./...`,
-          traces: [
-            ...conv.traces,
-            {
-              title: "قراءة السياق والملفات",
-              tool: "files",
-              status: "done",
-              duration: "240ms",
-              detail: "تمت الفهرسة",
-            },
-          ],
-        };
-      });
-      releaseBusy(ctl);
-      return;
-    }
-    updateConv(convId, (conv) =>
-      patchMessage(conv, msgId, (current) => {
-        if (!current.agentPlan) return current;
-        const steps = current.agentPlan.steps.map((step, index) =>
-          index === 1 ? { ...step, status: "done" as const, duration: "240ms" } : step,
-        );
-        return { ...current, agentPlan: { ...current.agentPlan, steps } };
-      }),
-    );
-    later(() => finishAgent(convId, msgId, promptText, names, ctl), 520);
-  }, 620);
+  const conv = useNabd.getState().conversations.find((item) => item.id === convId);
+  if (!conv) {
+    releaseBusy(ctl);
+    return;
+  }
+  await consumeSseIntoMessage(convId, msgId, streamChatEvents(conv, attachments, ctl.signal), ctl);
 }
 
 function stripForQuota(raw: string) {
@@ -565,6 +446,63 @@ export const useNabd = create<NabdState>()(
   persist(
     (set, get) => ({
       ...baseData(),
+      refreshAuthStatus: async () => {
+        try {
+          const res = await fetch("/api/nabd/session", { credentials: "same-origin" });
+          if (!res.ok) return;
+          const data = (await res.json()) as {
+            authenticated: boolean;
+            authRequired: boolean;
+            authConfigured: boolean;
+            mode: string;
+          };
+          set({
+            authStatus: {
+              checked: true,
+              authenticated: Boolean(data.authenticated),
+              authRequired: Boolean(data.authRequired),
+              authConfigured: Boolean(data.authConfigured),
+              mode: data.mode || "unconfigured",
+            },
+          });
+        } catch {
+          set((state) => ({ authStatus: { ...state.authStatus, checked: true } }));
+        }
+      },
+      signInWithToken: async (token) => {
+        const trimmed = token.trim();
+        if (!trimmed) return { ok: false, error: "أدخل رمز الوصول أولاً" };
+        try {
+          const res = await fetch("/api/nabd/session", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ token: trimmed }),
+          });
+          const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+          if (!res.ok || !data.ok) {
+            return { ok: false, error: data.error || `تعذّر تسجيل الدخول (HTTP ${res.status})` };
+          }
+          await get().refreshAuthStatus();
+          set({ dialog: null });
+          get().notify("تم تفعيل الجلسة بنجاح");
+          return { ok: true };
+        } catch {
+          return { ok: false, error: "تعذّر الاتصال بخادم المصادقة" };
+        }
+      },
+      signOutSession: async () => {
+        try {
+          await fetch("/api/nabd/session", {
+            method: "DELETE",
+            credentials: "same-origin",
+          });
+        } catch {
+          // ignore network error while clearing client status
+        }
+        await get().refreshAuthStatus();
+        get().notify("تم تسجيل الخروج");
+      },
       setTheme: (theme) => set({ theme }),
       toggleTheme: () => {
         const prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
@@ -604,7 +542,6 @@ export const useNabd = create<NabdState>()(
       },
       newChat: () => {
         controller?.abort();
-        clearPendingTimers();
         controller = null;
         set((state) => ({
           busy: false,
@@ -620,7 +557,6 @@ export const useNabd = create<NabdState>()(
         const conv = get().conversations.find((item) => item.id === id);
         if (!conv) return;
         controller?.abort();
-        clearPendingTimers();
         controller = null;
         set({
           busy: false,
@@ -645,14 +581,18 @@ export const useNabd = create<NabdState>()(
         else if (id === null) get().notify("أُلغي ربط المشروع");
       },
       addProject: ({ name, desc, prompt }) => {
+        const cleanName = name.trim().slice(0, MAX_PROJECT_NAME_CHARS);
+        const cleanDesc = desc.trim().slice(0, MAX_PROJECT_DESC_CHARS);
+        const cleanPrompt = prompt.trim().slice(0, MAX_SYSTEM_PROMPT_CHARS);
+        if (!cleanName) return;
         const project: Project = {
           id: `proj-${Date.now()}`,
-          name,
-          desc: desc || "مساحة عمل للمهام المرتبطة.",
-          prompt: prompt || get().settings.systemPrompt,
+          name: cleanName,
+          desc: cleanDesc || "مساحة عمل للمهام المرتبطة.",
+          prompt: cleanPrompt || get().settings.systemPrompt.slice(0, MAX_SYSTEM_PROMPT_CHARS),
         };
         set((state) => ({ projects: [project, ...state.projects], dialog: null }));
-        get().notify(`أُنشئ مشروع ${name}`);
+        get().notify(`أُنشئ مشروع ${cleanName}`);
       },
       deleteProject: (id) => {
         set((state) => ({
@@ -663,7 +603,11 @@ export const useNabd = create<NabdState>()(
       },
       saveTools: (policies) => {
         set((state) => ({
-          tools: state.tools.map((tool) => ({ ...tool, policy: policies[tool.id] ?? tool.policy })),
+          tools: state.tools.map((tool) =>
+            tool.implementationStatus === "not_implemented"
+              ? { ...tool, policy: "off" }
+              : { ...tool, policy: policies[tool.id] ?? tool.policy },
+          ),
           dialog: null,
         }));
         get().notify(`حُفظت الصلاحيات (${enabledTools(get().tools).length} مفعّلة)`);
@@ -672,12 +616,19 @@ export const useNabd = create<NabdState>()(
         const origin = window.location.origin;
         const endpoint = normalizeEndpoint(next.endpoint, origin);
         if (!endpoint.ok) return endpoint;
+        const trimmedPrompt = next.systemPrompt.trim();
+        if (trimmedPrompt.length > MAX_SYSTEM_PROMPT_CHARS) {
+          return {
+            ok: false,
+            reason: `التعليمات العامة تتجاوز الحد المسموح (${MAX_SYSTEM_PROMPT_CHARS} حرف)`,
+          };
+        }
         set({
           theme,
           settings: {
             streamSpeed: next.streamSpeed,
-            temperature: next.temperature,
-            systemPrompt: next.systemPrompt.trim(),
+            temperature: Math.min(2, Math.max(0, Number(next.temperature) || 0)),
+            systemPrompt: trimmedPrompt,
             endpoint: endpoint.value,
           },
           dialog: null,
@@ -687,7 +638,6 @@ export const useNabd = create<NabdState>()(
       },
       resetDemo: () => {
         controller?.abort();
-        clearPendingTimers();
         controller = null;
         quotaWarned = false;
         const data = baseData();
@@ -768,89 +718,47 @@ export const useNabd = create<NabdState>()(
           model: get().selectedModel,
         }));
         set({ pendingAttachments: [] });
-        if (mode === "agent" && !get().settings.endpoint.trim()) runAgent(convId, body, names);
-        else await runStreaming(convId, body, names, mode);
+        await runStreaming(convId, body, names, mode);
       },
       stop: () => {
         if (!controller) return;
         controller.abort();
         get().notify("تم الإيقاف");
       },
-      resolveApproval: (convId, msgId, approved) => {
+      resolveApproval: async (convId, msgId, approved) => {
+        if (get().busy) return;
         const conv = get().conversations.find((item) => item.id === convId);
         const msg = conv?.messages.find((item) => item.id === msgId);
-        if (!conv || !msg?.agentPlan) return;
-        if (!approved) {
-          updateConv(convId, (current) => {
-            const next = patchMessage(current, msgId, (item) => {
-              if (!item.agentPlan) return item;
-              const steps = item.agentPlan.steps.map((step, index) => {
-                if (index === 2) return { ...step, status: "denied" as const, detail: "رُفض تشغيل الأمر" };
-                if (index === 3) {
-                  return { ...step, status: "done" as const, duration: "85ms", detail: "تحليل نظري بدون أوامر" };
-                }
-                return step;
-              });
-              return {
-                ...item,
-                text: "أُلغي أمر الطرفية. يمكنك تعديل الصلاحيات أو متابعة النقاش نظرياً.",
-                agentPlan: { ...item.agentPlan, status: "denied", pendingApproval: null, steps },
-              };
-            });
-            return {
-              ...next,
-              terminalLog: `${current.terminalLog}\n[DENIED] Execution aborted safely.`,
-              traces: [
-                ...current.traces,
-                { title: "رفض أمر الطرفية", tool: "terminal", status: "denied", duration: "0ms", detail: "بقرارك" },
-              ],
-            };
-          });
-          get().notify("رُفض الأمر بأمان");
+        const pending = msg?.agentPlan?.pendingApproval;
+        if (!conv || !msg?.agentPlan || !pending) return;
+
+        if (!pending.approvalId || !pending.requestId || !pending.toolCallId) {
+          get().notify("طلب الموافقة لا يحمل معرّف تحقق خادمي صالح");
           return;
         }
+
         const ctl = holdBusy();
-        ctl.signal.addEventListener(
-          "abort",
-          () => {
-            clearPendingTimers();
-            updateConv(convId, (current) =>
-              patchMessage(current, msgId, (item) => {
-                if (!item.agentPlan || item.agentPlan.status !== "running") return item;
-                return {
-                  ...item,
-                  text: "تم إيقاف تنفيذ الخطة.",
-                  agentPlan: {
-                    ...item.agentPlan,
-                    status: "stopped",
-                    pendingApproval: null,
-                    steps: item.agentPlan.steps.map((step) =>
-                      step.status === "running" || step.status === "pending" ? { ...step, status: "stopped" } : step,
-                    ),
-                  },
-                };
-              }),
-            );
-            releaseBusy(ctl);
-          },
-          { once: true },
+        updateConv(convId, (current) =>
+          patchMessage(current, msgId, (item) => ({
+            ...item,
+            streaming: true,
+            agentPlan: item.agentPlan
+              ? { ...item.agentPlan, status: "running", pendingApproval: null }
+              : item.agentPlan,
+          })),
         );
-        updateConv(convId, (current) => {
-          const next = patchMessage(current, msgId, (item) => {
-            if (!item.agentPlan) return item;
-            const steps = item.agentPlan.steps.map((step, index) =>
-              index === 2 ? { ...step, status: "running" as const, detail: "جارٍ التنفيذ بعد الموافقة" } : step,
-            );
-            return {
-              ...item,
-              text: "جارٍ التنفيذ بعد الموافقة.",
-              agentPlan: { ...item.agentPlan, status: "running", pendingApproval: null, steps },
-            };
-          });
-          return { ...next, terminalLog: `${current.terminalLog}\n[APPROVED] Executing in sandbox...` };
+
+        const events = streamSseEvents({
+          endpoint: "/api/agent/approve",
+          payload: {
+            approvalId: pending.approvalId,
+            requestId: pending.requestId,
+            toolCallId: pending.toolCallId,
+            decision: approved ? "approve" : "deny",
+          },
+          signal: ctl.signal,
         });
-        const prev = conv.messages[conv.messages.length - 2];
-        later(() => finishAgent(convId, msgId, prev?.text ?? "", prev?.attachments ?? [], ctl), 640);
+        await consumeSseIntoMessage(convId, msgId, events, ctl, msg.text);
       },
       regenerate: (convId, msgId) => {
         if (get().busy) return;
@@ -866,8 +774,7 @@ export const useNabd = create<NabdState>()(
           messages: current.messages.filter((msg) => msg.id !== msgId),
         }));
         const names = prev.attachments ?? [];
-        if (target.mode === "agent" && !get().settings.endpoint.trim()) runAgent(convId, prev.text, names);
-        else void runStreaming(convId, prev.text, names, target.mode);
+        void runStreaming(convId, prev.text, names, target.mode);
       },
     }),
     {
@@ -909,7 +816,7 @@ export const useNabd = create<NabdState>()(
           sidebarCollapsed: data.sidebarCollapsed ?? current.sidebarCollapsed,
           activeConvId: data.activeConvId ?? null,
           activeProjectId: data.activeProjectId ?? null,
-          tools: data.tools?.length ? data.tools : current.tools,
+          tools: reconcileTools(data.tools),
           projects: data.projects ?? current.projects,
           files: data.files ?? current.files,
           conversations: reconcileConversations(data.conversations ?? current.conversations),

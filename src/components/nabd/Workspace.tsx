@@ -49,6 +49,13 @@ import {
   type WorkspaceFile,
 } from "@/lib/nabd/catalog";
 import { activeConversation, activeProject, useNabd } from "@/lib/nabd/store";
+import { utf8ByteLength } from "@/lib/nabd/context";
+import {
+  MAX_MESSAGE_CHARS,
+  MAX_PROJECT_DESC_CHARS,
+  MAX_PROJECT_NAME_CHARS,
+  MAX_SYSTEM_PROMPT_CHARS,
+} from "@/lib/nabd/limits";
 
 function PulseMark() {
   return (
@@ -179,7 +186,6 @@ function Sidebar() {
             >
               <Icon />
               <span>{item.label}</span>
-              {item.id === "agent" ? <span className="count live">مباشر</span> : null}
               {item.id === "projects" ? <span className="count">{projects}</span> : null}
               {item.id === "files" ? <span className="count">{files}</span> : null}
             </button>
@@ -250,7 +256,7 @@ function Sidebar() {
         </span>
         <div>
           <strong>مساحة العمل</strong>
-          <small>{endpoint ? endpoint : "معاينة محلية"}</small>
+          <small>{endpoint ? endpoint : "بدون نقطة خادم"}</small>
         </div>
         <button className="icon-btn" type="button" aria-label="الإعدادات" onClick={() => openDialog({ type: "settings" })}>
           <Settings />
@@ -273,6 +279,8 @@ function Topbar() {
   const toggleInspector = useNabd((s) => s.toggleInspector);
   const toggleTheme = useNabd((s) => s.toggleTheme);
   const theme = useNabd((s) => s.theme);
+  const authStatus = useNabd((s) => s.authStatus);
+  const openDialog = useNabd((s) => s.openDialog);
   const [open, setOpen] = useState(false);
   const model = modelById(modelId);
   const menuId = useId();
@@ -344,9 +352,26 @@ function Topbar() {
         ) : null}
       </div>
       <div className="top-end">
-        <span className={endpoint ? "status live" : "status"} title={endpoint || "لا يوجد خادم، الردود محلية"}>
+        {authStatus.checked && authStatus.authRequired ? (
+          <button
+            type="button"
+            className="chip"
+            onClick={() => openDialog({ type: "auth" })}
+            title={
+              authStatus.authenticated
+                ? "الجلسة مصادق عليها عبر كوكي محمي"
+                : authStatus.authConfigured
+                  ? "تسجيل الدخول برمز الوصول لاستخدام الخادم"
+                  : "المصادقة غير مهيأة على الخادم"
+            }
+          >
+            <Shield />
+            {authStatus.authenticated ? "جلسة مفعّلة" : authStatus.authConfigured ? "تسجيل الدخول" : "غير مهيأ"}
+          </button>
+        ) : null}
+        <span className={endpoint ? "status live" : "status"} title={endpoint || "بدون نقطة خادم مهيأة"}>
           <i />
-          <span className="status-label">{endpoint ? "مرتبط" : "معاينة"}</span>
+          <span className="status-label">{endpoint ? "مرتبط" : "غير متصل"}</span>
         </span>
         <button
           className="icon-btn"
@@ -398,14 +423,19 @@ function AgentCard({ conv, msg }: { conv: Conversation; msg: ChatMessage }) {
       ))}
       {plan.status === "awaiting" && plan.pendingApproval ? (
         <div className="gate">
-          <strong>بوابة الموافقة · {plan.pendingApproval.tool}</strong>
+          <strong>بوابة الموافقة الخادمية · {plan.pendingApproval.tool}</strong>
           <p className="detail">{plan.pendingApproval.reason}</p>
           <div className="cmd">{plan.pendingApproval.command}</div>
+          {plan.pendingApproval.argsHash ? (
+            <p className="detail" dir="ltr">
+              hash: {plan.pendingApproval.argsHash.slice(0, 16)}…
+            </p>
+          ) : null}
           <div className="gate-actions">
-            <button className="primary" type="button" onClick={() => resolve(conv.id, msg.id, true)}>
+            <button className="primary" type="button" onClick={() => void resolve(conv.id, msg.id, true)}>
               موافقة والمتابعة
             </button>
-            <button className="ghost" type="button" onClick={() => resolve(conv.id, msg.id, false)}>
+            <button className="ghost" type="button" onClick={() => void resolve(conv.id, msg.id, false)}>
               رفض الأمر
             </button>
           </div>
@@ -518,6 +548,18 @@ function ChatPane() {
                 <div className="meta">
                   <strong>{msg.role === "user" ? "أنت" : "Nabd Agent"}</strong>
                   {msg.mode === "agent" ? <span className="pill">Agent</span> : null}
+                  {msg.actualModel ? (
+                    <span className="pill" dir="ltr">
+                      {msg.provider ? `${msg.provider}: ` : ""}
+                      {msg.actualModel}
+                    </span>
+                  ) : null}
+                  {msg.fallbackFrom ? (
+                    <span className="pill" title={msg.fallbackReason || "تم التبديل التلقائي"}>
+                      تبديل من {msg.fallbackFrom}
+                    </span>
+                  ) : null}
+                  {msg.incomplete ? <span className="pill">غير مكتمل</span> : null}
                   <span>{msg.time || nowTime()}</span>
                 </div>
                 <div className="bubble">
@@ -635,8 +677,9 @@ function ChatPane() {
             id="promptInput"
             ref={inputRef}
             rows={1}
+            maxLength={MAX_MESSAGE_CHARS}
             value={draft}
-            placeholder={mode === "agent" ? "صف المهمة. سيُطلب إذنك قبل أوامر الطرفية." : "اكتب رسالتك أو صف المهمة"}
+            placeholder={mode === "agent" ? "صف المهمة للوكيل. ستُطلب موافقتك قبل تنفيذ الأدوات المقيّدة." : "اكتب رسالتك أو صف المهمة"}
             aria-label="الرسالة"
             onChange={(e) => setDraft(e.target.value)}
             onKeyDown={(e) => {
@@ -663,7 +706,13 @@ function ChatPane() {
               </button>
             </div>
             <div className="row">
-              <span className="hint">{mode === "agent" ? "بوابة الموافقة نشطة" : "Enter للإرسال"}</span>
+              <span className="hint">
+                {draft.length > 500
+                  ? `${draft.length}/${MAX_MESSAGE_CHARS} (${utf8ByteLength(draft)} B)`
+                  : mode === "agent"
+                    ? "بوابة الموافقة خادمية"
+                    : "Enter للإرسال"}
+              </span>
               {busy ? (
                 <button className="stop-btn" id="stopBtn" type="button" aria-label="إيقاف" onClick={stop}>
                   <Square />
@@ -854,7 +903,7 @@ function Inspector() {
           <article className="trace">
             <div className="detail">النموذج: {modelById(model).name}</div>
             <div className="detail">المشروع: {project?.name ?? "عام"}</div>
-            <div className="detail">الربط: {endpoint || "محاكاة محلية"}</div>
+            <div className="detail">الربط: {endpoint || "غير متصل"}</div>
             <div className="detail">
               الأدوات: {enabled} / {tools.length}
             </div>
@@ -909,8 +958,106 @@ function Dialogs() {
         {dialog.type === "project" ? <ProjectDialog /> : null}
         {dialog.type === "preview" ? <PreviewDialog fileId={dialog.fileId ?? ""} /> : null}
         {dialog.type === "command" ? <CommandDialog /> : null}
+        {dialog.type === "auth" ? <AuthDialog /> : null}
       </div>
     </div>
+  );
+}
+
+function AuthDialog() {
+  const authStatus = useNabd((s) => s.authStatus);
+  const signInWithToken = useNabd((s) => s.signInWithToken);
+  const signOutSession = useNabd((s) => s.signOutSession);
+  const close = useNabd((s) => s.closeDialog);
+  const [token, setToken] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  return (
+    <>
+      <div className="modal-head">
+        <div>
+          <h2>مصادقة الجلسة</h2>
+          <p>يُرسَل رمز الوصول مرة واحدة للخادم لإصدار كوكي HttpOnly محمي دون تخزينه في المتصفح.</p>
+        </div>
+        <button className="icon-btn" type="button" aria-label="إغلاق" onClick={close}>
+          <X />
+        </button>
+      </div>
+      <div className="form">
+        {authStatus.authenticated ? (
+          <p className="detail">
+            الجلسة نشطة حالياً ({authStatus.mode}). لا يتم حفظ أي رمز وصول في التخزين المحلي.
+          </p>
+        ) : !authStatus.authConfigured ? (
+          <p className="detail">
+            نقطة المحادثة محمية وتنتظر تعيين <code>NABD_ACCESS_TOKEN</code> في بيئة الخادم.
+          </p>
+        ) : (
+          <label>
+            <span className="field-label">رمز الوصول (NABD_ACCESS_TOKEN)</span>
+            <input
+              className="field ltr"
+              dir="ltr"
+              type="password"
+              autoComplete="current-password"
+              placeholder="أدخل رمز الوصول"
+              value={token}
+              onChange={(e) => {
+                setToken(e.target.value);
+                if (error) setError(null);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !submitting) {
+                  e.preventDefault();
+                  void (async () => {
+                    setSubmitting(true);
+                    const res = await signInWithToken(token);
+                    setToken("");
+                    setSubmitting(false);
+                    if (!res.ok) setError(res.error);
+                  })();
+                }
+              }}
+            />
+          </label>
+        )}
+        {error ? <p className="detail" role="alert">{error}</p> : null}
+      </div>
+      <div className="modal-foot">
+        <button className="ghost" type="button" onClick={close}>
+          إغلاق
+        </button>
+        {authStatus.authenticated ? (
+          <button
+            className="danger"
+            type="button"
+            onClick={() => {
+              void signOutSession().then(() => close());
+            }}
+          >
+            إنهاء الجلسة
+          </button>
+        ) : authStatus.authConfigured ? (
+          <button
+            className="primary"
+            type="button"
+            disabled={submitting || !token.trim()}
+            onClick={() => {
+              void (async () => {
+                setSubmitting(true);
+                const res = await signInWithToken(token);
+                setToken("");
+                setSubmitting(false);
+                if (!res.ok) setError(res.error);
+              })();
+            }}
+          >
+            {submitting ? "جارٍ التحقق..." : "تفعيل الجلسة"}
+          </button>
+        ) : null}
+      </div>
+    </>
   );
 }
 
@@ -933,24 +1080,36 @@ function ToolsDialog() {
         </button>
       </div>
       <div className="tool-list">
-        {tools.map((tool) => (
-          <div key={tool.id} className="tool-row">
-            <div className="tool-copy">
-              <strong>{tool.name}</strong>
-              <small>{tool.desc}</small>
+        {tools.map((tool) => {
+          const unavailable = tool.implementationStatus === "not_implemented";
+          const statusLabel =
+            tool.implementationStatus === "implemented"
+              ? "مكتملة"
+              : tool.implementationStatus === "partially_implemented"
+                ? "متاحة جزئياً"
+                : "غير منفّذة";
+          return (
+            <div key={tool.id} className="tool-row">
+              <div className="tool-copy">
+                <strong>
+                  {tool.name} <span className="pill">{statusLabel}</span>
+                </strong>
+                <small>{tool.availabilityNote ?? tool.desc}</small>
+              </div>
+              <select
+                className="policy"
+                aria-label={`سياسة ${tool.name}`}
+                disabled={unavailable}
+                value={unavailable ? "off" : (draft[tool.id] ?? tool.policy)}
+                onChange={(e) => setDraft((prev) => ({ ...prev, [tool.id]: e.target.value as Policy }))}
+              >
+                {!unavailable ? <option value="auto">تلقائي</option> : null}
+                {!unavailable ? <option value="ask">يتطلب موافقة</option> : null}
+                <option value="off">معطّل</option>
+              </select>
             </div>
-            <select
-              className="policy"
-              aria-label={`سياسة ${tool.name}`}
-              value={draft[tool.id] ?? tool.policy}
-              onChange={(e) => setDraft((prev) => ({ ...prev, [tool.id]: e.target.value as Policy }))}
-            >
-              <option value="auto">تلقائي</option>
-              <option value="ask">يتطلب موافقة</option>
-              <option value="off">معطّل</option>
-            </select>
-          </div>
-        ))}
+          );
+        })}
       </div>
       <div className="modal-foot">
         <button className="ghost" type="button" onClick={close}>
@@ -1020,9 +1179,13 @@ function SettingsDialog() {
           />
         </label>
         <label>
-          <span className="field-label">تعليمات عامة</span>
+          <span className="field-label">
+            تعليمات عامة ({draft.systemPrompt.length} / {MAX_SYSTEM_PROMPT_CHARS} حرف ·{" "}
+            <span dir="ltr">{utf8ByteLength(draft.systemPrompt)} B</span>)
+          </span>
           <textarea
             className="field"
+            maxLength={MAX_SYSTEM_PROMPT_CHARS}
             value={draft.systemPrompt}
             onChange={(e) => setDraft({ ...draft, systemPrompt: e.target.value })}
           />
@@ -1036,7 +1199,7 @@ function SettingsDialog() {
             value={draft.endpoint}
             onChange={(e) => setDraft({ ...draft, endpoint: e.target.value })}
           />
-          <span className="field-label">فارغ يعني معاينة محلية. الخارج يتطلب HTTPS، ومهلة الخمول 45 ثانية.</span>
+          <span className="field-label">الافتراضي /api/chat. النطاقات الخارجية تتطلب HTTPS، ومهلة الخمول 45 ثانية.</span>
         </label>
       </div>
       <div className="modal-foot spread">
@@ -1083,16 +1246,39 @@ function ProjectDialog() {
       </div>
       <div className="form">
         <label>
-          <span className="field-label">الاسم</span>
-          <input className="field" value={name} onChange={(e) => setName(e.target.value)} placeholder="مثال: Nabd Go" />
+          <span className="field-label">
+            الاسم ({name.length} / {MAX_PROJECT_NAME_CHARS})
+          </span>
+          <input
+            className="field"
+            maxLength={MAX_PROJECT_NAME_CHARS}
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="مثال: Nabd Go"
+          />
         </label>
         <label>
-          <span className="field-label">وصف قصير</span>
-          <input className="field" value={desc} onChange={(e) => setDesc(e.target.value)} />
+          <span className="field-label">
+            وصف قصير ({desc.length} / {MAX_PROJECT_DESC_CHARS})
+          </span>
+          <input
+            className="field"
+            maxLength={MAX_PROJECT_DESC_CHARS}
+            value={desc}
+            onChange={(e) => setDesc(e.target.value)}
+          />
         </label>
         <label>
-          <span className="field-label">تعليمات الوكيل</span>
-          <textarea className="field" value={prompt} onChange={(e) => setPrompt(e.target.value)} />
+          <span className="field-label">
+            تعليمات الوكيل ({prompt.length} / {MAX_SYSTEM_PROMPT_CHARS} حرف ·{" "}
+            <span dir="ltr">{utf8ByteLength(prompt)} B</span>)
+          </span>
+          <textarea
+            className="field"
+            maxLength={MAX_SYSTEM_PROMPT_CHARS}
+            value={prompt}
+            onChange={(e) => setPrompt(e.target.value)}
+          />
         </label>
       </div>
       <div className="modal-foot">
@@ -1236,6 +1422,7 @@ export function Workspace() {
 
   useEffect(() => {
     void useNabd.persist.rehydrate();
+    void useNabd.getState().refreshAuthStatus();
   }, []);
 
   useEffect(() => {
