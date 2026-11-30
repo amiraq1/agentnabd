@@ -350,7 +350,8 @@ describe("chat.server security & validation", () => {
     assert.equal(isJsonContentType(missingReq), false);
   });
 
-  it("enforces same-origin via Sec-Fetch-Site and Origin headers", () => {
+  it("enforces same-origin via Sec-Fetch-Site and Origin headers without trusting arbitrary forwarded headers", async () => {
+    const { createSignedSessionToken, NABD_SESSION_COOKIE } = await import("./auth.server.ts");
     const okReq = new Request("https://app.example/api/chat", {
       method: "POST",
       headers: {
@@ -358,7 +359,7 @@ describe("chat.server security & validation", () => {
         origin: "https://app.example",
       },
     });
-    const forwardedOkReq = new Request("https://internal.vercel.app/api/chat", {
+    const forwardedReq = new Request("https://internal.vercel.app/api/chat", {
       method: "POST",
       headers: {
         "x-forwarded-host": "nabd.grok.me",
@@ -366,6 +367,9 @@ describe("chat.server security & validation", () => {
         "sec-fetch-site": "same-origin",
         origin: "https://nabd.grok.me",
       },
+    });
+    const noOriginReq = new Request("https://app.example/api/chat", {
+      method: "POST",
     });
     const crossSiteReq = new Request("https://app.example/api/chat", {
       method: "POST",
@@ -386,26 +390,29 @@ describe("chat.server security & validation", () => {
       headers: { origin: "null" },
     });
 
-    assert.equal(isSameOriginRequest(okReq), true);
-    assert.equal(isSameOriginRequest(forwardedOkReq), true);
-    assert.equal(isSameOriginRequest(crossSiteReq), false);
-    assert.equal(isSameOriginRequest(siblingSiteReq), false);
-    assert.equal(isSameOriginRequest(nullOriginReq), false);
-  });
+    assert.equal(isSameOriginRequest(okReq, {}), true);
+    // X-Forwarded-* is ignored unless a trusted proxy is explicitly configured
+    assert.equal(isSameOriginRequest(forwardedReq, {}), false);
+    assert.equal(isSameOriginRequest(forwardedReq, { NABD_TRUST_PROXY: "true" }), true);
+    assert.equal(isSameOriginRequest(noOriginReq, {}), false);
+    assert.equal(isSameOriginRequest(crossSiteReq, {}), false);
+    assert.equal(isSameOriginRequest(siblingSiteReq, {}), false);
+    assert.equal(isSameOriginRequest(nullOriginReq, {}), false);
 
-  it("supports optional NABD_ACCESS_TOKEN via Bearer header or cookie", () => {
+    // Fail-closed access check + signed session cookie check
     const anonReq = new Request("https://app.example/api/chat", { method: "POST" });
-    assert.equal(isAuthorizedAccess(anonReq, undefined), true);
-    assert.equal(isAuthorizedAccess(anonReq, "  "), true);
+    assert.equal(isAuthorizedAccess(anonReq, undefined), false);
+    assert.equal(isAuthorizedAccess(anonReq, "  "), false);
     assert.equal(isAuthorizedAccess(anonReq, "secret-token"), false);
 
     const bearerReq = new Request("https://app.example/api/chat", {
       method: "POST",
       headers: { authorization: "Bearer secret-token" },
     });
+    const signed = createSignedSessionToken("secret-token");
     const cookieReq = new Request("https://app.example/api/chat", {
       method: "POST",
-      headers: { cookie: "other=1; nabd_access_token=secret-token" },
+      headers: { cookie: `other=1; ${NABD_SESSION_COOKIE}=${signed}` },
     });
     const badReq = new Request("https://app.example/api/chat", {
       method: "POST",
@@ -417,7 +424,7 @@ describe("chat.server security & validation", () => {
     assert.equal(isAuthorizedAccess(badReq, "secret-token"), false);
   });
 
-  it("applies sliding-window rate limits per IP and recovers after window expiry", () => {
+  it("applies sliding-window rate limits per IP and ignores untrusted proxy headers by default", () => {
     const limiter = createSlidingWindowRateLimiter({
       maxRequests: 2,
       windowMs: 10_000,
@@ -435,7 +442,8 @@ describe("chat.server security & validation", () => {
     const ipReq = new Request("https://app.example/api/chat", {
       headers: { "x-forwarded-for": "203.0.113.5, 10.0.0.1" },
     });
-    assert.equal(extractClientIp(ipReq), "203.0.113.5");
+    assert.equal(extractClientIp(ipReq, {}), "direct");
+    assert.equal(extractClientIp(ipReq, { NABD_TRUST_PROXY: "true" }), "203.0.113.5");
   });
 
   it("rejects oversized or malformed JSON bodies before schema validation", async () => {

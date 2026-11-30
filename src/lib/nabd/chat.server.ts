@@ -1,19 +1,43 @@
-import { createHash, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
+import {
+  authorizeApiRequest,
+  getSessionStatus,
+  isAuthorizedAccess,
+} from "./auth.server.ts";
+import {
+  MAX_ATTACHMENTS,
+  MAX_ATTACHMENT_CHARS,
+  MAX_ATTACHMENT_NAME_CHARS,
+  MAX_BODY_BYTES,
+  MAX_MESSAGES,
+  MAX_MESSAGE_CHARS,
+  MAX_OUTPUT_TOKENS,
+  MAX_SYSTEM_PROMPT_CHARS,
+  MAX_TOTAL_INPUT_BYTES,
+  MAX_TOTAL_INPUT_CHARS,
+  RATE_LIMIT_MAX_KEYS,
+  RATE_LIMIT_MAX_REQUESTS,
+  RATE_LIMIT_WINDOW_MS,
+} from "./limits.ts";
 
-export const MAX_BODY_BYTES = 128 * 1024;
-export const MAX_MESSAGES = 60;
-export const MAX_MESSAGE_CHARS = 16_000;
-export const MAX_SYSTEM_PROMPT_CHARS = 2_000;
-export const MAX_ATTACHMENTS = 8;
-export const MAX_ATTACHMENT_NAME_CHARS = 160;
-export const MAX_ATTACHMENT_CHARS = 10_000;
-export const MAX_TOTAL_INPUT_CHARS = 80_000;
-export const MAX_OUTPUT_TOKENS = 2048;
-
-export const RATE_LIMIT_WINDOW_MS = 60_000;
-export const RATE_LIMIT_MAX_REQUESTS = 15;
-export const RATE_LIMIT_MAX_KEYS = 2_000;
+export {
+  MAX_ATTACHMENTS,
+  MAX_ATTACHMENT_CHARS,
+  MAX_ATTACHMENT_NAME_CHARS,
+  MAX_BODY_BYTES,
+  MAX_MESSAGES,
+  MAX_MESSAGE_CHARS,
+  MAX_OUTPUT_TOKENS,
+  MAX_SYSTEM_PROMPT_CHARS,
+  MAX_TOTAL_INPUT_BYTES,
+  MAX_TOTAL_INPUT_CHARS,
+  RATE_LIMIT_MAX_KEYS,
+  RATE_LIMIT_MAX_REQUESTS,
+  RATE_LIMIT_WINDOW_MS,
+  authorizeApiRequest,
+  getSessionStatus,
+  isAuthorizedAccess,
+};
 
 /** Base system instruction kept exclusively under server control. */
 export const SERVER_SYSTEM_PROMPT =
@@ -34,9 +58,15 @@ const AttachmentContextItemSchema = z.object({
   content: z.string().max(MAX_ATTACHMENT_CHARS),
 });
 
+const ToolPolicySchema = z.enum(["auto", "ask", "off"]);
+
 export const ChatPayloadSchema = z
   .object({
     model: z.string().trim().max(64).optional(),
+    mode: z.enum(["chat", "agent"]).optional(),
+    web: z.boolean().optional(),
+    tools: z.array(z.string().trim().max(32)).max(16).optional(),
+    toolPolicies: z.record(z.string().trim().max(32), ToolPolicySchema).optional(),
     systemPrompt: z.string().max(MAX_SYSTEM_PROMPT_CHARS).optional(),
     temperature: z.number().finite().min(0).max(2).optional(),
     messages: z.array(ChatMessageSchema).min(1).max(MAX_MESSAGES),
@@ -52,14 +82,26 @@ export const ChatPayloadSchema = z
       });
     }
     let totalChars = data.systemPrompt?.length ?? 0;
-    for (const msg of data.messages) totalChars += msg.content.length;
+    let totalBytes = Buffer.byteLength(data.systemPrompt ?? "", "utf8");
+    for (const msg of data.messages) {
+      totalChars += msg.content.length;
+      totalBytes += Buffer.byteLength(msg.content, "utf8");
+    }
     for (const att of data.attachmentContext ?? []) {
       totalChars += att.name.length + att.content.length;
+      totalBytes += Buffer.byteLength(att.name, "utf8") + Buffer.byteLength(att.content, "utf8");
     }
     if (totalChars > MAX_TOTAL_INPUT_CHARS) {
       ctx.addIssue({
         code: "custom",
         message: "Total input exceeds maximum character budget",
+        path: ["messages"],
+      });
+    }
+    if (totalBytes > MAX_TOTAL_INPUT_BYTES) {
+      ctx.addIssue({
+        code: "custom",
+        message: "Total input exceeds maximum UTF-8 byte budget",
         path: ["messages"],
       });
     }
@@ -75,101 +117,122 @@ export function isJsonContentType(request: Request): boolean {
   return mediaType === "application/json";
 }
 
-function collectAllowedOrigins(request: Request): Set<string> {
+export function isTrustedReverseProxy(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.NABD_TRUST_PROXY === "true" || env.VERCEL === "1";
+}
+
+const VALID_HOST_RE = /^[a-z0-9.-]+(:\d{1,5})?$/i;
+
+function parseAllowedOriginsEnv(raw: string | undefined): string[] {
+  if (!raw) return [];
+  const out: string[] = [];
+  for (const item of raw.split(",")) {
+    const trimmed = item.trim();
+    if (!trimmed) continue;
+    try {
+      const url = new URL(trimmed);
+      if (url.protocol === "http:" || url.protocol === "https:") {
+        out.push(url.origin);
+      }
+    } catch {
+      // Ignore malformed origin config entries
+    }
+  }
+  return out;
+}
+
+export function collectAllowedOrigins(
+  request: Request,
+  env: NodeJS.ProcessEnv = process.env,
+): Set<string> {
   const allowed = new Set<string>();
   const reqUrl = new URL(request.url);
   allowed.add(reqUrl.origin);
 
-  const protoHeader = request.headers.get("x-forwarded-proto")?.split(",")[0]?.trim();
-  const proto =
-    protoHeader === "http" || protoHeader === "https"
-      ? `${protoHeader}:`
-      : reqUrl.protocol;
+  for (const explicit of parseAllowedOriginsEnv(env.NABD_ALLOWED_ORIGINS)) {
+    allowed.add(explicit);
+  }
 
-  for (const candidateHost of [
-    request.headers.get("host")?.trim(),
-    request.headers.get("x-forwarded-host")?.split(",")[0]?.trim(),
-  ]) {
-    if (!candidateHost) continue;
+  const hostHeader = request.headers.get("host")?.trim();
+  if (hostHeader && VALID_HOST_RE.test(hostHeader)) {
     try {
-      allowed.add(new URL(`${proto}//${candidateHost}`).origin);
+      allowed.add(new URL(`${reqUrl.protocol}//${hostHeader}`).origin);
     } catch {
       // Ignore malformed host header.
     }
   }
+
+  // NABD-005: لا تثق بترويسات X-Forwarded-* إلا عند وجود Reverse Proxy موثوق ومحدد.
+  if (isTrustedReverseProxy(env)) {
+    const protoHeader = request.headers.get("x-forwarded-proto")?.split(",")[0]?.trim();
+    const proto =
+      protoHeader === "http" || protoHeader === "https"
+        ? `${protoHeader}:`
+        : reqUrl.protocol;
+    const xfHost = request.headers.get("x-forwarded-host")?.split(",")[0]?.trim();
+    if (xfHost && VALID_HOST_RE.test(xfHost)) {
+      try {
+        allowed.add(new URL(`${proto}//${xfHost}`).origin);
+      } catch {
+        // Ignore malformed forwarded host.
+      }
+    }
+  }
+
   return allowed;
 }
 
 /**
- * Reject cross-site and sibling-site browser requests via `Sec-Fetch-Site`
- * and `Origin` checks before parsing the request body.
+ * Reject cross-site, sibling-site, and missing-Origin requests via `Sec-Fetch-Site`
+ * and strict `Origin` checks before parsing the request body.
  */
-export function isSameOriginRequest(request: Request): boolean {
+export function isSameOriginRequest(
+  request: Request,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
   const secFetchSite = request.headers.get("sec-fetch-site")?.trim().toLowerCase();
   if (secFetchSite && secFetchSite !== "same-origin") {
     return false;
   }
 
   const origin = request.headers.get("origin")?.trim();
-  if (origin !== undefined) {
-    if (!origin || origin === "null") return false;
-    try {
-      const normalized = new URL(origin).origin;
-      return collectAllowedOrigins(request).has(normalized);
-    } catch {
-      return false;
-    }
+  // NABD-005: رفض الطلبات المباشرة بدون Origin لمنع تجاوز حماية CSRF/Origin.
+  if (!origin || origin === "null") {
+    return false;
   }
 
-  return true;
-}
-
-function readCookieValue(cookieHeader: string | null, name: string): string | null {
-  if (!cookieHeader) return null;
-  for (const part of cookieHeader.split(";")) {
-    const trimmed = part.trim();
-    const eq = trimmed.indexOf("=");
-    if (eq <= 0 || trimmed.slice(0, eq) !== name) continue;
-    const raw = trimmed.slice(eq + 1);
-    try {
-      return decodeURIComponent(raw);
-    } catch {
-      return raw;
-    }
+  try {
+    const normalized = new URL(origin).origin;
+    return collectAllowedOrigins(request, env).has(normalized);
+  } catch {
+    return false;
   }
-  return null;
-}
-
-function constantTimeTokenMatch(expected: string, actual: string): boolean {
-  const expectedDigest = createHash("sha256").update(expected).digest();
-  const actualDigest = createHash("sha256").update(actual).digest();
-  return timingSafeEqual(expectedDigest, actualDigest);
 }
 
 /**
- * Enforce optional `NABD_ACCESS_TOKEN` via `Authorization: Bearer` or
- * `nabd_access_token` cookie when configured in environment.
+ * Extract client IP for per-caller rate limiting.
+ *
+ * NABD-005 / NABD-006: لا يثق بترويسات البروكسي (`x-forwarded-for`, `x-real-ip`,
+ * `x-vercel-forwarded-for`) إلا عند وجود Reverse Proxy موثوق (`VERCEL=1` أو
+ * `NABD_TRUST_PROXY=true`) لمنع التلاعب بالـ IP عبر الترويسات.
  */
-export function isAuthorizedAccess(request: Request, configuredToken: string | undefined): boolean {
-  const expected = configuredToken?.trim();
-  if (!expected) return true;
+export function extractClientIp(
+  request: Request,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  if (env.VERCEL === "1") {
+    const vercelIp = request.headers.get("x-vercel-forwarded-for")?.split(",")[0]?.trim();
+    if (vercelIp) return vercelIp;
+  }
 
-  const authHeader = request.headers.get("authorization")?.trim() ?? "";
-  const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
-  const candidate =
-    bearerMatch?.[1]?.trim() ?? readCookieValue(request.headers.get("cookie"), "nabd_access_token");
-  if (!candidate) return false;
-  return constantTimeTokenMatch(expected, candidate);
-}
+  if (isTrustedReverseProxy(env)) {
+    const realIp = request.headers.get("x-real-ip")?.trim();
+    if (realIp) return realIp;
+    const forwardedIp = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim();
+    if (forwardedIp) return forwardedIp;
+  }
 
-/** Extract client IP for per-caller rate limiting across Vercel and Node proxies. */
-export function extractClientIp(request: Request): string {
-  const candidates = [
-    request.headers.get("x-vercel-forwarded-for")?.split(",")[0]?.trim(),
-    request.headers.get("x-real-ip")?.trim(),
-    request.headers.get("x-forwarded-for")?.split(",")[0]?.trim(),
-  ];
-  return candidates.find((ip) => Boolean(ip)) ?? "unknown";
+  return "direct";
 }
 
 export interface RateLimitResult {
@@ -178,18 +241,31 @@ export interface RateLimitResult {
   remaining: number;
 }
 
-/** In-memory sliding-window rate limiter with bounded key storage. */
+export interface RateLimiter {
+  check(key: string, now?: number): RateLimitResult;
+  clear(): void;
+  readonly distributed: boolean;
+}
+
+/**
+ * In-memory sliding-window rate limiter with bounded key storage.
+ *
+ * NABD-006: هذا المُقيِّد يعتمد على الذاكرة المحلية (`Map`) ومصمم لبيئة التطوير
+ * أو مثيل خادم واحد فقط. في النشر الموزع (Serverless / Multi-instance) لا يشارك
+ * الحصص بين النسخ، ويلزم ربط مخزن موزع مثل Upstash Redis للإنتاج الموزع.
+ */
 export function createSlidingWindowRateLimiter(options?: {
   maxRequests?: number;
   windowMs?: number;
   maxKeys?: number;
-}) {
+}): RateLimiter {
   const maxRequests = options?.maxRequests ?? RATE_LIMIT_MAX_REQUESTS;
   const windowMs = options?.windowMs ?? RATE_LIMIT_WINDOW_MS;
   const maxKeys = options?.maxKeys ?? RATE_LIMIT_MAX_KEYS;
   const hits = new Map<string, number[]>();
 
   return {
+    distributed: false,
     check(key: string, now = Date.now()): RateLimitResult {
       const cutoff = now - windowMs;
       const existing = hits.get(key) ?? [];
@@ -226,7 +302,12 @@ export function createSlidingWindowRateLimiter(options?: {
   };
 }
 
-/** Read and parse a JSON body bounded by `maxBytes`. */
+/**
+ * Read and parse a JSON body bounded strictly by UTF-8 `maxBytes`.
+ *
+ * NABD-004: يستخدم القراءة التدريجية عبر `ReadableStream` دون استدعاء `request.text()`
+ * غير المقيد، ويوقف القراءة فوراً عند تجاوز الحد.
+ */
 export async function readBoundedJson(
   request: Request,
   maxBytes = MAX_BODY_BYTES,
@@ -239,22 +320,120 @@ export async function readBoundedJson(
     }
   }
 
-  let raw: string;
-  try {
-    raw = await request.text();
-  } catch {
+  if (!request.body) {
     return { ok: false, reason: "invalid_json" };
   }
 
-  if (Buffer.byteLength(raw, "utf8") > maxBytes) {
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => {
+          /* ignore */
+        });
+        return { ok: false, reason: "too_large" };
+      }
+      chunks.push(value);
+    }
+  } catch {
+    await reader.cancel().catch(() => {
+      /* ignore */
+    });
+    return { ok: false, reason: "invalid_json" };
+  }
+
+  const combined = Buffer.concat(chunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength)));
+  if (combined.byteLength > maxBytes) {
     return { ok: false, reason: "too_large" };
   }
 
+  const raw = combined.toString("utf8");
   try {
     return { ok: true, data: JSON.parse(raw) };
   } catch {
     return { ok: false, reason: "invalid_json" };
   }
+}
+
+export interface LocalLlmConfig {
+  configured: boolean;
+  baseUrl: string | null;
+  model: string;
+  apiKey: string | null;
+  error?: string;
+}
+
+/**
+ * قراءة وتوثيق إعداد النموذج المحلي ديناميكياً من متغيرات البيئة (NABD-002).
+ * يقبل http و https فقط ويرفض أي بروتوكول آخر.
+ */
+export function resolveLocalLlmConfig(env: NodeJS.ProcessEnv = process.env): LocalLlmConfig {
+  const rawUrl = env.LOCAL_LLM_BASE_URL?.trim();
+  const model = env.LOCAL_LLM_MODEL?.trim() || "llama3";
+  const apiKey = env.LOCAL_LLM_API_KEY?.trim() || null;
+
+  if (!rawUrl) {
+    return {
+      configured: false,
+      baseUrl: null,
+      model,
+      apiKey,
+      error: "النموذج المحلي غير مهيأ — عيّن LOCAL_LLM_BASE_URL في متغيرات البيئة.",
+    };
+  }
+
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return {
+        configured: false,
+        baseUrl: null,
+        model,
+        apiKey,
+        error: "إعداد LOCAL_LLM_BASE_URL غير صالح: يجب أن يستخدم http أو https.",
+      };
+    }
+    const cleanPath = parsed.pathname.replace(/\/+$/, "");
+    return {
+      configured: true,
+      baseUrl: `${parsed.origin}${cleanPath}`,
+      model,
+      apiKey,
+    };
+  } catch {
+    return {
+      configured: false,
+      baseUrl: null,
+      model,
+      apiKey,
+      error: "إعداد LOCAL_LLM_BASE_URL غير صالح كعنوان URL.",
+    };
+  }
+}
+
+/** إخفاء أي مفاتيح أو توكنات محتملة من نصوص الأخطاء قبل إرسالها للعميل أو تسجيلها. */
+export function sanitizeErrorText(text: string, maxLen = 280): string {
+  const cleaned = text
+    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, "Bearer [REDACTED]")
+    .replace(/\b(sk|unorouter|ghp|gho|tvly)-[A-Za-z0-9_-]{8,}/gi, "$1-[REDACTED]")
+    .replace(/https?:\/\/[^\s"'<>]+/gi, (match) => {
+      try {
+        const u = new URL(match);
+        return u.username || u.password ? `${u.protocol}//[REDACTED]@${u.host}${u.pathname}` : match;
+      } catch {
+        return "[URL]";
+      }
+    })
+    .replace(/\s+/g, " ")
+    .trim();
+  return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen)}…` : cleaned;
 }
 
 function escapeTagContent(value: string): string {
