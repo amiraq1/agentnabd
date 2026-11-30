@@ -1,0 +1,38 @@
+{
+  "url": "http://127.0.0.1:8081/",
+  "viewports": {
+    "desktop": {
+      "width": 1280,
+      "height": 800,
+      "status": 200,
+      "title": "Nabd Agent",
+      "hasCanvas": false,
+      "bodyTextLen": 652,
+      "bodyTextHash": "d8e4f110f3fc70c528499eee6ff26f166e97e3dcde8d15c18ffd1374025b7273",
+      "bodyTextPrefix": "Nabd Agent PRO الإصدار الاحترافي محادثة جديدة المحادثة الوكيل مب",
+      "horizontalOverflow": false,
+      "consoleErrors": [],
+      "pageErrors": [],
+      "screenshot": "/workspace/screenshots/app-builder-built.png"
+    },
+    "mobile": {
+      "width": 390,
+      "height": 844,
+      "status": 200,
+      "title": "Nabd Agent",
+      "hasCanvas": false,
+      "bodyTextLen": 627,
+      "bodyTextHash": "ae3384ad06ae9847745214d54c3a0a090118fb55238b057c896db9844bbdb02a",
+      "bodyTextPrefix": "Nabd Agent PRO الإصدار الاحترافي محادثة جديدة المحادثة الوكيل مب",
+      "horizontalOverflow": false,
+      "consoleErrors": [],
+      "pageErrors": [],
+      "screenshot": "/workspace/screenshots/app-builder-built-mobile.png"
+    }
+  },
+  "brandWarnings": [],
+  "authWarnings": [],
+  "verdictFile": "/workspace/screenshots/app-builder-built.json",
+  "divergesFromBaseline": false,
+  "baselineReasons": []
+}

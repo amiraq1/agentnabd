@@ -1,0 +1,1279 @@
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import {
+  Activity,
+  ArrowUp,
+  Check,
+  ChevronDown,
+  Code,
+  Download,
+  FileText,
+  Folder,
+  Globe,
+  Menu,
+  MessageSquare,
+  Moon,
+  PanelRight,
+  Paperclip,
+  Plus,
+  Search,
+  Settings,
+  Shield,
+  Sparkles,
+  Square,
+  Sun,
+  Wrench,
+  X,
+} from "lucide-react";
+import { MarkdownView } from "@/components/nabd/MarkdownView";
+import {
+  FOCUSABLE,
+  MODELS,
+  SUGGESTIONS,
+  copyText,
+  enabledTools,
+  formatBytes,
+  formatStamp,
+  modelById,
+  nowTime,
+  readFileSafely,
+  type ChatMessage,
+  type Conversation,
+  type NavKey,
+  type PlanStatus,
+  type Policy,
+  type Settings as SettingsShape,
+  type StreamSpeed,
+  type ThemeMode,
+  type WorkspaceFile,
+} from "@/lib/nabd/catalog";
+import { activeConversation, activeProject, useNabd } from "@/lib/nabd/store";
+
+function PulseMark() {
+  return (
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M22 12h-4l-3 9L9 3l-3 9H2" />
+    </svg>
+  );
+}
+
+function When({ ts }: { ts: number }) {
+  const [text, setText] = useState("…");
+  useEffect(() => {
+    setText(formatStamp(ts));
+  }, [ts]);
+  return <time dateTime={new Date(ts).toISOString()}>{text}</time>;
+}
+
+const NAV: { id: NavKey; label: string; icon: typeof MessageSquare }[] = [
+  { id: "chat", label: "المحادثة", icon: MessageSquare },
+  { id: "agent", label: "الوكيل", icon: Sparkles },
+  { id: "projects", label: "المشاريع", icon: Folder },
+  { id: "files", label: "الملفات", icon: FileText },
+];
+
+const PLAN_LABEL: Record<PlanStatus, string> = {
+  running: "قيد التنفيذ",
+  awaiting: "بانتظار الموافقة",
+  done: "مكتمل",
+  denied: "رُفض بأمان",
+  stopped: "متوقف",
+};
+
+async function ingest(list: FileList | File[]) {
+  const entries: WorkspaceFile[] = [];
+  for (const file of list) {
+    entries.push({
+      id: `file-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      name: file.name,
+      type: file.type || "ملف",
+      size: formatBytes(file.size),
+      source: "مرفق",
+      content: await readFileSafely(file),
+    });
+  }
+  if (entries.length) useNabd.getState().addUploaded(entries);
+}
+
+function exportChat() {
+  const conv = activeConversation(useNabd.getState());
+  if (!conv?.messages.length) {
+    useNabd.getState().notify("لا توجد رسائل لتصديرها");
+    return;
+  }
+  const md = [
+    `# ${conv.title}`,
+    "",
+    ...conv.messages.map(
+      (msg) => `## ${msg.role === "user" ? "أنت" : "Nabd Agent"} (${msg.time})\n\n${msg.text}\n`,
+    ),
+  ].join("\n");
+  const blob = new Blob([md], { type: "text/markdown;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `nabd-${conv.id}.md`;
+  link.click();
+  URL.revokeObjectURL(url);
+  useNabd.getState().notify("تم تصدير Markdown");
+}
+
+function Sidebar() {
+  const nav = useNabd((s) => s.nav);
+  const conversations = useNabd((s) => s.conversations);
+  const activeId = useNabd((s) => s.activeConvId);
+  const projects = useNabd((s) => s.projects.length);
+  const files = useNabd((s) => s.files.length);
+  const tools = useNabd((s) => s.tools);
+  const endpoint = useNabd((s) => s.settings.endpoint);
+  const setNav = useNabd((s) => s.setNav);
+  const newChat = useNabd((s) => s.newChat);
+  const openConversation = useNabd((s) => s.openConversation);
+  const deleteConversation = useNabd((s) => s.deleteConversation);
+  const openDialog = useNabd((s) => s.openDialog);
+  const setSidebarOpen = useNabd((s) => s.setSidebarOpen);
+  const toggleCollapsed = useNabd((s) => s.toggleSidebarCollapsed);
+  const [query, setQuery] = useState("");
+  const [searchOn, setSearchOn] = useState(false);
+  const enabled = enabledTools(tools).length;
+  const q = query.trim().toLowerCase();
+  const recent = conversations.filter((conv) => !q || conv.title.toLowerCase().includes(q));
+
+  return (
+    <aside className="sidebar" aria-label="الشريط الجانبي">
+      <div className="side-head">
+        <div className="brand">
+          <span className="mark">
+            <PulseMark />
+          </span>
+          <div>
+            <div className="brand-name">
+              Nabd Agent <span className="pro">PRO</span>
+            </div>
+            <small>{endpoint ? "نقطة ربط جاهزة" : "الإصدار الاحترافي"}</small>
+          </div>
+        </div>
+        <button className="icon-btn desktop-only" type="button" aria-label="طي القائمة" onClick={toggleCollapsed}>
+          <PanelRight />
+        </button>
+        <button className="icon-btn mobile-only" type="button" aria-label="إغلاق القائمة" onClick={() => setSidebarOpen(false)}>
+          <X />
+        </button>
+      </div>
+
+      <button className="primary new-chat" type="button" id="newChatBtn" onClick={newChat}>
+        <Plus />
+        محادثة جديدة
+      </button>
+
+      <nav className="nav" aria-label="التنقل">
+        {NAV.map((item) => {
+          const Icon = item.icon;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              className={nav === item.id ? "nav-item active" : "nav-item"}
+              onClick={() => setNav(item.id)}
+            >
+              <Icon />
+              <span>{item.label}</span>
+              {item.id === "agent" ? <span className="count live">مباشر</span> : null}
+              {item.id === "projects" ? <span className="count">{projects}</span> : null}
+              {item.id === "files" ? <span className="count">{files}</span> : null}
+            </button>
+          );
+        })}
+        <button type="button" className="nav-item" onClick={() => openDialog({ type: "tools" })}>
+          <Wrench />
+          <span>الأدوات والصلاحيات</span>
+          <span className="count">{enabled}</span>
+        </button>
+      </nav>
+
+      <div className="history-head">
+        <span className="section-label">المحادثات الأخيرة</span>
+        <button
+          className="icon-btn tiny"
+          type="button"
+          aria-label="بحث في المحادثات"
+          onClick={() => {
+            setSearchOn((v) => !v);
+            setQuery("");
+          }}
+        >
+          <Search />
+        </button>
+      </div>
+      {searchOn ? (
+        <input
+          className="search"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          placeholder="ابحث في السجل"
+          aria-label="بحث في السجل"
+        />
+      ) : null}
+      <div className="recent-list" role="list">
+        {recent.length === 0 ? <div className="empty">لا توجد محادثات مطابقة</div> : null}
+        {recent.map((conv) => (
+          <div key={conv.id} className={conv.id === activeId ? "recent active" : "recent"} role="listitem">
+            <button
+              type="button"
+              className="recent-open"
+              onClick={() => openConversation(conv.id)}
+              onKeyDown={(e) => {
+                if (e.key === "Delete") {
+                  e.preventDefault();
+                  deleteConversation(conv.id);
+                }
+              }}
+            >
+              <i className={conv.mode === "agent" ? "dot agent" : "dot"} />
+              <span className="recent-copy">
+                <span>{conv.title}</span>
+                <small>
+                  <When ts={conv.updatedAt} />
+                </small>
+              </span>
+            </button>
+            <button className="icon-btn tiny" type="button" aria-label="حذف المحادثة" onClick={() => deleteConversation(conv.id)}>
+              <X />
+            </button>
+          </div>
+        ))}
+      </div>
+      <div className="side-foot">
+        <span className="avatar" aria-hidden="true">
+          ن
+        </span>
+        <div>
+          <strong>مساحة العمل</strong>
+          <small>{endpoint ? endpoint : "معاينة محلية"}</small>
+        </div>
+        <button className="icon-btn" type="button" aria-label="الإعدادات" onClick={() => openDialog({ type: "settings" })}>
+          <Settings />
+        </button>
+      </div>
+    </aside>
+  );
+}
+
+function Topbar() {
+  const collapsed = useNabd((s) => s.sidebarCollapsed);
+  const setSidebarOpen = useNabd((s) => s.setSidebarOpen);
+  const toggleCollapsed = useNabd((s) => s.toggleSidebarCollapsed);
+  const modelId = useNabd((s) => s.selectedModel);
+  const setModel = useNabd((s) => s.setModel);
+  const endpoint = useNabd((s) => s.settings.endpoint);
+  const project = useNabd(activeProject);
+  const setActiveProject = useNabd((s) => s.setActiveProject);
+  const inspectorOpen = useNabd((s) => s.inspectorOpen);
+  const toggleInspector = useNabd((s) => s.toggleInspector);
+  const toggleTheme = useNabd((s) => s.toggleTheme);
+  const theme = useNabd((s) => s.theme);
+  const [open, setOpen] = useState(false);
+  const model = modelById(modelId);
+  const menuId = useId();
+
+  useEffect(() => {
+    const close = () => setOpen(false);
+    window.addEventListener("nabd-escape", close);
+    return () => window.removeEventListener("nabd-escape", close);
+  }, []);
+
+  return (
+    <header className="topbar">
+      <div className="top-start">
+        <button className="icon-btn mobile-only" type="button" aria-label="فتح القائمة" onClick={() => setSidebarOpen(true)}>
+          <Menu />
+        </button>
+        {collapsed ? (
+          <button className="icon-btn desktop-only" type="button" aria-label="إظهار القائمة" onClick={toggleCollapsed}>
+            <PanelRight />
+          </button>
+        ) : null}
+        <div className="model-picker">
+          <button
+            type="button"
+            className="model-trigger"
+            aria-haspopup="listbox"
+            aria-expanded={open}
+            aria-controls={menuId}
+            onClick={() => setOpen((v) => !v)}
+          >
+            <i className={`dot tone-${model.tone}`} />
+            <span className="model-name">{model.name}</span>
+            <span className="model-tag">{model.tag}</span>
+            <ChevronDown />
+          </button>
+          {open ? (
+            <div className="model-menu" id={menuId} role="listbox">
+              {MODELS.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  role="option"
+                  aria-selected={item.id === model.id}
+                  className={item.id === model.id ? "model-option selected" : "model-option"}
+                  onClick={() => {
+                    setModel(item.id);
+                    setOpen(false);
+                  }}
+                >
+                  <i className={`dot tone-${item.tone}`} />
+                  <span>
+                    <strong>{item.name}</strong>
+                    <small>{item.desc}</small>
+                  </span>
+                  <span className="tag">{item.tag}</span>
+                </button>
+              ))}
+            </div>
+          ) : null}
+        </div>
+        {project ? (
+          <span className="chip">
+            <Folder />
+            {project.name}
+            <button type="button" aria-label="إلغاء المشروع" onClick={() => setActiveProject(null)}>
+              ×
+            </button>
+          </span>
+        ) : null}
+      </div>
+      <div className="top-end">
+        <span className={endpoint ? "status live" : "status"} title={endpoint || "لا يوجد خادم، الردود محلية"}>
+          <i />
+          <span className="status-label">{endpoint ? "مرتبط" : "معاينة"}</span>
+        </span>
+        <button
+          className="icon-btn"
+          type="button"
+          aria-label="لوحة تتبع الوكيل"
+          aria-pressed={inspectorOpen}
+          onClick={toggleInspector}
+        >
+          <PanelRight />
+        </button>
+        <button className="icon-btn" type="button" aria-label="تصدير المحادثة" onClick={exportChat}>
+          <Download />
+        </button>
+        <button className="icon-btn" type="button" aria-label="تبديل المظهر" onClick={toggleTheme}>
+          {theme === "light" ? <Sun /> : <Moon />}
+        </button>
+        <button className="icon-btn" type="button" aria-label="لوحة الأوامر" onClick={() => useNabd.getState().openDialog({ type: "command" })}>
+          <Search />
+        </button>
+      </div>
+    </header>
+  );
+}
+
+function AgentCard({ conv, msg }: { conv: Conversation; msg: ChatMessage }) {
+  const plan = msg.agentPlan;
+  const resolve = useNabd((s) => s.resolveApproval);
+  if (!plan) return null;
+  return (
+    <div className="agent-card">
+      <div className="agent-head">
+        <span>خطة التنفيذ</span>
+        <span className={`badge ${plan.status}`}>{PLAN_LABEL[plan.status]}</span>
+      </div>
+      {plan.steps.map((step) => (
+        <div key={step.title} className="step">
+          <span className="step-mark" aria-hidden="true">
+            {step.status === "done" ? <Check /> : step.status === "running" ? <Activity /> : step.status === "awaiting" ? "!" : "•"}
+          </span>
+          <div className="step-body">
+            <div className="step-title">
+              <strong>{step.title}</strong>
+              <span className="tool-pill">{step.tool}</span>
+              {step.duration ? <span className="dur">{step.duration}</span> : null}
+            </div>
+            {step.detail ? <div className="detail">{step.detail}</div> : null}
+          </div>
+        </div>
+      ))}
+      {plan.status === "awaiting" && plan.pendingApproval ? (
+        <div className="gate">
+          <strong>بوابة الموافقة · {plan.pendingApproval.tool}</strong>
+          <p className="detail">{plan.pendingApproval.reason}</p>
+          <div className="cmd">{plan.pendingApproval.command}</div>
+          <div className="gate-actions">
+            <button className="primary" type="button" onClick={() => resolve(conv.id, msg.id, true)}>
+              موافقة والمتابعة
+            </button>
+            <button className="ghost" type="button" onClick={() => resolve(conv.id, msg.id, false)}>
+              رفض الأمر
+            </button>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function ChatPane() {
+  const conv = useNabd(activeConversation);
+  const mode = useNabd((s) => s.mode);
+  const setMode = useNabd((s) => s.setMode);
+  const busy = useNabd((s) => s.busy);
+  const pending = useNabd((s) => s.pendingAttachments);
+  const tools = useNabd((s) => s.tools);
+  const web = useNabd((s) => s.webEnabled);
+  const epoch = useNabd((s) => s.composerEpoch);
+  const sendMessage = useNabd((s) => s.sendMessage);
+  const stop = useNabd((s) => s.stop);
+  const toggleWeb = useNabd((s) => s.toggleWeb);
+  const removePending = useNabd((s) => s.removePending);
+  const openDialog = useNabd((s) => s.openDialog);
+  const setFeedback = useNabd((s) => s.setFeedback);
+  const regenerate = useNabd((s) => s.regenerate);
+  const [draft, setDraft] = useState("");
+  const [over, setOver] = useState(false);
+  const scRef = useRef<HTMLDivElement>(null);
+  const stick = useRef(true);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
+  const dragDepth = useRef(0);
+
+  useEffect(() => {
+    setDraft("");
+  }, [epoch]);
+
+  useEffect(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 168)}px`;
+  }, [draft]);
+
+  useLayoutEffect(() => {
+    const node = scRef.current;
+    if (node && stick.current) node.scrollTop = node.scrollHeight;
+  }, [conv?.id, conv?.messages, busy]);
+
+  const canSend = !busy && (draft.trim().length > 0 || pending.length > 0);
+
+  return (
+    <section className="view" aria-label="المحادثة">
+      <div
+        className="scroll"
+        ref={scRef}
+        onScroll={(e) => {
+          const node = e.currentTarget;
+          stick.current = node.scrollHeight - node.scrollTop - node.clientHeight < 140;
+        }}
+      >
+        {!conv?.messages.length ? (
+          <div className="welcome">
+            <div className="welcome-mark" aria-hidden="true">
+              <PulseMark />
+            </div>
+            <p className="eyebrow" dir="ltr">
+              NABD AGENT
+            </p>
+            <h1>كيف ننجز المهمة اليوم؟</h1>
+            <p className="sub">
+              اسأل، ابحث، أو شغّل الوكيل ليضع خطة ويطلب موافقتك قبل أوامر الطرفية. الربط بخادم Go يتم عبر SSE من الإعدادات.
+            </p>
+            <div className="suggestions">
+              {SUGGESTIONS.map((card) => {
+                const Icon = card.title.includes("تدقيق") ? Shield : card.title.includes("بحث") ? Globe : card.title.includes("Go") ? Code : FileText;
+                return (
+                  <button
+                    key={card.title}
+                    type="button"
+                    className="suggestion"
+                    onClick={() => {
+                      setMode(card.mode);
+                      setDraft(card.prompt);
+                      inputRef.current?.focus();
+                    }}
+                  >
+                    <span className={`sug-icon ${card.tone}`}>
+                      <Icon />
+                    </span>
+                    <span>
+                      <strong>{card.title}</strong>
+                      <small className="sub">{card.detail}</small>
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        ) : (
+          <div className="thread">
+            {conv.messages.map((msg) => (
+              <article key={msg.id} className={`msg ${msg.role}${msg.error ? " error" : ""}`}>
+                <div className="meta">
+                  <strong>{msg.role === "user" ? "أنت" : "Nabd Agent"}</strong>
+                  {msg.mode === "agent" ? <span className="pill">Agent</span> : null}
+                  <span>{msg.time || nowTime()}</span>
+                </div>
+                <div className="bubble">
+                  {msg.role === "user" ? (
+                    <>
+                      {msg.text}
+                      {msg.attachments?.length ? (
+                        <div className="attach-row">
+                          {msg.attachments.map((name) => (
+                            <span key={name} className="chip">
+                              <Paperclip />
+                              {name}
+                            </span>
+                          ))}
+                        </div>
+                      ) : null}
+                    </>
+                  ) : msg.streaming && !msg.text ? (
+                    <span className="thinking">
+                      <Activity /> يكتب الآن
+                    </span>
+                  ) : (
+                    <MarkdownView text={msg.text} />
+                  )}
+                  {msg.agentPlan ? <AgentCard conv={conv} msg={msg} /> : null}
+                </div>
+                {msg.role === "assistant" && !msg.streaming && msg.text ? (
+                  <div className="actions">
+                    <button
+                      className="text-btn"
+                      type="button"
+                      onClick={() => {
+                        void copyText(msg.text).then((ok) =>
+                          useNabd.getState().notify(ok ? "نُسخ النص" : "تعذّر النسخ"),
+                        );
+                      }}
+                    >
+                      نسخ
+                    </button>
+                    <button className="text-btn" type="button" onClick={() => regenerate(conv.id, msg.id)}>
+                      إعادة توليد
+                    </button>
+                    <button
+                      className={msg.feedback === "up" ? "text-btn on" : "text-btn"}
+                      type="button"
+                      onClick={() => setFeedback(conv.id, msg.id)}
+                    >
+                      مفيد
+                    </button>
+                  </div>
+                ) : null}
+              </article>
+            ))}
+          </div>
+        )}
+      </div>
+
+      <div className="composer-dock">
+        <div className="mode-switch" role="tablist" aria-label="وضع العمل">
+          <button
+            type="button"
+            className={mode === "chat" ? "mode-btn selected" : "mode-btn"}
+            role="tab"
+            aria-selected={mode === "chat"}
+            onClick={() => setMode("chat")}
+          >
+            <MessageSquare /> محادثة
+          </button>
+          <button
+            type="button"
+            className={mode === "agent" ? "mode-btn selected" : "mode-btn"}
+            role="tab"
+            aria-selected={mode === "agent"}
+            onClick={() => setMode("agent")}
+          >
+            <Sparkles /> وكيل
+          </button>
+        </div>
+        <div
+          className={over ? "composer over" : "composer"}
+          onDragEnter={(e) => {
+            e.preventDefault();
+            dragDepth.current += 1;
+            setOver(true);
+          }}
+          onDragOver={(e) => e.preventDefault()}
+          onDragLeave={() => {
+            dragDepth.current -= 1;
+            if (dragDepth.current <= 0) {
+              dragDepth.current = 0;
+              setOver(false);
+            }
+          }}
+          onDrop={(e) => {
+            e.preventDefault();
+            dragDepth.current = 0;
+            setOver(false);
+            if (e.dataTransfer.files.length) void ingest(e.dataTransfer.files);
+          }}
+        >
+          {pending.length ? (
+            <div className="pending">
+              {pending.map((file) => (
+                <span key={file.id} className="chip">
+                  <Paperclip />
+                  {file.name}
+                  <button type="button" aria-label={`إزالة ${file.name}`} onClick={() => removePending(file.id)}>
+                    ×
+                  </button>
+                </span>
+              ))}
+            </div>
+          ) : null}
+          <textarea
+            id="promptInput"
+            ref={inputRef}
+            rows={1}
+            value={draft}
+            placeholder={mode === "agent" ? "صف المهمة. سيُطلب إذنك قبل أوامر الطرفية." : "اكتب رسالتك أو صف المهمة"}
+            aria-label="الرسالة"
+            onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                if (!canSend) return;
+                stick.current = true;
+                const value = draft;
+                setDraft("");
+                void sendMessage(value);
+              }
+            }}
+          />
+          <div className="composer-tools">
+            <div className="chips">
+              <button className="chip-btn" type="button" onClick={() => fileRef.current?.click()}>
+                <Paperclip /> إرفاق
+              </button>
+              <button className={web ? "chip-btn on" : "chip-btn"} type="button" aria-pressed={web} onClick={toggleWeb}>
+                <Globe /> بحث
+              </button>
+              <button className="chip-btn" type="button" onClick={() => openDialog({ type: "tools" })}>
+                <Wrench /> الأدوات ({enabledTools(tools).length})
+              </button>
+            </div>
+            <div className="row">
+              <span className="hint">{mode === "agent" ? "بوابة الموافقة نشطة" : "Enter للإرسال"}</span>
+              {busy ? (
+                <button className="stop-btn" id="stopBtn" type="button" aria-label="إيقاف" onClick={stop}>
+                  <Square />
+                </button>
+              ) : (
+                <button
+                  className="send-btn"
+                  id="sendBtn"
+                  type="button"
+                  aria-label="إرسال"
+                  disabled={!canSend}
+                  onClick={() => {
+                    stick.current = true;
+                    const value = draft;
+                    setDraft("");
+                    void sendMessage(value);
+                  }}
+                >
+                  <ArrowUp />
+                </button>
+              )}
+            </div>
+          </div>
+          <input
+            ref={fileRef}
+            type="file"
+            hidden
+            multiple
+            onChange={(e) => {
+              if (e.target.files) void ingest(e.target.files);
+              e.target.value = "";
+            }}
+          />
+        </div>
+        <p className="disclaimer">قد يخطئ Nabd Agent. راجع المخرجات قبل الاعتماد عليها.</p>
+      </div>
+    </section>
+  );
+}
+
+function ProjectsPane() {
+  const projects = useNabd((s) => s.projects);
+  const activeId = useNabd((s) => s.activeProjectId);
+  const setActive = useNabd((s) => s.setActiveProject);
+  const remove = useNabd((s) => s.deleteProject);
+  const openDialog = useNabd((s) => s.openDialog);
+  return (
+    <section className="view subview" aria-label="المشاريع">
+      <div className="subhead">
+        <div>
+          <h2>المشاريع</h2>
+          <p className="sub">تعليمات كل مشروع تُطبَّق على المحادثة المرتبطة به.</p>
+        </div>
+        <button className="primary" type="button" onClick={() => openDialog({ type: "project" })}>
+          <Plus /> مشروع
+        </button>
+      </div>
+      <div className="grid">
+        {projects.map((project) => (
+          <article key={project.id} className={project.id === activeId ? "project active" : "project"}>
+            <div className="card-top">
+              <h3>{project.name}</h3>
+              {project.id === activeId ? <span className="pill">نشط</span> : null}
+            </div>
+            <p>{project.desc}</p>
+            <div className="prompt-preview">{project.prompt}</div>
+            <div className="card-actions">
+              <button className="primary" type="button" onClick={() => setActive(project.id)}>
+                {project.id === activeId ? "فتح المحادثة" : "تفعيل"}
+              </button>
+              <button className="ghost" type="button" onClick={() => remove(project.id)}>
+                حذف
+              </button>
+            </div>
+          </article>
+        ))}
+      </div>
+    </section>
+  );
+}
+
+function FilesPane() {
+  const files = useNabd((s) => s.files);
+  const openDialog = useNabd((s) => s.openDialog);
+  const attach = useNabd((s) => s.attachExisting);
+  const remove = useNabd((s) => s.deleteFile);
+  const fileRef = useRef<HTMLInputElement>(null);
+  return (
+    <section className="view subview" aria-label="الملفات">
+      <div className="subhead">
+        <div>
+          <h2>الملفات</h2>
+          <p className="sub">تُقرأ الملفات النصية حتى 512 ك.ب داخل المتصفح.</p>
+        </div>
+        <button className="primary" type="button" onClick={() => fileRef.current?.click()}>
+          <Plus /> رفع
+        </button>
+      </div>
+      <div className="files">
+        {files.map((file) => (
+          <article key={file.id} className="file-card">
+            <div className="file-top">
+              <div>
+                <div className="file-name">{file.name}</div>
+                <div className="file-meta">
+                  {file.type} · <span dir="ltr">{file.size}</span> · {file.source}
+                </div>
+              </div>
+              <FileText />
+            </div>
+            <div className="file-actions">
+              <button className="ghost" type="button" onClick={() => openDialog({ type: "preview", fileId: file.id })}>
+                معاينة
+              </button>
+              <button className="primary" type="button" onClick={() => attach(file.id)}>
+                إرفاق
+              </button>
+              <button className="text-btn" type="button" onClick={() => remove(file.id)}>
+                حذف
+              </button>
+            </div>
+          </article>
+        ))}
+      </div>
+      <input
+        ref={fileRef}
+        hidden
+        type="file"
+        multiple
+        onChange={(e) => {
+          if (e.target.files) void ingest(e.target.files);
+          e.target.value = "";
+        }}
+      />
+    </section>
+  );
+}
+
+function Inspector() {
+  const tab = useNabd((s) => s.inspectorTab);
+  const setTab = useNabd((s) => s.setInspectorTab);
+  const conv = useNabd(activeConversation);
+  const close = useNabd((s) => s.toggleInspector);
+  const project = useNabd(activeProject);
+  const model = useNabd((s) => s.selectedModel);
+  const endpoint = useNabd((s) => s.settings.endpoint);
+  const tools = useNabd((s) => s.tools);
+  const prompt = useNabd((s) => s.settings.systemPrompt);
+  const enabled = enabledTools(tools).length;
+  return (
+    <aside className="inspector" aria-label="تتبع الوكيل">
+      <div className="insp-head">
+        <strong>متابع التنفيذ</strong>
+        <button className="icon-btn tiny" type="button" aria-label="إغلاق اللوحة" onClick={close}>
+          <X />
+        </button>
+      </div>
+      <div className="tabs" role="tablist">
+        {(
+          [
+            ["trace", "السجل"],
+            ["terminal", "الطرفية"],
+            ["context", "السياق"],
+          ] as const
+        ).map(([id, label]) => (
+          <button key={id} type="button" className={tab === id ? "on" : ""} onClick={() => setTab(id)}>
+            {label}
+          </button>
+        ))}
+      </div>
+      <div className="insp-body">
+        {!conv ? <div className="empty">ابدأ مهمة في وضع الوكيل ليظهر السجل هنا.</div> : null}
+        {conv && tab === "trace" && conv.traces.length === 0 ? <div className="empty">لا استدعاءات بعد.</div> : null}
+        {conv && tab === "trace"
+          ? conv.traces.map((trace, index) => (
+              <article key={`${trace.title}-${index}`} className="trace">
+                <div className="trace-top">
+                  <strong>{trace.title}</strong>
+                  <span className="dur">{trace.duration}</span>
+                </div>
+                <div className="tool-pill">{trace.tool}</div>
+                <div className="detail">{trace.detail}</div>
+              </article>
+            ))
+          : null}
+        {conv && tab === "terminal" ? <pre className="term">{conv.terminalLog || "$ لا مخرجات بعد"}</pre> : null}
+        {conv && tab === "context" ? (
+          <article className="trace">
+            <div className="detail">النموذج: {modelById(model).name}</div>
+            <div className="detail">المشروع: {project?.name ?? "عام"}</div>
+            <div className="detail">الربط: {endpoint || "محاكاة محلية"}</div>
+            <div className="detail">
+              الأدوات: {enabled} / {tools.length}
+            </div>
+            <div className="detail">التعليمات: {project?.prompt || prompt}</div>
+          </article>
+        ) : null}
+      </div>
+    </aside>
+  );
+}
+
+function Dialogs() {
+  const dialog = useNabd((s) => s.dialog);
+  const close = useNabd((s) => s.closeDialog);
+  const ref = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!dialog || !ref.current) return;
+    const root = ref.current;
+    const items = () =>
+      [...root.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((el) => el.offsetParent !== null);
+    items()[0]?.focus();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Tab") return;
+      const list = items();
+      const first = list[0];
+      const last = list[list.length - 1];
+      if (!first || !last) return;
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+    root.addEventListener("keydown", onKey);
+    return () => root.removeEventListener("keydown", onKey);
+  }, [dialog]);
+
+  if (!dialog) return null;
+  return (
+    <div
+      className="backdrop"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) close();
+      }}
+    >
+      <div className={dialog.type === "command" ? "modal cmd" : "modal"} role="dialog" aria-modal="true" ref={ref}>
+        {dialog.type === "tools" ? <ToolsDialog /> : null}
+        {dialog.type === "settings" ? <SettingsDialog /> : null}
+        {dialog.type === "project" ? <ProjectDialog /> : null}
+        {dialog.type === "preview" ? <PreviewDialog fileId={dialog.fileId ?? ""} /> : null}
+        {dialog.type === "command" ? <CommandDialog /> : null}
+      </div>
+    </div>
+  );
+}
+
+function ToolsDialog() {
+  const tools = useNabd((s) => s.tools);
+  const save = useNabd((s) => s.saveTools);
+  const close = useNabd((s) => s.closeDialog);
+  const [draft, setDraft] = useState<Record<string, Policy>>(() =>
+    Object.fromEntries(tools.map((tool) => [tool.id, tool.policy])),
+  );
+  return (
+    <>
+      <div className="modal-head">
+        <div>
+          <h2>الأدوات والصلاحيات</h2>
+          <p>اختر ما يُسمح للوكيل باستخدامه، وما يحتاج موافقة.</p>
+        </div>
+        <button className="icon-btn" type="button" aria-label="إغلاق" onClick={close}>
+          <X />
+        </button>
+      </div>
+      <div className="tool-list">
+        {tools.map((tool) => (
+          <div key={tool.id} className="tool-row">
+            <div className="tool-copy">
+              <strong>{tool.name}</strong>
+              <small>{tool.desc}</small>
+            </div>
+            <select
+              className="policy"
+              aria-label={`سياسة ${tool.name}`}
+              value={draft[tool.id] ?? tool.policy}
+              onChange={(e) => setDraft((prev) => ({ ...prev, [tool.id]: e.target.value as Policy }))}
+            >
+              <option value="auto">تلقائي</option>
+              <option value="ask">يتطلب موافقة</option>
+              <option value="off">معطّل</option>
+            </select>
+          </div>
+        ))}
+      </div>
+      <div className="modal-foot">
+        <button className="ghost" type="button" onClick={close}>
+          إلغاء
+        </button>
+        <button className="primary" type="button" onClick={() => save(draft)}>
+          حفظ الصلاحيات
+        </button>
+      </div>
+    </>
+  );
+}
+
+function SettingsDialog() {
+  const theme = useNabd((s) => s.theme);
+  const settings = useNabd((s) => s.settings);
+  const save = useNabd((s) => s.saveSettings);
+  const reset = useNabd((s) => s.resetDemo);
+  const close = useNabd((s) => s.closeDialog);
+  const notify = useNabd((s) => s.notify);
+  const [draftTheme, setDraftTheme] = useState<ThemeMode>(theme);
+  const [draft, setDraft] = useState<SettingsShape>(settings);
+  return (
+    <>
+      <div className="modal-head">
+        <div>
+          <h2>الإعدادات والربط</h2>
+          <p>المظهر، حرارة النموذج، ونقطة خادم Go.</p>
+        </div>
+        <button className="icon-btn" type="button" aria-label="إغلاق" onClick={close}>
+          <X />
+        </button>
+      </div>
+      <div className="form">
+        <div className="form-2">
+          <label>
+            <span className="field-label">المظهر</span>
+            <select className="select" value={draftTheme} onChange={(e) => setDraftTheme(e.target.value as ThemeMode)}>
+              <option value="auto">حسب النظام</option>
+              <option value="light">فاتح</option>
+              <option value="dark">داكن</option>
+            </select>
+          </label>
+          <label>
+            <span className="field-label">سرعة المعاينة</span>
+            <select
+              className="select"
+              value={draft.streamSpeed}
+              onChange={(e) => setDraft({ ...draft, streamSpeed: e.target.value as StreamSpeed })}
+            >
+              <option value="fast">سريعة</option>
+              <option value="normal">متوازنة</option>
+              <option value="instant">فورية</option>
+            </select>
+          </label>
+        </div>
+        <label>
+          <span className="field-label">درجة الإبداع: {draft.temperature.toFixed(1)}</span>
+          <input
+            className="field"
+            type="range"
+            min={0}
+            max={1}
+            step={0.1}
+            value={draft.temperature}
+            onChange={(e) => setDraft({ ...draft, temperature: Number(e.target.value) })}
+          />
+        </label>
+        <label>
+          <span className="field-label">تعليمات عامة</span>
+          <textarea
+            className="field"
+            value={draft.systemPrompt}
+            onChange={(e) => setDraft({ ...draft, systemPrompt: e.target.value })}
+          />
+        </label>
+        <label>
+          <span className="field-label">نقطة الخادم</span>
+          <input
+            className="field ltr"
+            dir="ltr"
+            placeholder="/api/chat أو https://…"
+            value={draft.endpoint}
+            onChange={(e) => setDraft({ ...draft, endpoint: e.target.value })}
+          />
+          <span className="field-label">فارغ يعني معاينة محلية. الخارج يتطلب HTTPS، ومهلة الخمول 45 ثانية.</span>
+        </label>
+      </div>
+      <div className="modal-foot spread">
+        <button className="danger" type="button" onClick={reset}>
+          استعادة الافتراضي
+        </button>
+        <div className="row">
+          <button className="ghost" type="button" onClick={close}>
+            إغلاق
+          </button>
+          <button
+            className="primary"
+            type="button"
+            onClick={() => {
+              const result = save(draftTheme, draft);
+              if (!result.ok) notify(result.reason);
+            }}
+          >
+            حفظ
+          </button>
+        </div>
+      </div>
+    </>
+  );
+}
+
+function ProjectDialog() {
+  const add = useNabd((s) => s.addProject);
+  const close = useNabd((s) => s.closeDialog);
+  const notify = useNabd((s) => s.notify);
+  const [name, setName] = useState("");
+  const [desc, setDesc] = useState("");
+  const [prompt, setPrompt] = useState("");
+  return (
+    <>
+      <div className="modal-head">
+        <div>
+          <h2>مشروع جديد</h2>
+          <p>اجمع التعليمات الخاصة بمهمة واحدة.</p>
+        </div>
+        <button className="icon-btn" type="button" aria-label="إغلاق" onClick={close}>
+          <X />
+        </button>
+      </div>
+      <div className="form">
+        <label>
+          <span className="field-label">الاسم</span>
+          <input className="field" value={name} onChange={(e) => setName(e.target.value)} placeholder="مثال: Nabd Go" />
+        </label>
+        <label>
+          <span className="field-label">وصف قصير</span>
+          <input className="field" value={desc} onChange={(e) => setDesc(e.target.value)} />
+        </label>
+        <label>
+          <span className="field-label">تعليمات الوكيل</span>
+          <textarea className="field" value={prompt} onChange={(e) => setPrompt(e.target.value)} />
+        </label>
+      </div>
+      <div className="modal-foot">
+        <button className="ghost" type="button" onClick={close}>
+          إلغاء
+        </button>
+        <button
+          className="primary"
+          type="button"
+          onClick={() => {
+            if (!name.trim()) {
+              notify("أدخل اسم المشروع");
+              return;
+            }
+            add({ name: name.trim(), desc: desc.trim(), prompt: prompt.trim() });
+          }}
+        >
+          إنشاء
+        </button>
+      </div>
+    </>
+  );
+}
+
+function PreviewDialog({ fileId }: { fileId: string }) {
+  const file = useNabd((s) => s.files.find((item) => item.id === fileId));
+  const attach = useNabd((s) => s.attachExisting);
+  const close = useNabd((s) => s.closeDialog);
+  return (
+    <>
+      <div className="modal-head">
+        <div>
+          <h2>{file?.name ?? "الملف"}</h2>
+          <p>
+            {file ? `${file.type} · ${file.size} · ${file.source}` : "غير موجود"}
+          </p>
+        </div>
+        <button className="icon-btn" type="button" aria-label="إغلاق" onClick={close}>
+          <X />
+        </button>
+      </div>
+      <pre className="preview" dir="ltr">
+        {file?.content || "لا يوجد محتوى محفوظ"}
+      </pre>
+      <div className="modal-foot">
+        <button className="ghost" type="button" onClick={close}>
+          إغلاق
+        </button>
+        <button className="primary" type="button" disabled={!file} onClick={() => file && attach(file.id)}>
+          إرفاق في المحادثة
+        </button>
+      </div>
+    </>
+  );
+}
+
+function CommandDialog() {
+  const conversations = useNabd((s) => s.conversations);
+  const [query, setQuery] = useState("");
+  const [index, setIndex] = useState(0);
+  const close = useNabd((s) => s.closeDialog);
+  const commands = [
+    { label: "محادثة جديدة", meta: "إجراء", run: () => useNabd.getState().newChat() },
+    { label: "وضع الوكيل", meta: "وضع", run: () => useNabd.getState().setNav("agent") },
+    { label: "وضع المحادثة", meta: "وضع", run: () => useNabd.getState().setNav("chat") },
+    { label: "تبديل المظهر", meta: "مظهر", run: () => useNabd.getState().toggleTheme() },
+    { label: "الأدوات والصلاحيات", meta: "أدوات", run: () => useNabd.getState().openDialog({ type: "tools" }) },
+    { label: "الإعدادات والربط", meta: "إعدادات", run: () => useNabd.getState().openDialog({ type: "settings" }) },
+    { label: "المشاريع", meta: "انتقال", run: () => useNabd.getState().setNav("projects") },
+    { label: "الملفات", meta: "انتقال", run: () => useNabd.getState().setNav("files") },
+    ...conversations.map((conv) => ({
+      label: conv.title,
+      meta: conv.mode === "agent" ? "وكيل" : "محادثة",
+      run: () => useNabd.getState().openConversation(conv.id),
+    })),
+  ].filter((item) => item.label.toLowerCase().includes(query.trim().toLowerCase()));
+
+  useEffect(() => {
+    setIndex(0);
+  }, [query]);
+
+  return (
+    <>
+      <div className="cmd-search">
+        <Search />
+        <input
+          autoFocus
+          aria-label="أمر أو محادثة"
+          placeholder="أمر أو اسم محادثة"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "ArrowDown") {
+              e.preventDefault();
+              setIndex((i) => Math.min(commands.length - 1, i + 1));
+            } else if (e.key === "ArrowUp") {
+              e.preventDefault();
+              setIndex((i) => Math.max(0, i - 1));
+            } else if (e.key === "Enter") {
+              e.preventDefault();
+              const cmd = commands[index];
+              close();
+              cmd?.run();
+            }
+          }}
+        />
+        <kbd className="kbd">esc</kbd>
+      </div>
+      <div className="cmd-list" role="listbox">
+        {commands.map((cmd, i) => (
+          <button
+            key={cmd.label + cmd.meta}
+            type="button"
+            className={i === index ? "cmd-item on" : "cmd-item"}
+            onMouseEnter={() => setIndex(i)}
+            onClick={() => {
+              close();
+              cmd.run();
+            }}
+          >
+            <span>{cmd.label}</span>
+            <small>{cmd.meta}</small>
+          </button>
+        ))}
+        {commands.length === 0 ? <div className="empty">لا نتائج</div> : null}
+      </div>
+    </>
+  );
+}
+
+export function Workspace() {
+  const collapsed = useNabd((s) => s.sidebarCollapsed);
+  const drawer = useNabd((s) => s.sidebarOpen);
+  const inspector = useNabd((s) => s.inspectorOpen);
+  const nav = useNabd((s) => s.nav);
+  const theme = useNabd((s) => s.theme);
+  const toast = useNabd((s) => s.toast);
+  const dialog = useNabd((s) => s.dialog);
+  const setSidebarOpen = useNabd((s) => s.setSidebarOpen);
+  const closeDialog = useNabd((s) => s.closeDialog);
+
+  useEffect(() => {
+    void useNabd.persist.rehydrate();
+  }, []);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+  }, [theme]);
+
+  useEffect(() => {
+    const cfg = window.NABD_CONFIG?.endpoint;
+    if (typeof cfg === "string" && cfg.trim() && !useNabd.getState().settings.endpoint) {
+      useNabd.setState((state) => ({ settings: { ...state.settings, endpoint: cfg.trim() } }));
+    }
+  }, []);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        useNabd.getState().openDialog({ type: "command" });
+        return;
+      }
+      if (e.key === "Escape") {
+        if (useNabd.getState().dialog) closeDialog();
+        else if (useNabd.getState().sidebarOpen) setSidebarOpen(false);
+        else window.dispatchEvent(new Event("nabd-escape"));
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [closeDialog, setSidebarOpen]);
+
+  return (
+    <div className={`shell${collapsed ? " is-collapsed" : ""}${drawer ? " is-drawer" : ""}`}>
+      {drawer ? <button className="scrim" type="button" aria-label="إغلاق القائمة" onClick={() => setSidebarOpen(false)} /> : null}
+      <Sidebar />
+      <div className="main">
+        <Topbar />
+        <div className="stage">
+          {nav === "projects" ? <ProjectsPane /> : nav === "files" ? <FilesPane /> : <ChatPane />}
+          {inspector ? <Inspector /> : null}
+        </div>
+      </div>
+      <p className="sr-only" role="status">
+        {toast ?? ""}
+      </p>
+      {dialog ? <Dialogs /> : null}
+      {toast ? <div className="toast">{toast}</div> : null}
+    </div>
+  );
+}
