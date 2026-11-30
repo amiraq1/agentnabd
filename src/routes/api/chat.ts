@@ -29,17 +29,23 @@ const ATTEMPT_TIMEOUT_MS = 30_000;
 
 /** معرّف نموذج الواجهة ← معرّف UnoRouter المجاني. */
 const MODEL_MAP: Record<string, string> = {
-  auto: "deepseek-v4.1-flash:free",
+  auto: "gemini-3-flash:free",
   anthropic: "claude-haiku-5-5:free",
   google: "gemini-3-flash:free",
   openai: "gpt-4o:free",
-  openrouter: "deepseek-v4.1-flash:free",
-  local: "deepseek-v4.1-flash:free",
+  openrouter: "gemini-3-flash:free",
+  local: "gemini-3-flash:free",
 };
 
-/** سلسلة التبديل عند حد الطلبات أو عطل مزود. */
+/**
+ * سلسلة التبديل عند أي فشل — بما فيه 401/403. ثبت حيًا 2026-11-30
+ * أن بعض النماذج المجانية ترفض المفتاح نفسه (deepseek-v4.1-flash
+ * وgpt-4o يرجّعان 401) بينما غيرها يقبله (gemini-3-flash وclaude-haiku-5-5
+ * يبثّان بنجاح)، فالتبديل لا يتوقف عند خطأ المصادقة.
+ */
 const FALLBACKS = [
-  "deepseek-v4.1-flash:free",
+  "gemini-3-flash:free",
+  "claude-haiku-5-5:free",
   "minimax-m3.1-flash:free",
   "glm-5.3-flash:free",
   "qwen3.8-max:free",
@@ -192,9 +198,11 @@ export const Route = createFileRoute("/api/chat")({
           }
 
           lastStatus = upstream.status;
-          if (upstream.status === 401 || upstream.status === 403) {
-            return new Response(BAD_KEY_AR, { status: 200, headers: PLAIN });
-          }
+          // لا نرجع فورًا عند 401/403: بعض النماذج المجانية ترفض المفتاح
+          // بينما غيرها يقبله (ثبت حيًا 2026-11-30 أن deepseek-v4.1-flash
+          // وgpt-4o يرجّعان 401 بينما gemini-3-flash وclaude-haiku-5-5
+          // يبثّان بنجاح)، فنجرّب النموذج التالي في السلسلة.
+          console.warn("[api/chat] upstream", upstream.status, "model", model);
           try {
             await upstream.text();
           } catch {
@@ -202,6 +210,9 @@ export const Route = createFileRoute("/api/chat")({
           }
         }
 
+        if (lastStatus === 401 || lastStatus === 403) {
+          return new Response(BAD_KEY_AR, { status: 200, headers: PLAIN });
+        }
         return new Response(`${FAILED_AR} (آخر حالة HTTP: ${lastStatus})`, {
           status: 200,
           headers: PLAIN,
