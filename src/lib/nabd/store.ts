@@ -2,7 +2,6 @@ import { create } from "zustand";
 import { createJSONStorage, persist, type StateStorage } from "zustand/middleware";
 import {
   DEFAULT_TOOLS,
-  IDLE_TIMEOUT_MS,
   LEGACY_STORAGE_KEY,
   MAX_PERSISTED_FILE_CHARS,
   SEED_CONVERSATIONS,
@@ -30,6 +29,7 @@ import {
   type ToolInfo,
   type WorkspaceFile,
 } from "@/lib/nabd/catalog";
+import { streamEndpoint } from "@/lib/nabd/stream";
 
 export interface NabdState {
   theme: ThemeMode;
@@ -178,71 +178,6 @@ function patchMessage(conv: Conversation, msgId: string, recipe: (msg: ChatMessa
   };
 }
 
-function firstString(...vals: unknown[]) {
-  for (const value of vals) if (typeof value === "string" && value) return value;
-  return "";
-}
-
-function extractDelta(raw: string) {
-  const trimmed = raw.trim();
-  if (!trimmed || (trimmed[0] !== "{" && trimmed[0] !== "[")) return raw;
-  try {
-    const data = JSON.parse(trimmed) as {
-      delta?: string | { text?: string };
-      text?: string;
-      content?: string;
-      response?: string;
-      choices?: { delta?: { content?: string }; text?: string }[];
-    };
-    const choice = data.choices?.[0];
-    const deltaText = typeof data.delta === "string" ? data.delta : data.delta?.text;
-    return firstString(deltaText, data.text, data.content, data.response, choice?.delta?.content, choice?.text);
-  } catch {
-    return raw;
-  }
-}
-
-async function* readHttpStream(res: Response, signal: AbortSignal) {
-  const sse = (res.headers.get("content-type") || "").includes("text/event-stream");
-  if (!res.body) return;
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buf = "";
-  try {
-    while (true) {
-      if (signal.aborted) return;
-      const { done, value } = await reader.read();
-      if (done) break;
-      buf += decoder.decode(value, { stream: true });
-      if (!sse) {
-        yield buf;
-        buf = "";
-        continue;
-      }
-      let sep = buf.indexOf("\n\n");
-      while (sep !== -1) {
-        const frame = buf.slice(0, sep);
-        buf = buf.slice(sep + 2);
-        for (const line of frame.split("\n")) {
-          if (!line.startsWith("data:")) continue;
-          const payload = line.slice(5).trim();
-          if (payload === "[DONE]") return;
-          yield extractDelta(payload);
-        }
-        sep = buf.indexOf("\n\n");
-      }
-    }
-    const tail = buf + decoder.decode();
-    if (tail && !sse) yield tail;
-  } finally {
-    try {
-      await reader.cancel();
-    } catch {
-      /* already closed */
-    }
-  }
-}
-
 async function* streamResponse(
   conv: Conversation,
   promptText: string,
@@ -270,36 +205,7 @@ async function* streamResponse(
         .filter((msg) => !msg.streaming && msg.text)
         .map((msg) => ({ role: msg.role, content: msg.text })),
     };
-    let watchdog: ReturnType<typeof setTimeout> | null = null;
-    let idle = false;
-    const kick = () => {
-      if (watchdog) clearTimeout(watchdog);
-      watchdog = setTimeout(() => {
-        idle = true;
-        controller?.abort();
-      }, IDLE_TIMEOUT_MS);
-    };
-    kick();
-    try {
-      const res = await fetch(endpoint, {
-        method: "POST",
-        signal,
-        credentials: "same-origin",
-        headers: { "Content-Type": "application/json", Accept: "text/event-stream, text/plain" },
-        body: JSON.stringify(payload),
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      if (!res.body) throw new Error("الخادم لا يدعم البث التدريجي");
-      for await (const chunk of readHttpStream(res, signal)) {
-        kick();
-        if (chunk) yield chunk;
-      }
-    } catch (err) {
-      if (idle) throw new Error("انتهت مهلة الخمول (45 ثانية) دون بيانات من الخادم");
-      throw err;
-    } finally {
-      if (watchdog) clearTimeout(watchdog);
-    }
+    yield* streamEndpoint({ endpoint, payload, signal });
     return;
   }
 

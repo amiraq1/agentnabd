@@ -530,6 +530,35 @@ export function normalizeEndpoint(
   return { ok: true, value: v, external };
 }
 
+/**
+ * Validate `window.NABD_CONFIG?.endpoint` through `normalizeEndpoint` without
+ * overriding an endpoint the user has already configured.
+ */
+export function resolveConfiguredEndpoint(
+  rawEndpoint: unknown,
+  currentEndpoint: string,
+  origin: string,
+): string | null {
+  if (currentEndpoint.trim() || typeof rawEndpoint !== "string") return null;
+  const checked = normalizeEndpoint(rawEndpoint, origin);
+  if (!checked.ok || !checked.value) return null;
+  return checked.value;
+}
+
+/**
+ * Keep the welcome screen anchored at the top when a conversation has no
+ * messages; only auto-scroll to the bottom when messages exist and sticky
+ * tracking is active.
+ */
+export function computeChatScrollTop(input: {
+  hasMessages: boolean;
+  isSticky: boolean;
+  scrollHeight: number;
+}): number | null {
+  if (!input.hasMessages) return 0;
+  return input.isSticky ? input.scrollHeight : null;
+}
+
 export function reconcileConversations(list: Conversation[] | undefined): Conversation[] {
   return (list ?? []).map((conv) => ({
     ...conv,

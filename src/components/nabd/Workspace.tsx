@@ -29,6 +29,7 @@ import {
   FOCUSABLE,
   MODELS,
   SUGGESTIONS,
+  computeChatScrollTop,
   copyText,
   enabledTools,
   formatBytes,
@@ -36,6 +37,7 @@ import {
   modelById,
   nowTime,
   readFileSafely,
+  resolveConfiguredEndpoint,
   type ChatMessage,
   type Conversation,
   type NavKey,
@@ -450,7 +452,13 @@ function ChatPane() {
 
   useLayoutEffect(() => {
     const node = scRef.current;
-    if (node && stick.current) node.scrollTop = node.scrollHeight;
+    if (!node) return;
+    const nextTop = computeChatScrollTop({
+      hasMessages: Boolean(conv?.messages.length),
+      isSticky: stick.current,
+      scrollHeight: node.scrollHeight,
+    });
+    if (nextTop !== null) node.scrollTop = nextTop;
   }, [conv?.id, conv?.messages, busy]);
 
   const canSend = !busy && (draft.trim().length > 0 || pending.length > 0);
@@ -1235,9 +1243,13 @@ export function Workspace() {
   }, [theme]);
 
   useEffect(() => {
-    const cfg = window.NABD_CONFIG?.endpoint;
-    if (typeof cfg === "string" && cfg.trim() && !useNabd.getState().settings.endpoint) {
-      useNabd.setState((state) => ({ settings: { ...state.settings, endpoint: cfg.trim() } }));
+    const endpoint = resolveConfiguredEndpoint(
+      window.NABD_CONFIG?.endpoint,
+      useNabd.getState().settings.endpoint,
+      window.location.origin,
+    );
+    if (endpoint) {
+      useNabd.setState((state) => ({ settings: { ...state.settings, endpoint } }));
     }
   }, []);
 
