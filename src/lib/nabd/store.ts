@@ -90,7 +90,7 @@ const DEFAULT_SETTINGS: Settings = {
   streamSpeed: "fast",
   temperature: 0.4,
   systemPrompt: "أجب بالعربية بدقة هندسية ووضوح، واستعمل الجداول والأمثلة عند الحاجة.",
-  endpoint: "",
+  endpoint: "/api/chat",
 };
 
 function freshConversations(): Conversation[] {
@@ -913,7 +913,17 @@ export const useNabd = create<NabdState>()(
           projects: data.projects ?? current.projects,
           files: data.files ?? current.files,
           conversations: reconcileConversations(data.conversations ?? current.conversations),
-          settings: { ...current.settings, ...(data.settings ?? {}) },
+          settings: {
+            ...current.settings,
+            ...(data.settings ?? {}),
+            // ترحيل لمرة واحدة: من ترك العنوان فارغًا (وضع المعاينة) قبل
+            // وجود الباكند، ينتقل إلى /api/chat. من يفرغه لاحقًا من
+            // الإعدادات يبقى فارغًا خلال الجلسة، ويعود للباكند عند إعادة
+            // التحميل — وضع المعاينة المحلي لم يعد خيارًا محفوظًا.
+            endpoint: (data.settings?.endpoint ?? "").trim()
+              ? data.settings!.endpoint
+              : current.settings.endpoint,
+          },
           pendingAttachments: [],
           busy: false,
           toast: null,
