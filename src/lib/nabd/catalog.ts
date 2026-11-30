@@ -545,6 +545,11 @@ export function resolveConfiguredEndpoint(
   return checked.value;
 }
 
+/** Allow only http(s), same-origin single-slash paths, or fragment anchors (blocks `//host`). */
+export function isSafeMarkdownHref(href: string): boolean {
+  return /^(https?:\/\/|\/(?!\/)|#)/i.test(href.trim());
+}
+
 /**
  * Keep the welcome screen anchored at the top when a conversation has no
  * messages; only auto-scroll to the bottom when messages exist and sticky

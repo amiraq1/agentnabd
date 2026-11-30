@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from "react";
 import { Check, Copy } from "lucide-react";
-import { copyText } from "@/lib/nabd/catalog";
+import { copyText, isSafeMarkdownHref } from "@/lib/nabd/catalog";
 
 function Inline({ text }: { text: string }) {
   const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\([^)]+\))/g);
@@ -15,9 +15,10 @@ function Inline({ text }: { text: string }) {
       );
     }
     const link = part.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
-    if (link && /^(https?:\/\/|\/|#)/i.test(link[2] ?? "")) {
+    const href = link?.[2]?.trim() ?? "";
+    if (link && isSafeMarkdownHref(href)) {
       return (
-        <a key={index} className="md-link" href={link[2]} target="_blank" rel="noopener noreferrer nofollow">
+        <a key={index} className="md-link" href={href} target="_blank" rel="noopener noreferrer nofollow">
           {link[1]}
         </a>
       );
