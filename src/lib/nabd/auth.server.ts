@@ -3,6 +3,9 @@ import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypt
 export const NABD_SESSION_COOKIE = "nabd_session";
 export const SESSION_TTL_SECONDS = 12 * 60 * 60;
 
+/** يُسجَّل التحذير مرة واحدة لكل عملية بدل كل طلب غير مصادق. */
+let hasLoggedMissingAuthConfig = false;
+
 export type AuthMode = "token" | "better-auth" | "dev-open" | "unconfigured";
 
 export type AuthResolution =
@@ -332,6 +335,17 @@ export async function authorizeApiRequest(
       mode: "dev-open",
       method: "dev_open",
     };
+  }
+
+  // تشخيص على الخادم فقط: رسالة العميل تبقى عامة ولا تذكر أي متغيّر بيئة.
+  if (!hasLoggedMissingAuthConfig) {
+    hasLoggedMissingAuthConfig = true;
+    console.error(
+      "[auth] API is fail-closed: no authentication is configured. " +
+        "Set NABD_ACCESS_TOKEN (recommended) or NABD_SESSION_SECRET, or enable " +
+        "VITE_AUTH_ENABLED=true with a working identity provider. " +
+        "/api/chat and /api/agent/approve return 503 until then.",
+    );
   }
 
   return {
