@@ -1793,6 +1793,14 @@ textarea.field {
 }
 
 @media (max-width: 959px) {
+  .sidebar {
+    pointer-events: none;
+  }
+
+  .shell.is-drawer .sidebar {
+    pointer-events: auto;
+  }
+
   .inspector {
     position: fixed;
     inset: 0;

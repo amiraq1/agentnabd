@@ -720,7 +720,7 @@ export const useNabd = create<NabdState>()(
       setInspectorTab: (inspectorTab) => set({ inspectorTab }),
       toggleSidebarCollapsed: () => set((state) => ({ sidebarCollapsed: !state.sidebarCollapsed })),
       setSidebarOpen: (sidebarOpen) => set({ sidebarOpen }),
-      openDialog: (dialog) => set({ dialog }),
+      openDialog: (dialog) => set({ dialog, sidebarOpen: false }),
       closeDialog: () => set({ dialog: null }),
       notify: (message) => {
         if (toastTimer) clearTimeout(toastTimer);
