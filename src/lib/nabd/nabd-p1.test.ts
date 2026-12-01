@@ -36,6 +36,7 @@ import {
   isBlockedIpAddress,
   toOpenAiToolSpecs,
   validateSafePublicHttpsUrl,
+  type PinnedRequest,
 } from "./agent/tools.server.ts";
 
 function makeChatRequest(
@@ -993,13 +994,13 @@ describe("NABD-001 — Tool Registry, Zod Validation, SSRF & Path Safety", () =>
     const registry = createToolRegistry();
     const ctl = new AbortController();
 
-    const slowFetch: typeof fetch = (_url, init) =>
+    const slowPinned: PinnedRequest = (_url, _address, _family, init) =>
       new Promise((_resolve, reject) => {
-        if (init?.signal?.aborted) {
+        if (init.signal.aborted) {
           reject(new DOMException("Aborted", "AbortError"));
           return;
         }
-        init?.signal?.addEventListener(
+        init.signal.addEventListener(
           "abort",
           () => reject(new DOMException("Aborted", "AbortError")),
           { once: true },
@@ -1014,13 +1015,56 @@ describe("NABD-001 — Tool Registry, Zod Validation, SSRF & Path Safety", () =>
         signal: ctl.signal,
         attachments: [],
         env: {},
-        fetchImpl: slowFetch,
+        fetchImpl: fetch,
         dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
+        pinnedRequestImpl: slowPinned,
       },
     );
 
     ctl.abort();
     await assert.rejects(() => execPromise, { name: "AbortError" });
+  });
+
+  it("pins the web fetch to the validated IP instead of re-resolving DNS (C4)", async () => {
+    const registry = createToolRegistry();
+    const seen: { url?: string; address?: string; family?: number; aborted?: boolean } = {};
+    let dnsCalls = 0;
+
+    const pinned: PinnedRequest = async (url, address, family, init) => {
+      seen.url = url.href;
+      seen.address = address;
+      seen.family = family;
+      seen.aborted = init.signal.aborted;
+      return new Response("محتوى من العنوان المثبَّت", {
+        status: 200,
+        headers: { "content-type": "text/plain" },
+      });
+    };
+
+    const result = await registry.web!.execute!(
+      { action: "fetch_url", url: "https://example.com/docs" },
+      {
+        requestId: "r1",
+        subjectId: "u1",
+        signal: new AbortController().signal,
+        attachments: [],
+        env: {},
+        fetchImpl: fetch,
+        dnsLookup: async () => {
+          dnsCalls += 1;
+          return [{ address: "93.184.216.34", family: 4 }];
+        },
+        pinnedRequestImpl: pinned,
+      },
+    );
+
+    assert.equal(result.ok, true);
+    assert.equal(dnsCalls, 1, "DNS is resolved once, during validation");
+    assert.equal(seen.address, "93.184.216.34", "the fetch must connect to the validated IP");
+    assert.equal(seen.family, 4);
+    assert.equal(seen.url, "https://example.com/docs");
+    assert.equal(seen.aborted, false);
+    if (result.ok) assert.match(result.summary, /example\.com/);
   });
 });
 

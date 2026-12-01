@@ -31,6 +31,7 @@ import {
 import {
   createToolRegistry,
   toOpenAiToolSpecs,
+  type PinnedRequest,
   type ToolDefinition,
   type ToolResult,
 } from "./tools.server.ts";
@@ -44,6 +45,8 @@ export interface AgentEngineDeps {
   maxLoops?: number;
   workspaceRoot?: string;
   dnsLookup?: (hostname: string) => Promise<{ address: string; family: number }[]>;
+  /** جالب HTTPS مثبَّت على IP مُتحقَّق منه (يُستبدل في الاختبارات). */
+  pinnedRequestImpl?: PinnedRequest;
 }
 
 interface RawToolCallAcc {
@@ -949,6 +952,7 @@ export async function runAgentLoopStream(options: {
             fetchImpl,
             workspaceRoot: deps.workspaceRoot,
             dnsLookup: deps.dnsLookup,
+            pinnedRequestImpl: deps.pinnedRequestImpl,
           });
           const checkedOut = tool.resultSchema.safeParse(rawOut);
           execRes = checkedOut.success
@@ -1378,6 +1382,7 @@ export async function resumeAgentApproval(options: {
       fetchImpl,
       workspaceRoot: deps.workspaceRoot,
       dnsLookup: deps.dnsLookup,
+      pinnedRequestImpl: deps.pinnedRequestImpl,
     });
     const checkedOut = tool.resultSchema.safeParse(rawOut);
     execRes = checkedOut.success

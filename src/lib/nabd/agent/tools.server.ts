@@ -1,7 +1,9 @@
 import { lookup } from "node:dns/promises";
 import { readFile, realpath, stat } from "node:fs/promises";
+import https from "node:https";
 import net from "node:net";
 import path from "node:path";
+import { Readable } from "node:stream";
 import { z } from "zod";
 import type { Policy, ToolImplementationStatus, ToolInfo } from "../catalog.ts";
 import { sanitizeErrorText } from "../chat.server.ts";
@@ -17,7 +19,16 @@ export interface ToolExecutionContext {
   fetchImpl: typeof fetch;
   workspaceRoot?: string;
   dnsLookup?: (hostname: string) => Promise<{ address: string; family: number }[]>;
+  /**
+   * جالب HTTPS مثبَّت على IP تم التحقق منه — يُستبدل في الاختبارات.
+   * الافتراضي هو `defaultPinnedRequest` (node:https + lookup مُثبَّت).
+   */
+  pinnedRequestImpl?: PinnedRequest;
 }
+
+export type SafeUrlResult =
+  | { ok: true; url: URL; address: string; family: number }
+  | { ok: false; reason: string };
 
 export const ToolResultSchema = z.object({
   ok: z.boolean(),
@@ -95,11 +106,71 @@ export function isBlockedIpAddress(rawIp: string): boolean {
   return true;
 }
 
+/**
+ * نوع جالب HTTPS الذي يتصل بعنوان IP محدد مسبقاً بينما يبقى التحقق من شهادة TLS
+ * على اسم المضيف نفسه (SNI + checkServerIdentity) — يمنع DNS rebinding/TOCTOU.
+ */
+export type PinnedRequest = (
+  url: URL,
+  address: string,
+  family: number,
+  init: { signal: AbortSignal; headers?: Record<string, string> },
+) => Promise<Response>;
+
+/**
+ * جالب HTTPS يتصل حصراً بالعنوان الذي تم التحقق منه، دون إعادة تحليل DNS بين
+ * الفحص والجلب. لا يتبع إعادة التوجيه أبداً (المستدعي يرفض 3xx).
+ */
+export const defaultPinnedRequest: PinnedRequest = (url, address, family, init) =>
+  new Promise((resolve, reject) => {
+    if (init.signal.aborted) {
+      reject(new DOMException("Aborted", "AbortError"));
+      return;
+    }
+    const req = https.request(
+      {
+        protocol: "https:",
+        host: url.hostname,
+        port: url.port || 443,
+        path: `${url.pathname}${url.search}`,
+        method: "GET",
+        headers: {
+          host: url.host,
+          accept: init.headers?.accept ?? "*/*",
+          // بلا ضغط تلقائي: الحجم يُقاس على البايتات الفعلية.
+          "accept-encoding": "identity",
+        },
+        servername: url.hostname,
+        // الثبيت: أي اسم مضيف يُحلّ إلى هذا العنوان بالضبط، ولا DNS ثانٍ.
+        lookup: (_hostname, _options, callback) => callback(null, address, family),
+        signal: init.signal,
+      },
+      (res) => {
+        const headers = new Headers();
+        for (const [key, value] of Object.entries(res.headers)) {
+          if (Array.isArray(value)) {
+            for (const item of value) headers.append(key, item);
+          } else if (value !== undefined) {
+            headers.set(key, String(value));
+          }
+        }
+        const body = Readable.toWeb(res) as unknown as ReadableStream<Uint8Array>;
+        resolve(new Response(body, { status: res.statusCode ?? 502, headers }));
+      },
+    );
+    req.on("error", reject);
+    req.end();
+  });
+
+/**
+ * يتحقق من رابط HTTPS عام ويُعيد **العنوان الذي تم التحقق منه** أيضاً، كي يتم
+ * الجلب منه مباشرة بدل ترك `fetch` يعيد تحليل DNS (TOCTOU / DNS rebinding).
+ */
 export async function validateSafePublicHttpsUrl(
   rawUrl: string,
   dnsLookup: (hostname: string) => Promise<{ address: string; family: number }[]> = (h) =>
     lookup(h, { all: true }),
-): Promise<{ ok: true; url: URL } | { ok: false; reason: string }> {
+): Promise<SafeUrlResult> {
   let url: URL;
   try {
     url = new URL(rawUrl);
@@ -127,7 +198,8 @@ export async function validateSafePublicHttpsUrl(
     if (isBlockedIpAddress(host)) {
       return { ok: false, reason: "ممنوع الوصول إلى عناوين IP الخاصة أو المحلية" };
     }
-    return { ok: true, url };
+    const address = host.replace(/^\[|\]$/g, "");
+    return { ok: true, url, address, family: net.isIPv6(address) ? 6 : 4 };
   }
 
   try {
@@ -140,11 +212,11 @@ export async function validateSafePublicHttpsUrl(
         return { ok: false, reason: "النطاق يشير إلى عنوان IP داخلي أو محجوز (SSRF)" };
       }
     }
+    const pinned = records[0]!;
+    return { ok: true, url, address: pinned.address, family: pinned.family };
   } catch {
     return { ok: false, reason: "تعذّر فحص DNS للنطاق المطلوب" };
   }
-
-  return { ok: true, url };
 }
 
 async function readResponseTextBounded(res: Response, maxBytes: number): Promise<string> {
@@ -430,11 +502,11 @@ export function createToolRegistry(): Record<string, ToolDefinition<any, ToolRes
           throw new DOMException("Aborted", "AbortError");
         }
 
-        const res = await ctx.fetchImpl(check.url.href, {
-          method: "GET",
-          redirect: "manual",
-          headers: { accept: "text/plain, text/markdown, application/json, text/html" },
+        // C4: الاتصال بالعنوان المُتحقَّق منه فقط — لا إعادة تحليل DNS بين الفحص والجلب.
+        const pinnedRequest = ctx.pinnedRequestImpl ?? defaultPinnedRequest;
+        const res = await pinnedRequest(check.url, check.address, check.family, {
           signal: ctx.signal,
+          headers: { accept: "text/plain, text/markdown, application/json, text/html" },
         });
         if (res.status >= 300 && res.status < 400) {
           await res.body?.cancel().catch(() => { /* ignore */ });
