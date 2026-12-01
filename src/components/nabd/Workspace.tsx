@@ -710,9 +710,16 @@ function ChatPane() {
   const [over, setOver] = useState(false);
   const [plusOpen, setPlusOpen] = useState(false);
   const [awayFromBottom, setAwayFromBottom] = useState(false);
+  const [liveStatus, setLiveStatus] = useState("");
   const scRef = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
   const prevFocusSeqRef = useRef(composerFocusSeq);
+  const prevMsgStateRef = useRef<{
+    convId: string | null;
+    msgId: string | null;
+    streaming: boolean;
+    awaiting: boolean;
+  } | null>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const plusRef = useRef<HTMLDivElement>(null);
@@ -747,6 +754,69 @@ function ChatPane() {
     stick.current = true;
     setAwayFromBottom(false);
   }, [conv?.id]);
+
+  const lastMsg = conv?.messages.at(-1);
+  const lastMsgId = lastMsg?.id ?? null;
+  const lastMsgRole = lastMsg?.role ?? null;
+  const lastMsgStreaming = Boolean(lastMsg?.streaming);
+  const lastMsgError = Boolean(lastMsg?.error);
+  const lastMsgIncomplete = Boolean(lastMsg?.incomplete);
+  const lastMsgAborted = Boolean(lastMsg?.aborted);
+  const lastMsgApprovalTool =
+    lastMsg?.role === "assistant" && lastMsg.agentPlan?.status === "awaiting"
+      ? (lastMsg.agentPlan.pendingApproval?.tool ?? null)
+      : null;
+  const lastMsgAwaiting = Boolean(lastMsgApprovalTool);
+
+  useEffect(() => {
+    const convId = conv?.id ?? null;
+    const prev = prevMsgStateRef.current;
+    prevMsgStateRef.current = {
+      convId,
+      msgId: lastMsgId,
+      streaming: lastMsgStreaming,
+      awaiting: lastMsgAwaiting,
+    };
+
+    if (!prev || prev.convId !== convId) {
+      setLiveStatus("");
+      return;
+    }
+    if (lastMsgRole !== "assistant") return;
+
+    if (lastMsgAwaiting && !prev.awaiting) {
+      setLiveStatus(`بانتظار الموافقة على أداة ${lastMsgApprovalTool ?? ""}`.trim());
+      return;
+    }
+
+    if (lastMsgStreaming && (!prev.streaming || prev.msgId !== lastMsgId)) {
+      setLiveStatus("");
+      return;
+    }
+
+    const finishedNow =
+      (prev.msgId === lastMsgId && prev.streaming && !lastMsgStreaming) ||
+      (prev.msgId !== lastMsgId && !lastMsgStreaming);
+    if (!finishedNow || lastMsgAwaiting) return;
+
+    if (lastMsgIncomplete) {
+      setLiveStatus("انقطع البث مع الاحتفاظ بالرد الجزئي.");
+    } else if (lastMsgError) {
+      setLiveStatus("حدث خطأ أثناء توليد الرد.");
+    } else if (!lastMsgAborted) {
+      setLiveStatus("اكتمل رد المساعد.");
+    }
+  }, [
+    conv?.id,
+    lastMsgId,
+    lastMsgRole,
+    lastMsgStreaming,
+    lastMsgError,
+    lastMsgIncomplete,
+    lastMsgAborted,
+    lastMsgAwaiting,
+    lastMsgApprovalTool,
+  ]);
 
   useEffect(() => {
     const resize = () => {
@@ -813,7 +883,7 @@ function ChatPane() {
             <h1>كيف أساعدك اليوم؟</h1>
           </div>
         ) : (
-          <div className="thread">
+          <div className="thread" role="log" aria-busy={busy}>
             {conv.messages.map((msg) => (
               <article key={msg.id} className={`msg ${msg.role}${msg.error ? " error" : ""}`}>
                 <div className="meta">
@@ -1156,6 +1226,9 @@ function ChatPane() {
         </div>
         <p className="disclaimer">قد يخطئ Nabd Agent. راجع المخرجات قبل الاعتماد عليها.</p>
       </div>
+      <p className="sr-only" aria-live="polite" aria-atomic="true">
+        {liveStatus}
+      </p>
     </section>
   );
 }
