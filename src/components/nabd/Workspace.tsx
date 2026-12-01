@@ -1,6 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import {
   Activity,
+  ArrowDown,
   ArrowUp,
   Check,
   ChevronDown,
@@ -50,7 +51,7 @@ import {
   type ThemeMode,
   type WorkspaceFile,
 } from "@/lib/nabd/catalog";
-import { activeConversation, activeProject, useNabd } from "@/lib/nabd/store";
+import { COMPOSER_DRAFT_KEY, activeConversation, activeProject, useNabd } from "@/lib/nabd/store";
 import { utf8ByteLength } from "@/lib/nabd/context";
 import {
   MAX_MESSAGE_CHARS,
@@ -632,6 +633,25 @@ function AgentCard({ conv, msg }: { conv: Conversation; msg: ChatMessage }) {
   );
 }
 
+function readComposerDraft(): string {
+  if (typeof localStorage === "undefined") return "";
+  try {
+    return localStorage.getItem(COMPOSER_DRAFT_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function writeComposerDraft(value: string): void {
+  if (typeof localStorage === "undefined") return;
+  try {
+    if (value) localStorage.setItem(COMPOSER_DRAFT_KEY, value);
+    else localStorage.removeItem(COMPOSER_DRAFT_KEY);
+  } catch {
+    // ignore quota / private mode storage errors
+  }
+}
+
 function ChatPane() {
   const conv = useNabd(activeConversation);
   const mode = useNabd((s) => s.mode);
@@ -650,21 +670,53 @@ function ChatPane() {
   const regenerate = useNabd((s) => s.regenerate);
   const [draft, setDraft] = useState("");
   const [over, setOver] = useState(false);
+  const [awayFromBottom, setAwayFromBottom] = useState(false);
   const scRef = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
+  const prevEpochRef = useRef(epoch);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const dragDepth = useRef(0);
 
+  const syncDraft = (next: string) => {
+    setDraft(next);
+    writeComposerDraft(next);
+  };
+
   useEffect(() => {
+    const saved = readComposerDraft();
+    if (saved) setDraft(saved);
+  }, []);
+
+  useEffect(() => {
+    if (prevEpochRef.current === epoch) return;
+    prevEpochRef.current = epoch;
     setDraft("");
+    writeComposerDraft("");
   }, [epoch]);
 
   useEffect(() => {
-    const el = inputRef.current;
-    if (!el) return;
-    el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 168)}px`;
+    stick.current = true;
+    setAwayFromBottom(false);
+  }, [conv?.id]);
+
+  useEffect(() => {
+    const resize = () => {
+      const el = inputRef.current;
+      if (!el) return;
+      const vh = window.visualViewport?.height ?? window.innerHeight;
+      const maxHeight = Math.max(88, Math.round(vh * 0.4));
+      el.style.height = "auto";
+      el.style.height = `${Math.min(el.scrollHeight, maxHeight)}px`;
+      el.style.overflowY = el.scrollHeight > maxHeight ? "auto" : "hidden";
+    };
+    resize();
+    window.addEventListener("nabd-vv-resize", resize);
+    window.addEventListener("resize", resize);
+    return () => {
+      window.removeEventListener("nabd-vv-resize", resize);
+      window.removeEventListener("resize", resize);
+    };
   }, [draft]);
 
   useLayoutEffect(() => {
@@ -679,6 +731,16 @@ function ChatPane() {
   }, [conv?.id, conv?.messages, busy]);
 
   const canSend = !busy && (draft.trim().length > 0 || pending.length > 0);
+  const jumpToLatest = () => {
+    stick.current = true;
+    setAwayFromBottom(false);
+    const node = scRef.current;
+    if (!node) return;
+    const reduced =
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    node.scrollTo({ top: node.scrollHeight, behavior: reduced ? "auto" : "smooth" });
+  };
 
   return (
     <section className="view" aria-label="المحادثة">
@@ -687,7 +749,9 @@ function ChatPane() {
         ref={scRef}
         onScroll={(e) => {
           const node = e.currentTarget;
-          stick.current = node.scrollHeight - node.scrollTop - node.clientHeight < 140;
+          const atBottom = node.scrollHeight - node.scrollTop - node.clientHeight < 80;
+          stick.current = atBottom;
+          setAwayFromBottom(!atBottom && Boolean(conv?.messages.length));
         }}
       >
         {!conv?.messages.length ? (
@@ -712,7 +776,7 @@ function ChatPane() {
                     className="suggestion"
                     onClick={() => {
                       setMode(card.mode);
-                      setDraft(card.prompt);
+                      syncDraft(card.prompt);
                       inputRef.current?.focus();
                     }}
                   >
@@ -775,6 +839,11 @@ function ChatPane() {
                   )}
                   {msg.agentPlan ? <AgentCard conv={conv} msg={msg} /> : null}
                 </div>
+                {msg.role === "assistant" && !msg.streaming && msg.incomplete ? (
+                  <div className="interrupted-bar" role="status">
+                    <span>انقطع البث — احتُفظ بالنص المستلم، يمكنك إعادة المحاولة يدوياً.</span>
+                  </div>
+                ) : null}
                 {msg.role === "assistant" && !msg.streaming && msg.text ? (
                   <div className="actions">
                     <button
@@ -804,6 +873,14 @@ function ChatPane() {
             ))}
           </div>
         )}
+        {awayFromBottom && conv?.messages.length ? (
+          <div className="jump-wrap">
+            <button type="button" className="jump-latest" onClick={jumpToLatest}>
+              <ArrowDown />
+              <span>الانتقال إلى الأحدث</span>
+            </button>
+          </div>
+        ) : null}
       </div>
 
       <div className="composer-dock">
@@ -871,14 +948,19 @@ function ChatPane() {
             value={draft}
             placeholder={mode === "agent" ? "صف المهمة للوكيل. ستُطلب موافقتك قبل تنفيذ الأدوات المقيّدة." : "اكتب رسالتك أو صف المهمة"}
             aria-label="الرسالة"
-            onChange={(e) => setDraft(e.target.value)}
+            onChange={(e) => syncDraft(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+              const isCoarsePointer =
+                typeof window !== "undefined" &&
+                typeof window.matchMedia === "function" &&
+                window.matchMedia("(pointer: coarse)").matches;
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && !isCoarsePointer) {
                 e.preventDefault();
                 if (!canSend) return;
                 stick.current = true;
+                setAwayFromBottom(false);
                 const value = draft;
-                setDraft("");
+                syncDraft("");
                 void sendMessage(value);
               }
             }}
@@ -897,11 +979,13 @@ function ChatPane() {
             </div>
             <div className="row">
               <span className="hint">
-                {draft.length > 500
-                  ? `${draft.length}/${MAX_MESSAGE_CHARS} (${utf8ByteLength(draft)} B)`
-                  : mode === "agent"
-                    ? "بوابة الموافقة خادمية"
-                    : "Enter للإرسال"}
+                {draft.length > 500 ? (
+                  `${draft.length}/${MAX_MESSAGE_CHARS} (${utf8ByteLength(draft)} B)`
+                ) : mode === "agent" ? (
+                  "بوابة الموافقة خادمية"
+                ) : (
+                  <span className="hint-enter">Enter للإرسال</span>
+                )}
               </span>
               {busy ? (
                 <button className="stop-btn" id="stopBtn" type="button" aria-label="إيقاف" onClick={stop}>
@@ -916,8 +1000,9 @@ function ChatPane() {
                   disabled={!canSend}
                   onClick={() => {
                     stick.current = true;
+                    setAwayFromBottom(false);
                     const value = draft;
-                    setDraft("");
+                    syncDraft("");
                     void sendMessage(value);
                   }}
                 >

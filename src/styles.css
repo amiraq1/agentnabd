@@ -1202,7 +1202,8 @@ html[data-theme="dark"] {
   border: 0;
   background: transparent;
   min-height: 2.75rem;
-  max-height: 10.5rem;
+  max-height: 40vh;
+  max-height: 40dvh;
   padding: 0.35rem 0.2rem;
   line-height: 1.6;
 }
@@ -1804,9 +1805,66 @@ textarea.field {
 
   .status-label,
   .model-tag,
-  .hint {
+  .hint-enter {
     display: none;
   }
+}
+
+@media (pointer: coarse) {
+  .hint-enter {
+    display: none;
+  }
+}
+
+.interrupted-bar {
+  margin-top: 0.2rem;
+  padding: 0.45rem 0.7rem;
+  border-radius: 0.7rem;
+  border: 1px solid var(--c-amber);
+  background: var(--c-amber-soft);
+  color: var(--c-fg);
+  font-size: 0.84rem;
+}
+
+.jump-wrap {
+  position: sticky;
+  bottom: 0.65rem;
+  z-index: 5;
+  display: flex;
+  justify-content: center;
+  margin-top: 0.5rem;
+  pointer-events: none;
+}
+
+.jump-latest {
+  pointer-events: auto;
+  min-width: 2.75rem;
+  min-height: 2.75rem;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.4rem 0.9rem;
+  border-radius: 999px;
+  border: 1px solid var(--c-line);
+  background: var(--c-surface);
+  color: var(--c-teal);
+  font-weight: 600;
+  box-shadow: var(--c-shadow);
+}
+
+.jump-latest svg {
+  width: 1rem;
+  height: 1rem;
+}
+
+@media (hover: hover) {
+  .jump-latest:hover {
+    background: var(--c-teal-soft);
+  }
+}
+
+.jump-latest:active {
+  background: var(--c-teal-soft);
 }
 
 @media (max-width: 719px) {

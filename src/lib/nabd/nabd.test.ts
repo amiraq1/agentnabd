@@ -20,6 +20,7 @@ import {
   isSameOriginRequest,
   readBoundedJson,
 } from "./chat.server.ts";
+import { formatSseEvent } from "./sse-types.ts";
 import { extractDelta, readHttpStream, streamEndpoint } from "./stream.ts";
 
 function makeStreamResponse(chunks: (string | Uint8Array)[], contentType: string): Response {
@@ -513,5 +514,145 @@ describe("chat.server security & validation", () => {
       ),
       true,
     );
+  });
+});
+
+describe("mobile reliability helpers (M-03, M-08, M-09)", () => {
+  it("clearComposerDraft cleans stored draft only and handles missing localStorage", async () => {
+    const { COMPOSER_DRAFT_KEY, clearComposerDraft } = await import("./store.ts");
+    const g = globalThis as Record<string, unknown>;
+    const prevStorage = g.localStorage;
+    try {
+      delete g.localStorage;
+      clearComposerDraft();
+
+      const map = new Map<string, string>([
+        [COMPOSER_DRAFT_KEY, "مسودة رسالة"],
+        ["other-key", "keep"],
+      ]);
+      g.localStorage = {
+        getItem: (k: string) => map.get(k) ?? null,
+        setItem: (k: string, v: string) => void map.set(k, v),
+        removeItem: (k: string) => void map.delete(k),
+      };
+      clearComposerDraft();
+      assert.equal(map.has(COMPOSER_DRAFT_KEY), false);
+      assert.equal(map.get("other-key"), "keep");
+    } finally {
+      if (prevStorage === undefined) delete g.localStorage;
+      else g.localStorage = prevStorage;
+    }
+  });
+
+  it("keeps inspector closed on narrow viewports and handles offline interruption", async () => {
+    const { useNabd, activeConversation } = await import("./store.ts");
+    const g = globalThis as Record<string, unknown>;
+    const prevFetch = globalThis.fetch;
+    const prevWindow = g.window;
+    const prevDocument = g.document;
+    const listeners = new Map<string, Set<() => void>>();
+
+    try {
+      g.window = {
+        matchMedia: (q: string) => ({ matches: q.includes("960px") ? false : true }),
+        addEventListener: (ev: string, fn: () => void) => {
+          if (!listeners.has(ev)) listeners.set(ev, new Set());
+          listeners.get(ev)!.add(fn);
+        },
+        removeEventListener: (ev: string, fn: () => void) => {
+          listeners.get(ev)?.delete(fn);
+        },
+      };
+      g.document = {
+        visibilityState: "visible",
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      };
+
+      const encoder = new TextEncoder();
+      let fetchCalls = 0;
+      let step = 0;
+      globalThis.fetch = (async () => {
+        fetchCalls += 1;
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            pull(c) {
+              if (step === 0) {
+                step += 1;
+                c.enqueue(
+                  encoder.encode(
+                    formatSseEvent({
+                      type: "agent_plan",
+                      plan: {
+                        status: "running",
+                        pendingApproval: null,
+                        steps: [
+                          {
+                            title: "فحص",
+                            tool: "terminal",
+                            status: "running",
+                            duration: "",
+                            detail: "تحضير",
+                          },
+                        ],
+                      },
+                    }),
+                  ),
+                );
+                c.enqueue(encoder.encode(formatSseEvent({ type: "delta", text: "نص جزئي" })));
+                c.enqueue(
+                  encoder.encode(
+                    formatSseEvent({
+                      type: "approval_required",
+                      approval: {
+                        approvalId: "ap-1",
+                        requestId: "req-1",
+                        toolCallId: "tc-1",
+                        argsHash: "abc123",
+                        expiresAt: Date.now() + 60_000,
+                        tool: "terminal",
+                        reason: "تشغيل فحص",
+                        command: "npm test",
+                      },
+                    }),
+                  ),
+                );
+                return;
+              }
+              return new Promise(() => {
+                setTimeout(() => {
+                  for (const fn of listeners.get("offline") ?? []) fn();
+                }, 15);
+              });
+            },
+          }),
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+        );
+      }) as typeof fetch;
+
+      useNabd.setState({ inspectorOpen: true, mode: "agent", busy: false });
+      useNabd.getState().newChat();
+      useNabd.getState().setMode("agent");
+      await useNabd.getState().sendMessage("شغّل الفحص");
+
+      assert.equal(fetchCalls, 1, "must never auto-resend after interruption");
+      assert.equal(useNabd.getState().inspectorOpen, false);
+      const conv = activeConversation(useNabd.getState());
+      const assistant = conv?.messages.at(-1);
+      assert.ok(assistant);
+      assert.equal(assistant.error, true);
+      assert.equal(assistant.incomplete, true);
+      assert.equal(assistant.aborted, false);
+      assert.match(assistant.text, /نص جزئي/);
+      assert.match(assistant.text, /انقطع البث/);
+      assert.equal(assistant.agentPlan?.status, "stopped");
+    } finally {
+      globalThis.fetch = prevFetch;
+      if (prevWindow === undefined) delete g.window;
+      else g.window = prevWindow;
+      if (prevDocument === undefined) delete g.document;
+      else g.document = prevDocument;
+      useNabd.getState().resetDemo();
+    }
   });
 });

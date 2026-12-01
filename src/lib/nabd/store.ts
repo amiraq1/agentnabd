@@ -147,8 +147,28 @@ function baseData() {
 
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
 let controller: AbortController | null = null;
+const interruptedReasonMap = new WeakMap<AbortController, string>();
+const userAbortedControllers = new WeakSet<AbortController>();
 let quotaWarned = false;
 let idSeq = 0;
+
+export const COMPOSER_DRAFT_KEY = "nabd-composer-draft";
+
+export function clearComposerDraft(): void {
+  if (typeof localStorage === "undefined") return;
+  try {
+    localStorage.removeItem(COMPOSER_DRAFT_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function isDesktopWide(): boolean {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return true;
+  }
+  return window.matchMedia("(min-width: 960px)").matches;
+}
 
 function nextId(prefix: string): string {
   idSeq += 1;
@@ -267,12 +287,79 @@ async function consumeSseIntoMessage(
   let wasAborted = false;
   let sawApprovalResolved = false;
   let sawDone = false;
+  let lastProgressAt = Date.now();
+  let hiddenAt = 0;
+  let stallTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const abortAsInterrupted = (reason: string) => {
+    if (ctl.signal.aborted) return;
+    interruptedReasonMap.set(ctl, reason);
+    ctl.abort();
+  };
+
+  const onOffline = () => {
+    abortAsInterrupted("انقطع الاتصال بالشبكة أثناء البث.");
+  };
+
+  const onVisibilityChange = () => {
+    if (typeof document === "undefined") return;
+    if (document.visibilityState === "hidden") {
+      hiddenAt = Date.now();
+      if (stallTimer) clearTimeout(stallTimer);
+      stallTimer = setTimeout(() => {
+        if (
+          typeof document !== "undefined" &&
+          document.visibilityState === "hidden" &&
+          lastProgressAt <= hiddenAt
+        ) {
+          abortAsInterrupted("انقطع البث أثناء وجود الصفحة في الخلفية.");
+        }
+      }, 4000);
+      (stallTimer as unknown as { unref?: () => void })?.unref?.();
+    } else if (hiddenAt > 0) {
+      const hiddenStart = hiddenAt;
+      hiddenAt = 0;
+      if (stallTimer) clearTimeout(stallTimer);
+      if (typeof navigator !== "undefined" && navigator.onLine === false) {
+        abortAsInterrupted("انقطع الاتصال بالشبكة أثناء وجود الصفحة في الخلفية.");
+        return;
+      }
+      stallTimer = setTimeout(() => {
+        if (lastProgressAt <= hiddenStart) {
+          abortAsInterrupted("توقف استلام البث بعد العودة للصفحة.");
+        }
+      }, 1500);
+      (stallTimer as unknown as { unref?: () => void })?.unref?.();
+    }
+  };
+
+  const clearWatchdogs = () => {
+    if (stallTimer) {
+      clearTimeout(stallTimer);
+      stallTimer = null;
+    }
+    if (typeof window !== "undefined") {
+      window.removeEventListener("offline", onOffline);
+    }
+    if (typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    }
+  };
+
+  if (typeof window !== "undefined") {
+    window.addEventListener("offline", onOffline);
+  }
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", onVisibilityChange);
+  }
+
   const flush = () => {
     raf = 0;
     updateConv(convId, (conv) => patchMessage(conv, msgId, (msg) => ({ ...msg, text: acc })));
   };
   try {
     for await (const ev of events) {
+      lastProgressAt = Date.now();
       if (ev.type === "message_start") {
         updateConv(convId, (c) =>
           patchMessage(c, msgId, (msg) => ({
@@ -310,7 +397,11 @@ async function consumeSseIntoMessage(
           terminalLog: `${c.terminalLog ? `${c.terminalLog}\n` : ""}[TOOL_CALL] ${ev.toolId} ${JSON.stringify(ev.args)}`,
         }));
       } else if (ev.type === "approval_required") {
-        useNabd.setState({ inspectorOpen: true, inspectorTab: "trace" });
+        if (isDesktopWide()) {
+          useNabd.setState({ inspectorOpen: true, inspectorTab: "trace" });
+        } else {
+          useNabd.setState({ inspectorOpen: false });
+        }
         updateConv(convId, (c) => ({
           ...patchMessage(c, msgId, (msg) => ({
             ...msg,
@@ -349,7 +440,14 @@ async function consumeSseIntoMessage(
       }
     }
   } catch (err) {
-    if (isAbort(err) || ctl.signal.aborted) {
+    const interruptedReason = interruptedReasonMap.get(ctl);
+    if (interruptedReason) {
+      failure = new NabdStreamError(interruptedReason, { code: "stream_interrupted" });
+    } else if (
+      isAbort(err) ||
+      (ctl.signal.aborted && userAbortedControllers.has(ctl)) ||
+      ctl.signal.aborted
+    ) {
       wasAborted = true;
     } else {
       failure = err instanceof Error ? err : new Error("خطأ غير معروف");
@@ -359,6 +457,7 @@ async function consumeSseIntoMessage(
       }
     }
   } finally {
+    clearWatchdogs();
     if (raf) cancelRaf(raf);
     releaseBusy(ctl);
     updateConv(convId, (conv) => {
@@ -413,12 +512,14 @@ async function consumeSseIntoMessage(
             }
           }
           const issueBanner = hasPartialWithIssue
-            ? `\n\n---\n> ⚠️ **انقطع البث — الرد أعلاه غير مكتمل**${failure ? ` (${failure.message})` : " (أوقفه المستخدم)"}`
+            ? `\n\n---\n> **انقطع البث — الرد أعلاه غير مكتمل**${failure ? ` (${failure.message})` : " (أوقفه المستخدم)"}`
             : "";
+          const streamInterrupted =
+            failure instanceof NabdStreamError && failure.code === "stream_interrupted";
           return {
             ...msg,
             streaming: false,
-            incomplete: hasPartialWithIssue,
+            incomplete: hasPartialWithIssue || streamInterrupted,
             aborted: wasAborted && !acc,
             error: Boolean(failure) || (!acc && !wasAborted && !nextPlan),
             agentPlan: nextPlan,
@@ -458,7 +559,7 @@ async function runStreaming(
       updatedAt: Date.now(),
     };
   });
-  if (mode === "agent") {
+  if (mode === "agent" && isDesktopWide()) {
     useNabd.setState({ inspectorOpen: true, inspectorTab: "trace" });
   }
   const ctl = holdBusy();
@@ -628,8 +729,10 @@ export const useNabd = create<NabdState>()(
         (toastTimer as unknown as { unref?: () => void })?.unref?.();
       },
       newChat: () => {
+        if (controller) userAbortedControllers.add(controller);
         controller?.abort();
         controller = null;
+        clearComposerDraft();
         set((state) => ({
           busy: false,
           activeConvId: null,
@@ -643,6 +746,7 @@ export const useNabd = create<NabdState>()(
       openConversation: (id) => {
         const conv = get().conversations.find((item) => item.id === id);
         if (!conv) return;
+        if (controller) userAbortedControllers.add(controller);
         controller?.abort();
         controller = null;
         set({
@@ -724,11 +828,17 @@ export const useNabd = create<NabdState>()(
         return { ok: true, external: endpoint.external };
       },
       resetDemo: () => {
+        if (controller) userAbortedControllers.add(controller);
         controller?.abort();
         controller = null;
+        clearComposerDraft();
         quotaWarned = false;
         const data = baseData();
-        set({ ...data, toast: "استُعيدت البيانات الافتراضية" });
+        set((state) => ({
+          ...data,
+          composerEpoch: state.composerEpoch + 1,
+          toast: "استُعيدت البيانات الافتراضية",
+        }));
         if (toastTimer) clearTimeout(toastTimer);
         toastTimer = setTimeout(() => set({ toast: null }), 2600);
         (toastTimer as unknown as { unref?: () => void })?.unref?.();
@@ -810,6 +920,7 @@ export const useNabd = create<NabdState>()(
       },
       stop: () => {
         if (!controller) return;
+        userAbortedControllers.add(controller);
         controller.abort();
         get().notify("تم الإيقاف");
       },
