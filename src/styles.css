@@ -109,7 +109,8 @@ html[data-theme="dark"] {
 }
 
 .shell {
-  height: 100dvh;
+  height: 100vh;
+  height: var(--vv-height, 100dvh);
   display: flex;
   background: var(--c-bg);
   color: var(--c-fg);
@@ -133,7 +134,8 @@ html[data-theme="dark"] {
   display: flex;
   flex-direction: column;
   gap: 0.75rem;
-  padding: 0.9rem 0.85rem 0.8rem;
+  padding: max(0.9rem, env(safe-area-inset-top)) max(0.85rem, env(safe-area-inset-inline-end))
+    max(0.8rem, env(safe-area-inset-bottom)) max(0.85rem, env(safe-area-inset-inline-start));
   background: var(--c-sidebar);
   border-inline-end: 1px solid var(--c-line);
   transform: translateX(110%);
@@ -485,7 +487,8 @@ html[data-theme="dark"] {
 
 .topbar {
   min-height: 3.6rem;
-  padding: 0.4rem 0.55rem;
+  padding: max(0.4rem, env(safe-area-inset-top)) max(0.55rem, env(safe-area-inset-inline-end))
+    0.4rem max(0.55rem, env(safe-area-inset-inline-start));
   border-bottom: 1px solid var(--c-line);
   background: color-mix(in srgb, var(--c-sidebar) 86%, transparent);
 }
@@ -945,7 +948,8 @@ html[data-theme="dark"] {
 }
 
 .composer-dock {
-  padding: 0.35rem 0.75rem 0.7rem;
+  padding: 0.35rem max(0.75rem, env(safe-area-inset-inline-end))
+    max(0.7rem, env(safe-area-inset-bottom)) max(0.75rem, env(safe-area-inset-inline-start));
 }
 
 .mode-switch {
@@ -1184,11 +1188,13 @@ html[data-theme="auto"] .stop-btn {
   background: var(--c-overlay);
   display: grid;
   place-items: end center;
-  padding: 0.6rem;
+  padding: max(0.6rem, env(safe-area-inset-top)) max(0.6rem, env(safe-area-inset-inline-end))
+    max(0.6rem, env(safe-area-inset-bottom)) max(0.6rem, env(safe-area-inset-inline-start));
 }
 
 .modal {
   width: min(40rem, 100%);
+  max-height: min(88vh, 46rem);
   max-height: min(88dvh, 46rem);
   overflow: auto;
   background: var(--c-surface);
@@ -1552,6 +1558,9 @@ textarea.field {
     inset: 0;
     z-index: 35;
     width: auto;
+    padding-top: env(safe-area-inset-top);
+    padding-bottom: env(safe-area-inset-bottom);
+    padding-inline: env(safe-area-inset-inline-start) env(safe-area-inset-inline-end);
   }
 
   .status-label,

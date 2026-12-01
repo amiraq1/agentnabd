@@ -1442,6 +1442,27 @@ export function Workspace() {
   }, []);
 
   useEffect(() => {
+    const vv = window.visualViewport;
+    if (!vv) return;
+    const syncViewport = () => {
+      if (vv.scale > 1.02) {
+        document.documentElement.style.removeProperty("--vv-height");
+      } else {
+        document.documentElement.style.setProperty("--vv-height", `${Math.round(vv.height)}px`);
+      }
+      window.dispatchEvent(new Event("nabd-vv-resize"));
+    };
+    syncViewport();
+    vv.addEventListener("resize", syncViewport);
+    vv.addEventListener("scroll", syncViewport);
+    return () => {
+      vv.removeEventListener("resize", syncViewport);
+      vv.removeEventListener("scroll", syncViewport);
+      document.documentElement.style.removeProperty("--vv-height");
+    };
+  }, []);
+
+  useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();

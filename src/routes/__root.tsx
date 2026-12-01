@@ -7,9 +7,16 @@ export const Route = createRootRoute({
   head: () => ({
     meta: [
       { charSet: "utf-8" },
-      { name: "viewport", content: "width=device-width, initial-scale=1" },
+      {
+        name: "viewport",
+        content:
+          "width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content",
+      },
       { title: "Nabd Agent" },
-      { name: "description", content: "مساحة عمل عربية للوكيل والمحادثة، مع بث SSE وبوابات موافقة." },
+      {
+        name: "description",
+        content: "مساحة عمل عربية للوكيل والمحادثة، مع بث SSE وبوابات موافقة.",
+      },
       { name: "theme-color", content: "#0f766e" },
     ],
     links: [
