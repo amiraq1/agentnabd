@@ -14,6 +14,7 @@ import {
   nowTime,
   reconcileConversations,
   reconcileTools,
+  type ApprovalGate,
   type ChatMessage,
   type Conversation,
   type DialogState,
@@ -26,14 +27,14 @@ import {
   type ThemeMode,
   type ToolInfo,
   type WorkspaceFile,
-} from "@/lib/nabd/catalog";
-import { NabdStreamError, streamSseEvents, type SseEvent } from "@/lib/nabd/stream";
-import { budgetChatContext } from "@/lib/nabd/context";
+} from "./catalog.ts";
+import { NabdStreamError, streamSseEvents, type SseEvent } from "./stream.ts";
+import { budgetChatContext } from "./context.ts";
 import {
   MAX_PROJECT_DESC_CHARS,
   MAX_PROJECT_NAME_CHARS,
   MAX_SYSTEM_PROMPT_CHARS,
-} from "@/lib/nabd/limits";
+} from "./limits.ts";
 
 export interface NabdState {
   theme: ThemeMode;
@@ -147,6 +148,31 @@ function baseData() {
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
 let controller: AbortController | null = null;
 let quotaWarned = false;
+let idSeq = 0;
+
+function nextId(prefix: string): string {
+  idSeq += 1;
+  const rand =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID().slice(0, 8)
+      : idSeq.toString(36);
+  return `${prefix}-${Date.now()}-${idSeq}-${rand}`;
+}
+
+function scheduleRaf(cb: () => void): number {
+  if (typeof requestAnimationFrame === "function") {
+    return requestAnimationFrame(cb);
+  }
+  return setTimeout(cb, 0) as unknown as number;
+}
+
+function cancelRaf(id: number): void {
+  if (typeof cancelAnimationFrame === "function") {
+    cancelAnimationFrame(id);
+  } else {
+    clearTimeout(id);
+  }
+}
 
 function isAbort(err: unknown) {
   return err instanceof DOMException && err.name === "AbortError";
@@ -171,6 +197,7 @@ async function* streamChatEvents(
   conv: Conversation,
   attachments: WorkspaceFile[],
   signal: AbortSignal,
+  messagesOverride?: ChatMessage[],
 ): AsyncGenerator<SseEvent> {
   const state = useNabd.getState();
   const endpoint = state.settings.endpoint.trim();
@@ -181,6 +208,7 @@ async function* streamChatEvents(
     );
   }
   const project = state.projects.find((item) => item.id === state.activeProjectId);
+  const sourceMessages = messagesOverride ?? conv.messages;
   const { payload, report } = budgetChatContext({
     model: state.selectedModel,
     mode: state.mode,
@@ -195,8 +223,8 @@ async function* streamChatEvents(
       name: file.name,
       content: file.content,
     })),
-    messages: conv.messages
-      .filter((msg) => !msg.streaming && msg.text)
+    messages: sourceMessages
+      .filter((msg) => !msg.streaming && !msg.error && !msg.aborted && msg.text)
       .map((msg) => ({ role: msg.role, content: msg.text })),
   });
   if (report.truncated && report.notices.length > 0) {
@@ -219,8 +247,10 @@ function holdBusy() {
 }
 
 function releaseBusy(ctl: AbortController) {
-  if (controller === ctl) controller = null;
-  useNabd.setState({ busy: false });
+  if (controller === ctl) {
+    controller = null;
+    useNabd.setState({ busy: false });
+  }
 }
 
 async function consumeSseIntoMessage(
@@ -229,11 +259,14 @@ async function consumeSseIntoMessage(
   events: AsyncGenerator<SseEvent>,
   ctl: AbortController,
   initialAcc = "",
+  approvalCtx?: { pendingSnapshot: ApprovalGate },
 ) {
   let acc = initialAcc;
   let raf = 0;
   let failure: Error | null = null;
   let wasAborted = false;
+  let sawApprovalResolved = false;
+  let sawDone = false;
   const flush = () => {
     raf = 0;
     updateConv(convId, (conv) => patchMessage(conv, msgId, (msg) => ({ ...msg, text: acc })));
@@ -256,7 +289,7 @@ async function consumeSseIntoMessage(
         }
       } else if (ev.type === "delta" && ev.text) {
         acc += ev.text;
-        if (!raf) raf = requestAnimationFrame(flush);
+        if (!raf) raf = scheduleRaf(flush);
       } else if (ev.type === "agent_plan") {
         updateConv(convId, (c) =>
           patchMessage(c, msgId, (msg) => ({ ...msg, agentPlan: ev.plan })),
@@ -288,6 +321,7 @@ async function consumeSseIntoMessage(
           terminalLog: `${c.terminalLog ? `${c.terminalLog}\n` : ""}[GATE] ${ev.approval.command} (expires in 5m)`,
         }));
       } else if (ev.type === "approval_resolved") {
+        sawApprovalResolved = true;
         updateConv(convId, (c) => ({
           ...patchMessage(c, msgId, (msg) => ({
             ...msg,
@@ -310,6 +344,8 @@ async function consumeSseIntoMessage(
           ],
           terminalLog: `${c.terminalLog ? `${c.terminalLog}\n` : ""}[TOOL_RESULT] ${ev.toolId} ok=${String(ev.ok)} (${ev.durationMs}ms): ${ev.error ?? ev.summary}`,
         }));
+      } else if (ev.type === "done") {
+        sawDone = true;
       }
     }
   } catch (err) {
@@ -323,13 +359,21 @@ async function consumeSseIntoMessage(
       }
     }
   } finally {
-    if (raf) cancelAnimationFrame(raf);
+    if (raf) cancelRaf(raf);
     releaseBusy(ctl);
     updateConv(convId, (conv) => {
       const current = conv.messages.find((msg) => msg.id === msgId);
       if (!current) return conv;
       const hasPartialWithIssue = Boolean(acc) && (Boolean(failure) || wasAborted);
-      const isAwaitingApproval = current.agentPlan?.status === "awaiting";
+      const recoverableApproval = Boolean(
+        approvalCtx &&
+          !sawApprovalResolved &&
+          !wasAborted &&
+          failure instanceof NabdStreamError &&
+          (failure.status === 401 || failure.status === 429),
+      );
+      const isAwaitingApproval =
+        !failure && !wasAborted && current.agentPlan?.status === "awaiting";
       const fallbackText = failure
         ? `تعذّر إتمام الطلب (${failure.message}).`
         : wasAborted
@@ -343,35 +387,59 @@ async function consumeSseIntoMessage(
       return patchMessage(
         { ...conv, updatedAt: Date.now() },
         msgId,
-        (msg) => ({
-          ...msg,
-          streaming: false,
-          incomplete: hasPartialWithIssue,
-          error: Boolean(failure) || (!acc && !wasAborted && !msg.agentPlan),
-          agentPlan:
-            wasAborted && msg.agentPlan && msg.agentPlan.status === "running"
-              ? {
-                  ...msg.agentPlan,
-                  status: "stopped",
-                  pendingApproval: null,
-                  steps: msg.agentPlan.steps.map((s) =>
-                    s.status === "running" || s.status === "pending" ? { ...s, status: "stopped" } : s,
-                  ),
-                }
-              : msg.agentPlan,
-          text: hasPartialWithIssue
-            ? `${acc}\n\n---\n> ⚠️ **انقطع البث — الرد أعلاه غير مكتمل**${failure ? ` (${failure.message})` : " (أوقفه المستخدم)"}`
-            : acc || fallbackText,
-        }),
+        (msg) => {
+          let nextPlan = msg.agentPlan;
+          if (nextPlan) {
+            if (recoverableApproval && approvalCtx) {
+              nextPlan = {
+                ...nextPlan,
+                status: "awaiting",
+                pendingApproval: approvalCtx.pendingSnapshot,
+              };
+            } else if (
+              (wasAborted || failure || (!sawDone && nextPlan.status === "running")) &&
+              (nextPlan.status === "running" || nextPlan.status === "awaiting")
+            ) {
+              nextPlan = {
+                ...nextPlan,
+                status: "stopped",
+                pendingApproval: null,
+                steps: nextPlan.steps.map((s) =>
+                  s.status === "running" || s.status === "pending" || s.status === "awaiting"
+                    ? { ...s, status: "stopped" }
+                    : s,
+                ),
+              };
+            }
+          }
+          const issueBanner = hasPartialWithIssue
+            ? `\n\n---\n> ⚠️ **انقطع البث — الرد أعلاه غير مكتمل**${failure ? ` (${failure.message})` : " (أوقفه المستخدم)"}`
+            : "";
+          return {
+            ...msg,
+            streaming: false,
+            incomplete: hasPartialWithIssue,
+            aborted: wasAborted && !acc,
+            error: Boolean(failure) || (!acc && !wasAborted && !nextPlan),
+            agentPlan: nextPlan,
+            text: hasPartialWithIssue ? `${acc}${issueBanner}` : acc || fallbackText,
+          };
+        },
       );
     });
   }
 }
 
-async function runStreaming(convId: string, _promptText: string, names: string[], mode: Mode) {
+async function runStreaming(
+  convId: string,
+  _promptText: string,
+  names: string[],
+  mode: Mode,
+  options?: { replaceMsgId?: string; contextMessages?: ChatMessage[] },
+) {
   const state = useNabd.getState();
   const attachments = state.files.filter((file) => names.includes(file.name));
-  const msgId = `a-${Date.now()}`;
+  const msgId = nextId("a");
   const draft: ChatMessage = {
     id: msgId,
     role: "assistant",
@@ -380,11 +448,16 @@ async function runStreaming(convId: string, _promptText: string, names: string[]
     time: nowTime(),
     streaming: true,
   };
-  updateConv(convId, (conv) => ({
-    ...conv,
-    messages: [...conv.messages, draft],
-    updatedAt: Date.now(),
-  }));
+  updateConv(convId, (conv) => {
+    const nextMessages = options?.replaceMsgId
+      ? conv.messages.map((msg) => (msg.id === options.replaceMsgId ? draft : msg))
+      : [...conv.messages, draft];
+    return {
+      ...conv,
+      messages: nextMessages,
+      updatedAt: Date.now(),
+    };
+  });
   if (mode === "agent") {
     useNabd.setState({ inspectorOpen: true, inspectorTab: "trace" });
   }
@@ -394,7 +467,12 @@ async function runStreaming(convId: string, _promptText: string, names: string[]
     releaseBusy(ctl);
     return;
   }
-  await consumeSseIntoMessage(convId, msgId, streamChatEvents(conv, attachments, ctl.signal), ctl);
+  await consumeSseIntoMessage(
+    convId,
+    msgId,
+    streamChatEvents(conv, attachments, ctl.signal, options?.contextMessages),
+    ctl,
+  );
 }
 
 function stripForQuota(raw: string) {
@@ -410,6 +488,7 @@ function stripForQuota(raw: string) {
 
 const resilientStorage: StateStorage = {
   getItem: (name) => {
+    if (typeof localStorage === "undefined") return null;
     const current = localStorage.getItem(name);
     if (current) return current;
     const legacy = localStorage.getItem(LEGACY_STORAGE_KEY);
@@ -422,6 +501,7 @@ const resilientStorage: StateStorage = {
     }
   },
   setItem: (name, value) => {
+    if (typeof localStorage === "undefined") return;
     try {
       localStorage.setItem(name, value);
     } catch {
@@ -439,7 +519,10 @@ const resilientStorage: StateStorage = {
       }
     }
   },
-  removeItem: (name) => localStorage.removeItem(name),
+  removeItem: (name) => {
+    if (typeof localStorage === "undefined") return;
+    localStorage.removeItem(name);
+  },
 };
 
 export const useNabd = create<NabdState>()(
@@ -505,7 +588,10 @@ export const useNabd = create<NabdState>()(
       },
       setTheme: (theme) => set({ theme }),
       toggleTheme: () => {
-        const prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+        const prefersDark =
+          typeof window !== "undefined" && typeof window.matchMedia === "function"
+            ? window.matchMedia("(prefers-color-scheme: dark)").matches
+            : false;
         const dark = get().theme === "dark" || (get().theme === "auto" && prefersDark);
         set({ theme: dark ? "light" : "dark" });
       },
@@ -539,6 +625,7 @@ export const useNabd = create<NabdState>()(
         if (toastTimer) clearTimeout(toastTimer);
         set({ toast: message });
         toastTimer = setTimeout(() => set({ toast: null }), 2600);
+        (toastTimer as unknown as { unref?: () => void })?.unref?.();
       },
       newChat: () => {
         controller?.abort();
@@ -586,7 +673,7 @@ export const useNabd = create<NabdState>()(
         const cleanPrompt = prompt.trim().slice(0, MAX_SYSTEM_PROMPT_CHARS);
         if (!cleanName) return;
         const project: Project = {
-          id: `proj-${Date.now()}`,
+          id: nextId("proj"),
           name: cleanName,
           desc: cleanDesc || "مساحة عمل للمهام المرتبطة.",
           prompt: cleanPrompt || get().settings.systemPrompt.slice(0, MAX_SYSTEM_PROMPT_CHARS),
@@ -613,7 +700,7 @@ export const useNabd = create<NabdState>()(
         get().notify(`حُفظت الصلاحيات (${enabledTools(get().tools).length} مفعّلة)`);
       },
       saveSettings: (theme, next) => {
-        const origin = window.location.origin;
+        const origin = typeof window !== "undefined" ? window.location.origin : "http://localhost";
         const endpoint = normalizeEndpoint(next.endpoint, origin);
         if (!endpoint.ok) return endpoint;
         const trimmedPrompt = next.systemPrompt.trim();
@@ -644,6 +731,7 @@ export const useNabd = create<NabdState>()(
         set({ ...data, toast: "استُعيدت البيانات الافتراضية" });
         if (toastTimer) clearTimeout(toastTimer);
         toastTimer = setTimeout(() => set({ toast: null }), 2600);
+        (toastTimer as unknown as { unref?: () => void })?.unref?.();
       },
       addUploaded: (entries) => {
         set((state) => ({
@@ -687,7 +775,7 @@ export const useNabd = create<NabdState>()(
         const body = text || `حلّل الملفات المرفقة: ${names.join("، ")}`;
         let convId = get().activeConvId;
         if (!convId || !get().conversations.some((conv) => conv.id === convId)) {
-          convId = `conv-${Date.now()}`;
+          convId = nextId("conv");
           const conv: Conversation = {
             id: convId,
             title: body.slice(0, 42),
@@ -702,7 +790,7 @@ export const useNabd = create<NabdState>()(
           set((state) => ({ conversations: [conv, ...state.conversations], activeConvId: convId }));
         }
         const user: ChatMessage = {
-          id: `u-${Date.now()}`,
+          id: nextId("u"),
           role: "user",
           mode: get().mode,
           text: body,
@@ -737,11 +825,17 @@ export const useNabd = create<NabdState>()(
           return;
         }
 
+        const pendingSnapshot: ApprovalGate = { ...pending };
+        const initialAcc = msg.error && !msg.incomplete ? "" : msg.text;
         const ctl = holdBusy();
         updateConv(convId, (current) =>
           patchMessage(current, msgId, (item) => ({
             ...item,
             streaming: true,
+            error: false,
+            incomplete: false,
+            aborted: false,
+            text: initialAcc,
             agentPlan: item.agentPlan
               ? { ...item.agentPlan, status: "running", pendingApproval: null }
               : item.agentPlan,
@@ -758,7 +852,9 @@ export const useNabd = create<NabdState>()(
           },
           signal: ctl.signal,
         });
-        await consumeSseIntoMessage(convId, msgId, events, ctl, msg.text);
+        await consumeSseIntoMessage(convId, msgId, events, ctl, initialAcc, {
+          pendingSnapshot,
+        });
       },
       regenerate: (convId, msgId) => {
         if (get().busy) return;
@@ -766,15 +862,22 @@ export const useNabd = create<NabdState>()(
         if (!conv) return;
         const index = conv.messages.findIndex((msg) => msg.id === msgId);
         if (index <= 0) return;
-        const prev = conv.messages[index - 1];
         const target = conv.messages[index];
-        if (!prev || !target) return;
-        updateConv(convId, (current) => ({
-          ...current,
-          messages: current.messages.filter((msg) => msg.id !== msgId),
-        }));
-        const names = prev.attachments ?? [];
-        void runStreaming(convId, prev.text, names, target.mode);
+        if (!target || target.role !== "assistant") return;
+        let prevUser: ChatMessage | undefined;
+        for (let i = index - 1; i >= 0; i -= 1) {
+          if (conv.messages[i]?.role === "user") {
+            prevUser = conv.messages[i];
+            break;
+          }
+        }
+        if (!prevUser) return;
+        const names = prevUser.attachments ?? [];
+        const contextMessages = conv.messages.slice(0, index);
+        void runStreaming(convId, prevUser.text, names, target.mode, {
+          replaceMsgId: msgId,
+          contextMessages,
+        });
       },
     }),
     {

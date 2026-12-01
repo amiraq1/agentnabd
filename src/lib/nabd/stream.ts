@@ -1,5 +1,10 @@
 import { IDLE_TIMEOUT_MS } from "./catalog.ts";
-import { NabdStreamError, type SseEvent } from "./sse-types.ts";
+import {
+  KNOWN_SSE_EVENT_TYPES,
+  NabdStreamError,
+  SseEventSchema,
+  type SseEvent,
+} from "./sse-types.ts";
 
 export { NabdStreamError, type SseEvent };
 
@@ -122,55 +127,91 @@ function parseSseFrame(frame: string): { done: boolean; deltas: string[] } {
   return { done: false, deltas: emitDataLines(dataLines) };
 }
 
-interface ParsedStructuredFrame {
+export interface ParsedStructuredFrame {
   done: boolean;
   events: SseEvent[];
   sawOpenAiShape: boolean;
   sawFinishReason: boolean;
   malformedJson: boolean;
+  invalidEvent: boolean;
 }
 
-function parseStructuredPayload(raw: string): Omit<ParsedStructuredFrame, "done"> {
+const STRUCTURED_ACTIVITY_TYPES = new Set([
+  "message_start",
+  "agent_plan",
+  "tool_call",
+  "approval_required",
+  "approval_resolved",
+  "tool_result",
+]);
+
+function parseStructuredPayload(
+  raw: string,
+  eventName?: string,
+): Omit<ParsedStructuredFrame, "done"> {
+  const empty = {
+    events: [] as SseEvent[],
+    sawOpenAiShape: false,
+    sawFinishReason: false,
+    malformedJson: false,
+    invalidEvent: false,
+  };
   const trimmed = raw.trim();
   if (!trimmed) {
-    return { events: [], sawOpenAiShape: false, sawFinishReason: false, malformedJson: false };
+    return empty;
   }
   if (trimmed[0] !== "{" && trimmed[0] !== "[") {
+    if (eventName === "error") {
+      return {
+        ...empty,
+        events: [
+          {
+            type: "error",
+            code: "sse_error_event",
+            message: trimmed,
+            partial: true,
+          },
+        ],
+      };
+    }
+    if (eventName && KNOWN_SSE_EVENT_TYPES.has(eventName) && eventName !== "delta") {
+      return { ...empty, invalidEvent: true };
+    }
     return {
+      ...empty,
       events: [{ type: "delta", text: raw }],
-      sawOpenAiShape: false,
-      sawFinishReason: false,
-      malformedJson: false,
     };
   }
 
-  let data: Record<string, unknown>;
+  let parsed: unknown;
   try {
-    data = JSON.parse(trimmed) as Record<string, unknown>;
+    parsed = JSON.parse(trimmed);
   } catch {
-    return { events: [], sawOpenAiShape: false, sawFinishReason: false, malformedJson: true };
+    return { ...empty, malformedJson: true };
   }
 
-  if (typeof data.type === "string") {
-    switch (data.type) {
-      case "message_start":
-      case "delta":
-      case "agent_plan":
-      case "tool_call":
-      case "approval_required":
-      case "approval_resolved":
-      case "tool_result":
-      case "error":
-      case "done":
-        return {
-          events: [data as unknown as SseEvent],
-          sawOpenAiShape: false,
-          sawFinishReason: data.type === "done",
-          malformedJson: false,
-        };
-      default:
-        break;
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { ...empty, invalidEvent: true };
+  }
+
+  const data = parsed as Record<string, unknown>;
+  const explicitType = typeof data.type === "string" ? data.type : undefined;
+
+  // Validate known structured Nabd events strictly at the network boundary.
+  if (explicitType && KNOWN_SSE_EVENT_TYPES.has(explicitType)) {
+    const candidate =
+      explicitType === "error" && data.code === undefined
+        ? { ...data, code: "stream_error" }
+        : data;
+    const checked = SseEventSchema.safeParse(candidate);
+    if (!checked.success) {
+      return { ...empty, invalidEvent: true };
     }
+    return {
+      ...empty,
+      events: [checked.data],
+      sawFinishReason: checked.data.type === "done",
+    };
   }
 
   const embeddedErr = extractEmbeddedError(data);
@@ -188,6 +229,29 @@ function parseStructuredPayload(raw: string): Omit<ParsedStructuredFrame, "done"
       sawOpenAiShape: Array.isArray(data.choices),
       sawFinishReason: false,
       malformedJson: false,
+      invalidEvent: false,
+    };
+  }
+
+  // If the SSE `event:` header named a non-delta structured Nabd event, validate payload shape.
+  if (
+    !explicitType &&
+    eventName &&
+    KNOWN_SSE_EVENT_TYPES.has(eventName) &&
+    eventName !== "delta"
+  ) {
+    const candidate =
+      eventName === "error" && data.code === undefined
+        ? { ...data, type: "error", code: "stream_error" }
+        : { ...data, type: eventName };
+    const checked = SseEventSchema.safeParse(candidate);
+    if (!checked.success) {
+      return { ...empty, invalidEvent: true };
+    }
+    return {
+      ...empty,
+      events: [checked.data],
+      sawFinishReason: checked.data.type === "done",
     };
   }
 
@@ -216,17 +280,26 @@ function parseStructuredPayload(raw: string): Omit<ParsedStructuredFrame, "done"
     sawOpenAiShape: Boolean(choices),
     sawFinishReason: Boolean(finishReason),
     malformedJson: false,
+    invalidEvent: false,
   };
 }
 
-function parseStructuredSseFrame(frame: string): ParsedStructuredFrame {
+export function parseStructuredSseFrame(frame: string): ParsedStructuredFrame {
   const dataLines: string[] = [];
+  let eventName: string | undefined;
   for (const line of frame.split("\n")) {
+    if (line.startsWith("event:")) {
+      const afterColon = line.slice(6);
+      const name = (afterColon.startsWith(" ") ? afterColon.slice(1) : afterColon).trim();
+      if (name) eventName = name;
+      continue;
+    }
     if (!line.startsWith("data:")) continue;
     const afterColon = line.slice(5);
     const payload = afterColon.startsWith(" ") ? afterColon.slice(1) : afterColon;
     if (payload.trim() === "[DONE]") {
-      const prior = dataLines.length > 0 ? parseStructuredPayload(dataLines.join("\n")) : null;
+      const prior =
+        dataLines.length > 0 ? parseStructuredPayload(dataLines.join("\n"), eventName) : null;
       const events = prior ? [...prior.events] : [];
       events.push({ type: "done", status: "completed", finishReason: "stop" });
       return {
@@ -235,21 +308,29 @@ function parseStructuredSseFrame(frame: string): ParsedStructuredFrame {
         sawOpenAiShape: Boolean(prior?.sawOpenAiShape),
         sawFinishReason: true,
         malformedJson: Boolean(prior?.malformedJson),
+        invalidEvent: Boolean(prior?.invalidEvent),
       };
     }
     dataLines.push(payload);
   }
 
   if (dataLines.length === 0) {
-    return { done: false, events: [], sawOpenAiShape: false, sawFinishReason: false, malformedJson: false };
+    return {
+      done: false,
+      events: [],
+      sawOpenAiShape: false,
+      sawFinishReason: false,
+      malformedJson: false,
+      invalidEvent: false,
+    };
   }
   if (dataLines.length === 1) {
-    const res = parseStructuredPayload(dataLines[0]!);
+    const res = parseStructuredPayload(dataLines[0]!, eventName);
     return { done: res.events.some((e) => e.type === "done"), ...res };
   }
   const joined = dataLines.join("\n");
   if (isJsonText(joined)) {
-    const res = parseStructuredPayload(joined);
+    const res = parseStructuredPayload(joined, eventName);
     return { done: res.events.some((e) => e.type === "done"), ...res };
   }
   const nonEmpty = dataLines.filter((l) => l.trim().length > 0);
@@ -258,14 +339,51 @@ function parseStructuredSseFrame(frame: string): ParsedStructuredFrame {
     let sawOpenAiShape = false;
     let sawFinishReason = false;
     let done = false;
+    let invalidEvent = false;
     for (const line of nonEmpty) {
-      const res = parseStructuredPayload(line);
+      const res = parseStructuredPayload(line, eventName);
       events.push(...res.events);
       if (res.sawOpenAiShape) sawOpenAiShape = true;
       if (res.sawFinishReason) sawFinishReason = true;
+      if (res.invalidEvent) invalidEvent = true;
       if (res.events.some((e) => e.type === "done")) done = true;
     }
-    return { done, events, sawOpenAiShape, sawFinishReason, malformedJson: false };
+    return { done, events, sawOpenAiShape, sawFinishReason, malformedJson: false, invalidEvent };
+  }
+
+  const trimmedStart = joined.trimStart();
+  if (trimmedStart.startsWith("{") || trimmedStart.startsWith("[")) {
+    const res = parseStructuredPayload(joined, eventName);
+    return { done: res.events.some((e) => e.type === "done"), ...res };
+  }
+
+  if (eventName === "error") {
+    return {
+      done: false,
+      events: [
+        {
+          type: "error",
+          code: "sse_error_event",
+          message: joined.trim() || "خطأ من الخادم أثناء البث",
+          partial: true,
+        },
+      ],
+      sawOpenAiShape: false,
+      sawFinishReason: false,
+      malformedJson: false,
+      invalidEvent: false,
+    };
+  }
+
+  if (eventName && KNOWN_SSE_EVENT_TYPES.has(eventName) && eventName !== "delta") {
+    return {
+      done: false,
+      events: [],
+      sawOpenAiShape: false,
+      sawFinishReason: false,
+      malformedJson: false,
+      invalidEvent: true,
+    };
   }
 
   return {
@@ -274,6 +392,7 @@ function parseStructuredSseFrame(frame: string): ParsedStructuredFrame {
     sawOpenAiShape: false,
     sawFinishReason: false,
     malformedJson: false,
+    invalidEvent: false,
   };
 }
 
@@ -379,7 +498,7 @@ export async function* readStructuredStream(
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buf = "";
-  let sawStructuredStart = false;
+  let sawStructuredActivity = false;
   let sawOpenAiShape = false;
   let sawDone = false;
   let sawFinishReason = false;
@@ -393,12 +512,18 @@ export async function* readStructuredStream(
         partial: sawAnyDelta,
       });
     }
+    if (parsed.invalidEvent) {
+      throw new NabdStreamError("استلم العميل حدث بث غير صالح من الخادم.", {
+        code: "invalid_event",
+        partial: sawAnyDelta,
+      });
+    }
     if (parsed.sawOpenAiShape) sawOpenAiShape = true;
     if (parsed.sawFinishReason) sawFinishReason = true;
     if (parsed.done) sawDone = true;
 
     for (const ev of parsed.events) {
-      if (ev.type === "message_start") sawStructuredStart = true;
+      if (STRUCTURED_ACTIVITY_TYPES.has(ev.type)) sawStructuredActivity = true;
       if (ev.type === "delta" && ev.text) sawAnyDelta = true;
       if (ev.type === "done") sawDone = true;
       if (ev.type === "error") {
@@ -458,7 +583,7 @@ export async function* readStructuredStream(
       }
     }
 
-    if (sse && ((sawStructuredStart && !sawDone) || (sawOpenAiShape && !sawDone && !sawFinishReason))) {
+    if (sse && ((sawStructuredActivity && !sawDone) || (sawOpenAiShape && !sawDone && !sawFinishReason))) {
       throw new NabdStreamError("انقطع الاتصال بالخادم قبل اكتمال الرد (نهاية غير متوقعة).", {
         code: "unexpected_eof",
         partial: sawAnyDelta,
@@ -480,7 +605,12 @@ function idleTimeoutError(idleTimeoutMs: number): NabdStreamError {
   );
 }
 
-async function readErrorText(res: Response, maxBytes = 4096): Promise<string> {
+async function readErrorText(
+  res: Response,
+  signal: AbortSignal,
+  onActivity?: () => void,
+  maxBytes = 4096,
+): Promise<string> {
   if (!res.body) return "";
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
@@ -488,16 +618,20 @@ async function readErrorText(res: Response, maxBytes = 4096): Promise<string> {
   let total = 0;
   try {
     while (total < maxBytes) {
-      const { done, value } = await reader.read();
+      const { done, value } = await readChunk(reader, signal);
       if (done) break;
       if (!value || value.byteLength === 0) continue;
+      onActivity?.();
       const take = value.subarray(0, Math.min(value.byteLength, maxBytes - total));
       out += decoder.decode(take, { stream: true });
       total += take.byteLength;
       if (take.byteLength < value.byteLength) break;
     }
     out += decoder.decode();
-  } catch {
+  } catch (err) {
+    if (signal.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+      throw err;
+    }
     return out.trim();
   } finally {
     await reader.cancel().catch(() => {
@@ -545,7 +679,7 @@ export async function* streamSseEvents(
       localCtl.abort();
     }, idleTimeoutMs);
   };
-  kick();
+  if (!localCtl.signal.aborted) kick();
 
   try {
     const res = await fetchImpl(endpoint, {
@@ -556,7 +690,7 @@ export async function* streamSseEvents(
       body: JSON.stringify(payload),
     });
     if (!res.ok) {
-      const bodyMsg = await readErrorText(res);
+      const bodyMsg = await readErrorText(res, localCtl.signal, kick);
       const errMsg = bodyMsg ? `${bodyMsg} (HTTP ${res.status})` : `HTTP ${res.status}`;
       throw new NabdStreamError(errMsg, {
         code: res.status === 401 ? "unauthorized" : "http_error",
