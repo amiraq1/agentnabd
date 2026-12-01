@@ -4,7 +4,6 @@
 @import "@fontsource/ibm-plex-sans-arabic/600.css";
 @import "@fontsource/ibm-plex-sans-arabic/700.css";
 @import "@fontsource/ibm-plex-mono/400.css";
-@import "@fontsource/ibm-plex-mono/500.css";
 
 @theme inline {
   --font-sans: "IBM Plex Sans Arabic", "Noto Naskh Arabic", "Segoe UI", sans-serif;
@@ -86,12 +85,19 @@ html[data-theme="dark"] {
     height: 100%;
   }
 
+  html {
+    -webkit-text-size-adjust: 100%;
+    overscroll-behavior-y: none;
+  }
+
   body {
     margin: 0;
     background: var(--c-bg);
     color: var(--c-fg);
     font-family: var(--font-sans);
     line-height: 1.65;
+    overscroll-behavior-y: none;
+    -webkit-tap-highlight-color: transparent;
   }
 
   button,
@@ -114,6 +120,13 @@ html[data-theme="dark"] {
     outline: 2px solid var(--c-teal);
     outline-offset: 2px;
   }
+}
+
+/* عناصر التحكم لا تُحدَّد بالضغط المطوّل — سلوك تطبيق أصلي. */
+button,
+[role="button"] {
+  -webkit-user-select: none;
+  user-select: none;
 }
 
 .shell {
@@ -308,6 +321,21 @@ html[data-theme="dark"] {
 .send-btn:active,
 .stop-btn:active {
   opacity: 0.84;
+}
+
+/* ردّ فعل لمسي حقيقي بدل الوميض الرمادي الافتراضي. بدون .nav-item وصفوف القوائم. */
+@media (hover: none) and (pointer: coarse) {
+  .icon-btn:active,
+  .send-btn:active,
+  .stop-btn:active,
+  .chip-btn:active,
+  .mode-btn:active,
+  .primary:active,
+  .suggestion:active,
+  .top-more-item:active {
+    transform: scale(0.96);
+    transition: transform 90ms ease;
+  }
 }
 
 .icon-btn svg,
@@ -1304,6 +1332,14 @@ html[data-theme="auto"] .stop-btn {
   overflow-wrap: anywhere;
 }
 
+/* القوائم الطويلة: تجاوز رسم ما هو خارج الشاشة. لا تُطبَّق على المحادثة (قفزات تمرير). */
+.project,
+.file-card,
+.trace {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 120px;
+}
+
 .project.active {
   border-color: var(--c-teal);
 }
@@ -1815,6 +1851,15 @@ textarea.field {
   .hint-enter {
     display: none;
   }
+
+  .backdrop {
+    overflow: hidden;
+  }
+
+  /* نسبة إلى حشوة الـbackdrop بدل dvh مطلق — يمنع قصّ رأس النافذة في الوضع الأفقي. */
+  .modal {
+    max-height: 100%;
+  }
 }
 
 @media (pointer: coarse) {
@@ -1956,6 +2001,27 @@ textarea.field {
 
   .disclaimer {
     margin-top: 0.2rem;
+  }
+}
+
+@media (max-height: 480px) {
+  .backdrop {
+    padding-block: max(0.4rem, env(safe-area-inset-top, 0px))
+      max(0.55rem, env(safe-area-inset-bottom, 0px));
+  }
+
+  .modal {
+    border-radius: 0.9rem;
+  }
+}
+
+@media (max-width: 359px) {
+  .model-trigger {
+    padding-inline: 0.35rem;
+  }
+
+  .brand small {
+    display: none;
   }
 }
 
