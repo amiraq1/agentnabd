@@ -3,6 +3,7 @@ import {
   MAX_BODY_BYTES,
   MAX_OUTPUT_TOKENS,
   authorizeApiRequest,
+  buildRateLimitKey,
   buildUpstreamMessages,
   createSlidingWindowRateLimiter,
   extractClientIp,
@@ -83,9 +84,10 @@ export async function handleChatPost(
     });
   }
 
-  // NABD-006: حساب الحصة بناءً على الهوية المصادق عليها + عنوان IP الموثوق فقط.
+  // NABD-006 / H2: الحصة مرتبطة بالهوية المصادق عليها + IP موثوق، وبمفتاح
+  // صريح لا يتداخل مع حصص نقطة أخرى أو هوية أخرى أو IP غير موثوق.
   const clientIp = extractClientIp(request, env);
-  const limit = rateLimiter.check(`${auth.subjectId}:${clientIp}`);
+  const limit = rateLimiter.check(buildRateLimitKey("chat", auth.subjectId, clientIp));
   if (!limit.allowed) {
     return new Response("تم تجاوز حد الطلبات المسموح — حاول بعد قليل.", {
       status: 429,

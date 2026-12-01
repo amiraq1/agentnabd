@@ -2,6 +2,7 @@ import { z } from "zod";
 import {
   MAX_BODY_BYTES,
   authorizeApiRequest,
+  buildRateLimitKey,
   createSlidingWindowRateLimiter,
   extractClientIp,
   isJsonContentType,
@@ -64,7 +65,7 @@ export async function handleAgentApprovePost(
   }
 
   const clientIp = extractClientIp(request, env);
-  const limit = rateLimiter.check(`approve:${auth.subjectId}:${clientIp}`);
+  const limit = rateLimiter.check(buildRateLimitKey("approve", auth.subjectId, clientIp));
   if (!limit.allowed) {
     return new Response("تم تجاوز حد طلبات الموافقة المسموح.", {
       status: 429,

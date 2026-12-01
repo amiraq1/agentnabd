@@ -12,6 +12,7 @@ import {
   MAX_BODY_BYTES,
   MAX_MESSAGES,
   SERVER_SYSTEM_PROMPT,
+  buildRateLimitKey,
   buildUpstreamMessages,
   createSlidingWindowRateLimiter,
   extractClientIp,
@@ -443,8 +444,33 @@ describe("chat.server security & validation", () => {
     const ipReq = new Request("https://app.example/api/chat", {
       headers: { "x-forwarded-for": "203.0.113.5, 10.0.0.1" },
     });
-    assert.equal(extractClientIp(ipReq, {}), "direct");
+    assert.equal(extractClientIp(ipReq, {}), null);
     assert.equal(extractClientIp(ipReq, { NABD_TRUST_PROXY: "true" }), "203.0.113.5");
+  });
+
+  it("builds rate-limit keys that never collide across scope, subject or trusted IP", () => {
+    // H2: غياب IP موثوق يعيد null ولا يخلط حصص مستخدمين مختلفين.
+    assert.notEqual(
+      buildRateLimitKey("chat", "session:alice", null),
+      buildRateLimitKey("chat", "session:bob", null),
+    );
+    // النطاق جزء من المفتاح: طلب موافقة لا يستهلك حصة المحادثة.
+    assert.notEqual(
+      buildRateLimitKey("chat", "token:bearer", "203.0.113.5"),
+      buildRateLimitKey("approve", "token:bearer", "203.0.113.5"),
+    );
+    // IP غير موثوق لا يُخلط مع IP حقيقي ولا مع نص يشبه عنواناً.
+    assert.notEqual(
+      buildRateLimitKey("login", "", null),
+      buildRateLimitKey("login", "", "203.0.113.5"),
+    );
+    assert.match(buildRateLimitKey("login", "", null), /:ip:untrusted$/);
+    assert.match(buildRateLimitKey("login", "", "203.0.113.5"), /:ip:203\.0\.113\.5$/);
+    // نفس المدخلات تعطي نفس المفتاح دائماً.
+    assert.equal(
+      buildRateLimitKey("approve", "user:1", "198.51.100.7"),
+      buildRateLimitKey("approve", "user:1", "198.51.100.7"),
+    );
   });
 
   it("rejects oversized or malformed JSON bodies before schema validation", async () => {

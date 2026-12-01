@@ -215,11 +215,14 @@ export function isSameOriginRequest(
  * NABD-005 / NABD-006: لا يثق بترويسات البروكسي (`x-forwarded-for`, `x-real-ip`,
  * `x-vercel-forwarded-for`) إلا عند وجود Reverse Proxy موثوق (`VERCEL=1` أو
  * `NABD_TRUST_PROXY=true`) لمنع التلاعب بالـ IP عبر الترويسات.
+ *
+ * يعيد `null` عند غياب IP موثوق — وليس نصاً مثل `"direct"` يشبه عنواناً حقيقياً
+ * ويجعل كل الطلبات غير الموثوقة تتشارك حصة واحدة بلا تمييز (H2).
  */
 export function extractClientIp(
   request: Request,
   env: NodeJS.ProcessEnv = process.env,
-): string {
+): string | null {
   if (env.VERCEL === "1") {
     const vercelIp = request.headers.get("x-vercel-forwarded-for")?.split(",")[0]?.trim();
     if (vercelIp) return vercelIp;
@@ -232,7 +235,20 @@ export function extractClientIp(
     if (forwardedIp) return forwardedIp;
   }
 
-  return "direct";
+  return null;
+}
+
+/**
+ * مفتاح حصة لا يتداخل بين نقطة وأخرى، ولا بين هويتين، ولا بين IP موثوق وآخر
+ * غير موثوق. الجزء الأخير صريح (`ip:untrusted`) بدل قيمة تشبه عنوان IP.
+ */
+export function buildRateLimitKey(
+  scope: "chat" | "approve" | "login",
+  identity: string,
+  clientIp: string | null,
+): string {
+  const subject = identity.trim() || "anonymous";
+  return `${scope}:${subject}:${clientIp ? `ip:${clientIp}` : "ip:untrusted"}`;
 }
 
 export interface RateLimitResult {

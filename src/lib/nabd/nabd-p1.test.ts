@@ -360,7 +360,7 @@ describe("NABD-005 & NABD-006 — Auth, CSRF/Origin, Sessions & Rate Limiting", 
         "x-vercel-forwarded-for": "4.4.4.4",
       },
     });
-    assert.equal(extractClientIp(req, {}), "direct");
+    assert.equal(extractClientIp(req, {}), null);
     assert.equal(extractClientIp(req, { VERCEL: "1" }), "4.4.4.4");
     assert.equal(extractClientIp(req, { NABD_TRUST_PROXY: "true" }), "3.3.3.3");
   });

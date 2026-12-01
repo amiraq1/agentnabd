@@ -7,6 +7,7 @@ import {
   getSessionStatus,
 } from "./auth.server.ts";
 import {
+  buildRateLimitKey,
   createSlidingWindowRateLimiter,
   extractClientIp,
   isJsonContentType,
@@ -72,8 +73,9 @@ export async function handleSessionPost(
     );
   }
 
+  // لا هوية بعد لتسجيل الدخول؛ يُفصل المفتاح بالـ IP الموثوق فقط.
   const clientIp = extractClientIp(request, env);
-  const limit = limiter.check(`login:${clientIp}`);
+  const limit = limiter.check(buildRateLimitKey("login", "", clientIp));
   if (!limit.allowed) {
     return new Response(
       JSON.stringify({ ok: false, error: "تم تجاوز محاولات تسجيل الدخول — حاول بعد قليل." }),
