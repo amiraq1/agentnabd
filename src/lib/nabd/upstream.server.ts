@@ -193,16 +193,58 @@ function parseSseFrame(frame: string): ParsedProviderChunk {
 }
 
 /**
+ * قراءة دفعة واحدة من `ReadableStreamDefaultReader` مع قطع فوري عند إجهاض `signal`
+ * حتى لا تتعلق القراءة بانتظار دفعة جديدة من المزوّد عند الإلغاء أو انتهاء المهلة.
+ */
+export async function readStreamChunkWithSignal(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  signal?: AbortSignal,
+): Promise<ReadableStreamReadResult<Uint8Array>> {
+  if (!signal) {
+    return await reader.read();
+  }
+  if (signal.aborted) {
+    throw signal.reason instanceof Error
+      ? signal.reason
+      : new DOMException("Aborted", "AbortError");
+  }
+  return await new Promise<ReadableStreamReadResult<Uint8Array>>((resolve, reject) => {
+    const onAbort = () => {
+      reject(
+        signal.reason instanceof Error
+          ? signal.reason
+          : new DOMException("Aborted", "AbortError"),
+      );
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    reader.read().then(
+      (result) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(result);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+/**
  * قراءة رسالة الخطأ من جسم استجابة فاشلة ضمن حد 4 كيلوبايت مع إغلاق/إلغاء الـ Stream حتماً.
  */
-export async function readBoundedErrorBody(res: Response, maxBytes = 4096): Promise<string> {
+export async function readBoundedErrorBody(
+  res: Response,
+  maxBytes = 4096,
+  signal?: AbortSignal,
+): Promise<string> {
   if (!res.body) return "";
   const reader = res.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
   try {
     while (total < maxBytes) {
-      const { done, value } = await reader.read();
+      const { done, value } = await readStreamChunkWithSignal(reader, signal);
       if (done) break;
       if (!value || value.byteLength === 0) continue;
       const take = Math.min(value.byteLength, maxBytes - total);
@@ -313,7 +355,11 @@ export async function openUpstreamWithFallback(options: {
     // 1. Phase 1: Connection + HTTP Response Headers (connectTimeoutMs)
     const attemptCtl = new AbortController();
     const onTotalAbortAttempt = () => attemptCtl.abort(totalCtl.signal.reason);
-    totalCtl.signal.addEventListener("abort", onTotalAbortAttempt, { once: true });
+    if (totalCtl.signal.aborted) {
+      attemptCtl.abort(totalCtl.signal.reason);
+    } else {
+      totalCtl.signal.addEventListener("abort", onTotalAbortAttempt, { once: true });
+    }
 
     let connectTimedOut = false;
     const connectTimer = setTimeout(() => {
@@ -336,6 +382,11 @@ export async function openUpstreamWithFallback(options: {
         cleanupTotal();
         return { ok: false, status: 499, message: "تم إلغاء الطلب من العميل.", aborted: true };
       }
+      if (totalCtl.signal.aborted) {
+        lastStatus = 504;
+        lastErrorMessage = "انتهى الوقت الإجمالي المسموح للطلب قبل بدء الاستجابة.";
+        break;
+      }
       lastStatus = connectTimedOut ? 504 : 503;
       const errMsg = err instanceof Error ? err.message : String(err);
       lastErrorMessage = connectTimedOut
@@ -357,8 +408,18 @@ export async function openUpstreamWithFallback(options: {
 
     if (!upstream.ok || !upstream.body) {
       const upstreamStatus = upstream.status || 502;
-      const bodyMsg = await readBoundedErrorBody(upstream);
+      const bodyMsg = await readBoundedErrorBody(upstream, 4096, totalCtl.signal);
       totalCtl.signal.removeEventListener("abort", onTotalAbortAttempt);
+
+      if (clientSignal.aborted) {
+        cleanupTotal();
+        return { ok: false, status: 499, message: "تم إلغاء الطلب من العميل.", aborted: true };
+      }
+      if (totalCtl.signal.aborted) {
+        lastStatus = 504;
+        lastErrorMessage = "انتهى الوقت الإجمالي المسموح للطلب قبل بدء الاستجابة.";
+        break;
+      }
 
       lastStatus = upstreamStatus;
       lastErrorMessage = bodyMsg
@@ -416,13 +477,16 @@ export async function openUpstreamWithFallback(options: {
 
     try {
       while (!sawFirstFrame) {
-        const { done, value } = await reader.read();
+        const { done, value } = await readStreamChunkWithSignal(reader, attemptCtl.signal);
         if (done) {
           const tail = sseBuffer + decoder.decode();
           if (isSse && tail.trim()) {
             const norm = normalizeSseBuffer(tail, true);
             for (const frame of norm.split("\n\n")) {
               if (!frame.trim()) continue;
+              if (frame.includes("data: {") || frame.includes("data:{")) {
+                sawJsonMode = true;
+              }
               const parsed = parseSseFrame(frame);
               if (parsed.providerError) {
                 const st = parsed.providerError.status ?? 502;
@@ -446,7 +510,11 @@ export async function openUpstreamWithFallback(options: {
                 sawFirstFrame = true;
               }
               if (parsed.finishReason) sawFinishReason = true;
-              if (parsed.sawDone) sawDone = true;
+              if (parsed.sawDone) {
+                sawDone = true;
+                sawFirstFrame = true;
+                break;
+              }
             }
           } else if (!isSse && tail) {
             initialEvents.push(formatSseEvent({ type: "delta", text: tail }));
@@ -530,6 +598,11 @@ export async function openUpstreamWithFallback(options: {
         cleanupTotal();
         return { ok: false, status: 499, message: "تم إلغاء الطلب من العميل.", aborted: true };
       }
+      if (totalCtl.signal.aborted) {
+        lastStatus = 504;
+        lastErrorMessage = "انتهى الوقت الإجمالي المسموح للطلب قبل بدء الاستجابة.";
+        break;
+      }
       lastStatus = ttfbTimedOut ? 504 : 502;
       lastErrorMessage = ttfbTimedOut
         ? `تجاوز المزوّد مهلة انتظار أول استجابة (${Math.round(ttfbTimeoutMs / 1000)} ثانية).`
@@ -564,10 +637,12 @@ export async function openUpstreamWithFallback(options: {
     // 3. Phase 3: Active Streaming (idleTimeoutMs + totalDeadlineMs فقط — لا fallback بعد الآن!)
     const isFallback = i > 0;
     const encoder = new TextEncoder();
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
+    let streamClosed = false;
+    let terminalEmitted = false;
 
     const outStream = new ReadableStream<Uint8Array>({
       async start(controller) {
-        let idleTimer: ReturnType<typeof setTimeout> | null = null;
         let idleTimedOut = false;
 
         const resetIdle = () => {
@@ -579,7 +654,35 @@ export async function openUpstreamWithFallback(options: {
         };
 
         const emit = (str: string) => {
+          if (streamClosed) return;
           controller.enqueue(encoder.encode(str));
+        };
+
+        const emitTerminalAndClose = (
+          ev: Parameters<typeof formatSseEvent>[0],
+        ) => {
+          if (!streamClosed && !terminalEmitted) {
+            terminalEmitted = true;
+            controller.enqueue(encoder.encode(formatSseEvent(ev)));
+          }
+          if (!streamClosed) {
+            streamClosed = true;
+            try {
+              controller.close();
+            } catch {
+              /* already closed/cancelled */
+            }
+          }
+        };
+
+        const closeQuietly = () => {
+          if (streamClosed) return;
+          streamClosed = true;
+          try {
+            controller.close();
+          } catch {
+            /* already closed/cancelled */
+          }
         };
 
         try {
@@ -599,15 +702,14 @@ export async function openUpstreamWithFallback(options: {
           }
 
           if (sawDone) {
-            emit(formatSseEvent({ type: "done", status: "completed", finishReason: "stop" }));
-            controller.close();
+            emitTerminalAndClose({ type: "done", status: "completed", finishReason: "stop" });
             return;
           }
 
           resetIdle();
 
           while (true) {
-            const { done, value } = await reader.read();
+            const { done, value } = await readStreamChunkWithSignal(reader, attemptCtl.signal);
             if (done) break;
             if (value && value.byteLength > 0) {
               resetIdle();
@@ -635,28 +737,22 @@ export async function openUpstreamWithFallback(options: {
                 }
                 const parsed = parseSseFrame(frame);
                 if (parsed.providerError) {
-                  emit(
-                    formatSseEvent({
-                      type: "error",
-                      code: parsed.providerError.code ?? "provider_error",
-                      message: parsed.providerError.message,
-                      partial: true,
-                      status: parsed.providerError.status,
-                    }),
-                  );
-                  controller.close();
+                  emitTerminalAndClose({
+                    type: "error",
+                    code: parsed.providerError.code ?? "provider_error",
+                    message: parsed.providerError.message,
+                    partial: true,
+                    status: parsed.providerError.status,
+                  });
                   return;
                 }
                 if (parsed.malformedJson) {
-                  emit(
-                    formatSseEvent({
-                      type: "error",
-                      code: "malformed_frame",
-                      message: "تعذّرت قراءة جزء من استجابة المزوّد (JSON مبتور).",
-                      partial: true,
-                    }),
-                  );
-                  controller.close();
+                  emitTerminalAndClose({
+                    type: "error",
+                    code: "malformed_frame",
+                    message: "تعذّرت قراءة جزء من استجابة المزوّد (JSON مبتور).",
+                    partial: true,
+                  });
                   return;
                 }
                 for (const d of parsed.deltas) {
@@ -665,8 +761,11 @@ export async function openUpstreamWithFallback(options: {
                 if (parsed.finishReason) sawFinishReason = true;
                 if (parsed.sawDone) {
                   sawDone = true;
-                  emit(formatSseEvent({ type: "done", status: "completed", finishReason: parsed.finishReason ?? "stop" }));
-                  controller.close();
+                  emitTerminalAndClose({
+                    type: "done",
+                    status: "completed",
+                    finishReason: parsed.finishReason ?? "stop",
+                  });
                   return;
                 }
                 sep = sseBuffer.indexOf("\n\n");
@@ -680,37 +779,37 @@ export async function openUpstreamWithFallback(options: {
             const norm = normalizeSseBuffer(tail, true);
             for (const frame of norm.split("\n\n")) {
               if (!frame.trim()) continue;
+              if (frame.includes("data: {") || frame.includes("data:{")) {
+                sawJsonMode = true;
+              }
               const parsed = parseSseFrame(frame);
               if (parsed.providerError) {
-                emit(
-                  formatSseEvent({
-                    type: "error",
-                    code: parsed.providerError.code ?? "provider_error",
-                    message: parsed.providerError.message,
-                    partial: true,
-                    status: parsed.providerError.status,
-                  }),
-                );
-                controller.close();
+                emitTerminalAndClose({
+                  type: "error",
+                  code: parsed.providerError.code ?? "provider_error",
+                  message: parsed.providerError.message,
+                  partial: true,
+                  status: parsed.providerError.status,
+                });
                 return;
               }
               if (parsed.malformedJson) {
-                emit(
-                  formatSseEvent({
-                    type: "error",
-                    code: "truncated_frame",
-                    message: "انقطع البث وسط حزمة JSON غير مكتملة.",
-                    partial: true,
-                  }),
-                );
-                controller.close();
+                emitTerminalAndClose({
+                  type: "error",
+                  code: "truncated_frame",
+                  message: "انقطع البث وسط حزمة JSON غير مكتملة.",
+                  partial: true,
+                });
                 return;
               }
               for (const d of parsed.deltas) {
                 emit(formatSseEvent({ type: "delta", text: d }));
               }
               if (parsed.finishReason) sawFinishReason = true;
-              if (parsed.sawDone) sawDone = true;
+              if (parsed.sawDone) {
+                sawDone = true;
+                break;
+              }
             }
           } else if (!isSse && tail) {
             emit(formatSseEvent({ type: "delta", text: tail }));
@@ -718,23 +817,19 @@ export async function openUpstreamWithFallback(options: {
 
           // في وضع JSON SSE: إغلاق الاتصال دون [DONE] ودون finish_reason دليل على انقطاع مبتور!
           if (isSse && sawJsonMode && !sawDone && !sawFinishReason) {
-            emit(
-              formatSseEvent({
-                type: "error",
-                code: "unexpected_eof",
-                message: "انقطع البث من المزوّد قبل وصول إشارة الاكتمال [DONE].",
-                partial: true,
-              }),
-            );
-            controller.close();
+            emitTerminalAndClose({
+              type: "error",
+              code: "unexpected_eof",
+              message: "انقطع البث من المزوّد قبل وصول إشارة الاكتمال [DONE].",
+              partial: true,
+            });
             return;
           }
 
-          emit(formatSseEvent({ type: "done", status: "completed", finishReason: "stop" }));
-          controller.close();
+          emitTerminalAndClose({ type: "done", status: "completed", finishReason: "stop" });
         } catch (err) {
-          if (clientSignal.aborted) {
-            controller.close();
+          if (clientSignal.aborted || streamClosed) {
+            closeQuietly();
             return;
           }
           const msg = idleTimedOut
@@ -742,17 +837,17 @@ export async function openUpstreamWithFallback(options: {
             : totalCtl.signal.aborted
               ? "انتهى الحد الزمني الأقصى للبث."
               : `انقطع البث بسبب خطأ في الاتصال: ${sanitizeErrorText(err instanceof Error ? err.message : String(err))}`;
-          emit(
-            formatSseEvent({
-              type: "error",
-              code: idleTimedOut ? "idle_timeout" : "stream_aborted",
-              message: msg,
-              partial: true,
-            }),
-          );
-          controller.close();
+          emitTerminalAndClose({
+            type: "error",
+            code: idleTimedOut ? "idle_timeout" : "stream_aborted",
+            message: msg,
+            partial: true,
+          });
         } finally {
-          if (idleTimer) clearTimeout(idleTimer);
+          if (idleTimer) {
+            clearTimeout(idleTimer);
+            idleTimer = null;
+          }
           await reader.cancel().catch(() => {
             /* ignore */
           });
@@ -761,6 +856,11 @@ export async function openUpstreamWithFallback(options: {
         }
       },
       async cancel() {
+        streamClosed = true;
+        if (idleTimer) {
+          clearTimeout(idleTimer);
+          idleTimer = null;
+        }
         attemptCtl.abort(new Error("client_cancelled"));
         await reader.cancel().catch(() => {
           /* ignore */

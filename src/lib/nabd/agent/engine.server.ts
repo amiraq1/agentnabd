@@ -20,6 +20,7 @@ import {
   isRetryableStatus,
   parseUpstreamDataPayload,
   readBoundedErrorBody,
+  readStreamChunkWithSignal,
   type UpstreamTimeouts,
 } from "../upstream.server.ts";
 import {
@@ -226,10 +227,19 @@ async function executeLlmTurn(options: {
       cleanupTotal();
       return { ok: false, status: 499, message: "تم إلغاء الطلب.", partial: false, aborted: true };
     }
+    if (totalCtl.signal.aborted) {
+      lastStatus = 504;
+      lastError = "انتهى الوقت الإجمالي المسموح للطلب قبل بدء الاستجابة.";
+      break;
+    }
     const target = resolved.targets[i]!;
     const attemptCtl = new AbortController();
     const onTotal = () => attemptCtl.abort(totalCtl.signal.reason);
-    totalCtl.signal.addEventListener("abort", onTotal, { once: true });
+    if (totalCtl.signal.aborted) {
+      attemptCtl.abort(totalCtl.signal.reason);
+    } else {
+      totalCtl.signal.addEventListener("abort", onTotal, { once: true });
+    }
 
     let connectTimedOut = false;
     const connectTimer = setTimeout(() => {
@@ -252,6 +262,11 @@ async function executeLlmTurn(options: {
         cleanupTotal();
         return { ok: false, status: 499, message: "تم إلغاء الطلب.", partial: false, aborted: true };
       }
+      if (totalCtl.signal.aborted) {
+        lastStatus = 504;
+        lastError = "انتهى الوقت الإجمالي المسموح للطلب قبل بدء الاستجابة.";
+        break;
+      }
       lastStatus = connectTimedOut ? 504 : 503;
       lastError = connectTimedOut
         ? `انتهت مهلة الاتصال بالنموذج (${Math.round(connectTimeoutMs / 1000)} ثانية).`
@@ -264,8 +279,17 @@ async function executeLlmTurn(options: {
 
     if (!res.ok || !res.body) {
       const status = res.status || 502;
-      const bodyMsg = await readBoundedErrorBody(res);
+      const bodyMsg = await readBoundedErrorBody(res, 4096, totalCtl.signal);
       totalCtl.signal.removeEventListener("abort", onTotal);
+      if (options.clientSignal.aborted) {
+        cleanupTotal();
+        return { ok: false, status: 499, message: "تم إلغاء الطلب.", partial: false, aborted: true };
+      }
+      if (totalCtl.signal.aborted) {
+        lastStatus = 504;
+        lastError = "انتهى الوقت الإجمالي المسموح للطلب قبل بدء الاستجابة.";
+        break;
+      }
       lastStatus = status;
       lastError = bodyMsg ? `خطأ من المزوّد (${status}): ${bodyMsg}` : `HTTP ${status}`;
       fallbackReason = lastError;
@@ -369,7 +393,7 @@ async function executeLlmTurn(options: {
       if (!isSse) {
         // Non-streaming JSON completion (some local or OpenAI endpoints return plain JSON)
         while (true) {
-          const { done, value } = await reader.read();
+          const { done, value } = await readStreamChunkWithSignal(reader, attemptCtl.signal);
           if (done) break;
           if (value && value.byteLength > 0) {
             markFirstByte();
@@ -395,7 +419,7 @@ async function executeLlmTurn(options: {
         }
       } else {
         while (true) {
-          const { done, value } = await reader.read();
+          const { done, value } = await readStreamChunkWithSignal(reader, attemptCtl.signal);
           if (done) break;
           if (!value || value.byteLength === 0) continue;
           markFirstByte();
@@ -444,9 +468,10 @@ async function executeLlmTurn(options: {
         }
 
         if (!attemptError && !sawDone) {
-          const tail = (buf + decoder.decode()).replace(/\r\n/g, "\n").replace(/\r/g, "\n").trim();
-          if (tail) {
+          const tail = (buf + decoder.decode()).replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+          if (tail.trim()) {
             for (const frame of tail.split("\n\n")) {
+              if (!frame.trim()) continue;
               const dataLines: string[] = [];
               for (const line of frame.split("\n")) {
                 if (!line.startsWith("data:")) continue;
@@ -468,7 +493,16 @@ async function executeLlmTurn(options: {
                   };
                   break;
                 }
+                if (applied.malformed) {
+                  attemptError = {
+                    status: 502,
+                    message: "انقطع البث وسط حزمة JSON غير مكتملة من النموذج.",
+                    retryable: !emittedAny,
+                  };
+                  break;
+                }
               }
+              if (attemptError || sawDone) break;
             }
           }
         }
@@ -488,15 +522,18 @@ async function executeLlmTurn(options: {
           aborted: true,
         };
       }
+      const totalExpired = totalCtl.signal.aborted && !ttfbTimedOut && !idleTimedOut;
       const errMsg = ttfbTimedOut
         ? `تجاوز النموذج مهلة أول استجابة (${Math.round(ttfbTimeoutMs / 1000)} ثانية).`
         : idleTimedOut
           ? `انقطع البث بسبب خمول المزوّد لأكثر من ${Math.round(idleTimeoutMs / 1000)} ثانية.`
-          : sanitizeErrorText(err instanceof Error ? err.message : String(err));
+          : totalExpired
+            ? "انتهى الوقت الإجمالي المسموح للطلب قبل اكتمال الاستجابة."
+            : sanitizeErrorText(err instanceof Error ? err.message : String(err));
       attemptError = {
-        status: ttfbTimedOut || idleTimedOut ? 504 : 502,
+        status: ttfbTimedOut || idleTimedOut || totalExpired ? 504 : 502,
         message: errMsg,
-        retryable: !emittedAny,
+        retryable: !emittedAny && !totalCtl.signal.aborted,
       };
     } finally {
       clearTimeout(ttfbTimer);
@@ -509,8 +546,8 @@ async function executeLlmTurn(options: {
       lastStatus = attemptError.status;
       lastError = attemptError.message;
       fallbackReason = attemptError.message;
-      // إذا أرسلنا أي أجزاء للمستخدم، ممنوع التبديل (NABD-003)!
-      if (emittedAny || !attemptError.retryable || !resolved.allowFallback) {
+      // إذا أرسلنا أي أجزاء للمستخدم أو انتهت المهلة الإجمالية، ممنوع التبديل (NABD-003)!
+      if (emittedAny || !attemptError.retryable || !resolved.allowFallback || totalCtl.signal.aborted) {
         cleanupTotal();
         return {
           ok: false,
@@ -525,7 +562,7 @@ async function executeLlmTurn(options: {
     if (isSse && !sawDone && !finishReason && !emittedAny) {
       lastError = "أغلق المزوّد الاتصال دون محتوى أو إشارة اكتمال.";
       fallbackReason = lastError;
-      if (!resolved.allowFallback) break;
+      if (!resolved.allowFallback || totalCtl.signal.aborted) break;
       continue;
     }
 
@@ -630,11 +667,35 @@ export async function runAgentLoopStream(options: {
 
   const toolSpecs = toOpenAiToolSpecs(options.toolPolicies, registry);
   const encoder = new TextEncoder();
+  const streamCtl = new AbortController();
+  const onParentAbort = () => streamCtl.abort(options.clientSignal.reason);
+  if (options.clientSignal.aborted) {
+    streamCtl.abort(options.clientSignal.reason);
+  } else {
+    options.clientSignal.addEventListener("abort", onParentAbort, { once: true });
+  }
+  let streamClosed = false;
+  let terminalEmitted = false;
 
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
       const emit = (ev: Parameters<typeof formatSseEvent>[0]) => {
+        if (streamClosed) return;
+        if (ev.type === "done" || ev.type === "error") {
+          if (terminalEmitted) return;
+          terminalEmitted = true;
+        }
         controller.enqueue(encoder.encode(formatSseEvent(ev)));
+      };
+
+      const closeStream = () => {
+        if (streamClosed) return;
+        streamClosed = true;
+        try {
+          controller.close();
+        } catch {
+          /* already closed/cancelled */
+        }
       };
 
       let messageStartEmitted = false;
@@ -975,7 +1036,7 @@ export async function runAgentLoopStream(options: {
               toolMessages,
             );
             if (stepResult.status === "awaiting_approval") {
-              controller.close();
+              closeStream();
               return;
             }
             toolMessages.push(stepResult.toolMessage);
@@ -1017,13 +1078,13 @@ export async function runAgentLoopStream(options: {
             message: `توقف الوكيل بعد بلوغ الحد الأقصى المسموح (${maxLoops} دورات).`,
             partial: true,
           });
-          controller.close();
+          closeStream();
           return;
         }
 
         for (let loop = startLoop; loop < maxLoops; loop += 1) {
-          if (options.clientSignal.aborted) {
-            controller.close();
+          if (streamCtl.signal.aborted) {
+            closeStream();
             return;
           }
 
@@ -1033,7 +1094,7 @@ export async function runAgentLoopStream(options: {
             messages,
             temperature: options.temperature,
             tools: toolSpecs,
-            clientSignal: options.clientSignal,
+            clientSignal: streamCtl.signal,
             env,
             fetchImpl,
             timeouts: deps.timeouts,
@@ -1042,8 +1103,8 @@ export async function runAgentLoopStream(options: {
           });
 
           if (!turn.ok) {
-            if (turn.aborted || options.clientSignal.aborted) {
-              controller.close();
+            if (turn.aborted || streamCtl.signal.aborted) {
+              closeStream();
               return;
             }
             ensureMessageStart();
@@ -1064,7 +1125,7 @@ export async function runAgentLoopStream(options: {
               message: turn.message,
               partial: turn.partial,
             });
-            controller.close();
+            closeStream();
             return;
           }
 
@@ -1088,7 +1149,7 @@ export async function runAgentLoopStream(options: {
               status: "completed",
               finishReason: turn.finishReason ?? "stop",
             });
-            controller.close();
+            closeStream();
             return;
           }
 
@@ -1113,7 +1174,7 @@ export async function runAgentLoopStream(options: {
               toolMessages,
             );
             if (res.status === "awaiting_approval") {
-              controller.close();
+              closeStream();
               return;
             }
             toolMessages.push(res.toolMessage);
@@ -1145,12 +1206,12 @@ export async function runAgentLoopStream(options: {
               message: `توقف الوكيل بعد بلوغ الحد الأقصى المسموح (${maxLoops} دورات).`,
               partial: true,
             });
-            controller.close();
+            closeStream();
             return;
           }
         }
       } catch (err) {
-        if (!options.clientSignal.aborted) {
+        if (!streamCtl.signal.aborted) {
           emit({
             type: "error",
             code: "agent_internal_error",
@@ -1158,8 +1219,15 @@ export async function runAgentLoopStream(options: {
             partial: true,
           });
         }
-        controller.close();
+        closeStream();
+      } finally {
+        options.clientSignal.removeEventListener("abort", onParentAbort);
       }
+    },
+    cancel() {
+      streamClosed = true;
+      streamCtl.abort(new Error("client_cancelled"));
+      options.clientSignal.removeEventListener("abort", onParentAbort);
     },
   });
 
