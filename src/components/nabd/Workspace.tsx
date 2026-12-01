@@ -12,6 +12,8 @@ import {
   Menu,
   MessageSquare,
   Moon,
+  MoreVertical,
+  PanelLeft,
   PanelRight,
   Paperclip,
   Plus,
@@ -215,6 +217,7 @@ function Sidebar() {
       {searchOn ? (
         <input
           className="search"
+          dir="auto"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           placeholder="ابحث في السجل"
@@ -238,7 +241,7 @@ function Sidebar() {
             >
               <i className={conv.mode === "agent" ? "dot agent" : "dot"} />
               <span className="recent-copy">
-                <span>{conv.title}</span>
+                <span dir="auto">{conv.title}</span>
                 <small>
                   <When ts={conv.updatedAt} />
                 </small>
@@ -256,7 +259,7 @@ function Sidebar() {
         </span>
         <div>
           <strong>مساحة العمل</strong>
-          <small>{endpoint ? endpoint : "بدون نقطة خادم"}</small>
+          <small dir={endpoint ? "ltr" : "rtl"}>{endpoint ? endpoint : "بدون نقطة خادم"}</small>
         </div>
         <button className="icon-btn" type="button" aria-label="الإعدادات" onClick={() => openDialog({ type: "settings" })}>
           <Settings />
@@ -282,13 +285,29 @@ function Topbar() {
   const authStatus = useNabd((s) => s.authStatus);
   const openDialog = useNabd((s) => s.openDialog);
   const [open, setOpen] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
   const model = modelById(modelId);
   const menuId = useId();
+  const moreId = useId();
+  const pickerRef = useRef<HTMLDivElement>(null);
+  const moreRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    const close = () => setOpen(false);
+    const close = () => {
+      setOpen(false);
+      setMoreOpen(false);
+    };
+    const onDown = (e: PointerEvent) => {
+      const target = e.target as Node;
+      if (pickerRef.current && !pickerRef.current.contains(target)) setOpen(false);
+      if (moreRef.current && !moreRef.current.contains(target)) setMoreOpen(false);
+    };
+    document.addEventListener("pointerdown", onDown);
     window.addEventListener("nabd-escape", close);
-    return () => window.removeEventListener("nabd-escape", close);
+    return () => {
+      document.removeEventListener("pointerdown", onDown);
+      window.removeEventListener("nabd-escape", close);
+    };
   }, []);
 
   return (
@@ -302,22 +321,56 @@ function Topbar() {
             <PanelRight />
           </button>
         ) : null}
-        <div className="model-picker">
+        <div className="model-picker" ref={pickerRef}>
           <button
             type="button"
             className="model-trigger"
             aria-haspopup="listbox"
             aria-expanded={open}
             aria-controls={menuId}
-            onClick={() => setOpen((v) => !v)}
+            onClick={() => {
+              setMoreOpen(false);
+              setOpen((v) => !v);
+            }}
           >
             <i className={`dot tone-${model.tone}`} />
             <span className="model-name">{model.name}</span>
-            <span className="model-tag">{model.tag}</span>
+            <span className="model-tag" dir="ltr">
+              {model.tag}
+            </span>
+            <span
+              className={endpoint ? "trigger-conn live" : "trigger-conn"}
+              aria-hidden="true"
+              title={endpoint || "بدون نقطة خادم مهيأة"}
+            />
             <ChevronDown />
           </button>
           {open ? (
             <div className="model-menu" id={menuId} role="listbox">
+              <div className="model-menu-meta mobile-top-only">
+                <span className={endpoint ? "status live" : "status"}>
+                  <i />
+                  <span>{endpoint ? "مرتبط" : "غير متصل"}</span>
+                </span>
+                <span className="model-endpoint" dir="ltr">
+                  {endpoint || "بدون نقطة خادم"}
+                </span>
+              </div>
+              {project ? (
+                <div className="model-menu-project mobile-top-only">
+                  <span dir="auto">{project.name}</span>
+                  <button
+                    type="button"
+                    className="text-btn"
+                    onClick={() => {
+                      setActiveProject(null);
+                      setOpen(false);
+                    }}
+                  >
+                    إلغاء المشروع
+                  </button>
+                </div>
+              ) : null}
               {MODELS.map((item) => (
                 <button
                   key={item.id}
@@ -335,14 +388,16 @@ function Topbar() {
                     <strong>{item.name}</strong>
                     <small>{item.desc}</small>
                   </span>
-                  <span className="tag">{item.tag}</span>
+                  <span className="tag" dir="ltr">
+                    {item.tag}
+                  </span>
                 </button>
               ))}
             </div>
           ) : null}
         </div>
         {project ? (
-          <span className="chip">
+          <span className="chip desktop-top-item" dir="auto">
             <Folder />
             {project.name}
             <button type="button" aria-label="إلغاء المشروع" onClick={() => setActiveProject(null)}>
@@ -355,7 +410,7 @@ function Topbar() {
         {authStatus.checked && authStatus.authRequired ? (
           <button
             type="button"
-            className="chip"
+            className="chip desktop-top-item"
             onClick={() => openDialog({ type: "auth" })}
             title={
               authStatus.authenticated
@@ -369,28 +424,143 @@ function Topbar() {
             {authStatus.authenticated ? "جلسة مفعّلة" : authStatus.authConfigured ? "تسجيل الدخول" : "غير مهيأ"}
           </button>
         ) : null}
-        <span className={endpoint ? "status live" : "status"} title={endpoint || "بدون نقطة خادم مهيأة"}>
+        <span className={endpoint ? "status live desktop-top-item" : "status desktop-top-item"} title={endpoint || "بدون نقطة خادم مهيأة"}>
           <i />
           <span className="status-label">{endpoint ? "مرتبط" : "غير متصل"}</span>
         </span>
         <button
-          className="icon-btn"
+          className={inspectorOpen ? "icon-btn on" : "icon-btn"}
           type="button"
           aria-label="لوحة تتبع الوكيل"
           aria-pressed={inspectorOpen}
           onClick={toggleInspector}
         >
-          <PanelRight />
+          <PanelLeft />
         </button>
-        <button className="icon-btn" type="button" aria-label="تصدير المحادثة" onClick={exportChat}>
+        <button className="icon-btn desktop-top-item" type="button" aria-label="تصدير المحادثة" onClick={exportChat}>
           <Download />
         </button>
-        <button className="icon-btn" type="button" aria-label="تبديل المظهر" onClick={toggleTheme}>
+        <button className="icon-btn desktop-top-item" type="button" aria-label="تبديل المظهر" onClick={toggleTheme}>
           {theme === "light" ? <Sun /> : <Moon />}
         </button>
-        <button className="icon-btn" type="button" aria-label="لوحة الأوامر" onClick={() => useNabd.getState().openDialog({ type: "command" })}>
+        <button
+          className="icon-btn desktop-top-item"
+          type="button"
+          aria-label="لوحة الأوامر"
+          onClick={() => useNabd.getState().openDialog({ type: "command" })}
+        >
           <Search />
         </button>
+        <div className="top-more mobile-top-only" ref={moreRef}>
+          <button
+            type="button"
+            className="icon-btn more-btn"
+            aria-label="المزيد من الإجراءات"
+            aria-haspopup="menu"
+            aria-expanded={moreOpen}
+            aria-controls={moreId}
+            onClick={() => {
+              setOpen(false);
+              setMoreOpen((v) => !v);
+            }}
+          >
+            <MoreVertical />
+            {authStatus.checked && authStatus.authRequired && !authStatus.authenticated ? (
+              <span className="more-alert-dot" aria-hidden="true" />
+            ) : null}
+          </button>
+          {moreOpen ? (
+            <div className="top-more-menu" id={moreId} role="menu">
+              <button
+                type="button"
+                role="menuitem"
+                className="top-more-item"
+                onClick={() => {
+                  setMoreOpen(false);
+                  openDialog({ type: "settings" });
+                }}
+              >
+                <Settings />
+                <span className="top-more-label">
+                  <span>{endpoint ? "مرتبط بالخادم" : "غير متصل بالخادم"}</span>
+                  <small dir="ltr">{endpoint || "بدون نقطة خادم"}</small>
+                </span>
+              </button>
+              {authStatus.checked && authStatus.authRequired ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="top-more-item"
+                  onClick={() => {
+                    setMoreOpen(false);
+                    openDialog({ type: "auth" });
+                  }}
+                >
+                  <Shield />
+                  <span className="top-more-label">
+                    <span>حالة الجلسة</span>
+                    <small>
+                      {authStatus.authenticated ? "جلسة مفعّلة" : authStatus.authConfigured ? "تسجيل الدخول" : "غير مهيأ"}
+                    </small>
+                  </span>
+                </button>
+              ) : null}
+              {project ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="top-more-item"
+                  onClick={() => {
+                    setMoreOpen(false);
+                    setActiveProject(null);
+                  }}
+                >
+                  <Folder />
+                  <span className="top-more-label">
+                    <span dir="auto">المشروع: {project.name}</span>
+                    <small>إلغاء المشروع النشط</small>
+                  </span>
+                </button>
+              ) : null}
+              <button
+                type="button"
+                role="menuitem"
+                className="top-more-item"
+                onClick={() => {
+                  setMoreOpen(false);
+                  useNabd.getState().openDialog({ type: "command" });
+                }}
+              >
+                <Search />
+                <span>لوحة الأوامر</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="top-more-item"
+                onClick={() => {
+                  setMoreOpen(false);
+                  toggleTheme();
+                }}
+              >
+                {theme === "light" ? <Sun /> : <Moon />}
+                <span>تبديل المظهر</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="top-more-item"
+                onClick={() => {
+                  setMoreOpen(false);
+                  exportChat();
+                }}
+              >
+                <Download />
+                <span>تصدير المحادثة</span>
+              </button>
+            </div>
+          ) : null}
+        </div>
       </div>
     </header>
   );
@@ -414,19 +584,35 @@ function AgentCard({ conv, msg }: { conv: Conversation; msg: ChatMessage }) {
           </span>
           <div className="step-body">
             <div className="step-title">
-              <strong>{step.title}</strong>
-              <span className="tool-pill">{step.tool}</span>
-              {step.duration ? <span className="dur">{step.duration}</span> : null}
+              <strong dir="auto">{step.title}</strong>
+              <span className="tool-pill" dir="ltr">
+                {step.tool}
+              </span>
+              {step.duration ? (
+                <span className="dur" dir="ltr">
+                  {step.duration}
+                </span>
+              ) : null}
             </div>
-            {step.detail ? <div className="detail">{step.detail}</div> : null}
+            {step.detail ? (
+              <div className="detail" dir="auto">
+                {step.detail}
+              </div>
+            ) : null}
           </div>
         </div>
       ))}
       {plan.status === "awaiting" && plan.pendingApproval ? (
         <div className="gate">
-          <strong>بوابة الموافقة الخادمية · {plan.pendingApproval.tool}</strong>
-          <p className="detail">{plan.pendingApproval.reason}</p>
-          <div className="cmd">{plan.pendingApproval.command}</div>
+          <strong>
+            بوابة الموافقة الخادمية · <span dir="ltr">{plan.pendingApproval.tool}</span>
+          </strong>
+          <p className="detail" dir="auto">
+            {plan.pendingApproval.reason}
+          </p>
+          <div className="cmd" dir="ltr">
+            {plan.pendingApproval.command}
+          </div>
           {plan.pendingApproval.argsHash ? (
             <p className="detail" dir="ltr">
               hash: {plan.pendingApproval.argsHash.slice(0, 16)}…
@@ -566,13 +752,15 @@ function ChatPane() {
                 <div className="bubble">
                   {msg.role === "user" ? (
                     <>
-                      {msg.text}
+                      <div className="user-text" dir="auto">
+                        {msg.text}
+                      </div>
                       {msg.attachments?.length ? (
                         <div className="attach-row">
                           {msg.attachments.map((name) => (
                             <span key={name} className="chip">
                               <Paperclip />
-                              {name}
+                              <span dir="ltr">{name}</span>
                             </span>
                           ))}
                         </div>
@@ -666,7 +854,7 @@ function ChatPane() {
               {pending.map((file) => (
                 <span key={file.id} className="chip">
                   <Paperclip />
-                  {file.name}
+                  <span dir="ltr">{file.name}</span>
                   <button type="button" aria-label={`إزالة ${file.name}`} onClick={() => removePending(file.id)}>
                     ×
                   </button>
@@ -677,6 +865,7 @@ function ChatPane() {
           <textarea
             id="promptInput"
             ref={inputRef}
+            dir="auto"
             rows={1}
             maxLength={MAX_MESSAGE_CHARS}
             value={draft}
@@ -775,11 +964,13 @@ function ProjectsPane() {
         {projects.map((project) => (
           <article key={project.id} className={project.id === activeId ? "project active" : "project"}>
             <div className="card-top">
-              <h3>{project.name}</h3>
+              <h3 dir="auto">{project.name}</h3>
               {project.id === activeId ? <span className="pill">نشط</span> : null}
             </div>
-            <p>{project.desc}</p>
-            <div className="prompt-preview">{project.prompt}</div>
+            <p dir="auto">{project.desc}</p>
+            <div className="prompt-preview" dir="auto">
+              {project.prompt}
+            </div>
             <div className="card-actions">
               <button className="primary" type="button" onClick={() => setActive(project.id)}>
                 {project.id === activeId ? "فتح المحادثة" : "تفعيل"}
@@ -817,9 +1008,11 @@ function FilesPane() {
           <article key={file.id} className="file-card">
             <div className="file-top">
               <div>
-                <div className="file-name">{file.name}</div>
+                <div className="file-name" dir="ltr">
+                  {file.name}
+                </div>
                 <div className="file-meta">
-                  {file.type} · <span dir="ltr">{file.size}</span> · {file.source}
+                  <span dir="ltr">{file.type}</span> · <span dir="ltr">{file.size}</span> · {file.source}
                 </div>
               </div>
               <FileText />
@@ -891,24 +1084,40 @@ function Inspector() {
           ? conv.traces.map((trace, index) => (
               <article key={`${trace.title}-${index}`} className="trace">
                 <div className="trace-top">
-                  <strong>{trace.title}</strong>
-                  <span className="dur">{trace.duration}</span>
+                  <strong dir="auto">{trace.title}</strong>
+                  <span className="dur" dir="ltr">
+                    {trace.duration}
+                  </span>
                 </div>
-                <div className="tool-pill">{trace.tool}</div>
-                <div className="detail">{trace.detail}</div>
+                <div className="tool-pill" dir="ltr">
+                  {trace.tool}
+                </div>
+                <div className="detail" dir="auto">
+                  {trace.detail}
+                </div>
               </article>
             ))
           : null}
-        {conv && tab === "terminal" ? <pre className="term">{conv.terminalLog || "$ لا مخرجات بعد"}</pre> : null}
+        {conv && tab === "terminal" ? (
+          <pre className="term" dir="ltr">
+            {conv.terminalLog || "$ لا مخرجات بعد"}
+          </pre>
+        ) : null}
         {conv && tab === "context" ? (
           <article className="trace">
             <div className="detail">النموذج: {modelById(model).name}</div>
-            <div className="detail">المشروع: {project?.name ?? "عام"}</div>
-            <div className="detail">الربط: {endpoint || "غير متصل"}</div>
+            <div className="detail" dir="auto">
+              المشروع: {project?.name ?? "عام"}
+            </div>
+            <div className="detail">
+              الربط: <span dir="ltr">{endpoint || "غير متصل"}</span>
+            </div>
             <div className="detail">
               الأدوات: {enabled} / {tools.length}
             </div>
-            <div className="detail">التعليمات: {project?.prompt || prompt}</div>
+            <div className="detail" dir="auto">
+              التعليمات: {project?.prompt || prompt}
+            </div>
           </article>
         ) : null}
       </div>
@@ -1186,6 +1395,7 @@ function SettingsDialog() {
           </span>
           <textarea
             className="field"
+            dir="auto"
             maxLength={MAX_SYSTEM_PROMPT_CHARS}
             value={draft.systemPrompt}
             onChange={(e) => setDraft({ ...draft, systemPrompt: e.target.value })}
@@ -1252,6 +1462,7 @@ function ProjectDialog() {
           </span>
           <input
             className="field"
+            dir="auto"
             maxLength={MAX_PROJECT_NAME_CHARS}
             value={name}
             onChange={(e) => setName(e.target.value)}
@@ -1264,6 +1475,7 @@ function ProjectDialog() {
           </span>
           <input
             className="field"
+            dir="auto"
             maxLength={MAX_PROJECT_DESC_CHARS}
             value={desc}
             onChange={(e) => setDesc(e.target.value)}
@@ -1276,6 +1488,7 @@ function ProjectDialog() {
           </span>
           <textarea
             className="field"
+            dir="auto"
             maxLength={MAX_SYSTEM_PROMPT_CHARS}
             value={prompt}
             onChange={(e) => setPrompt(e.target.value)}
@@ -1312,9 +1525,15 @@ function PreviewDialog({ fileId }: { fileId: string }) {
     <>
       <div className="modal-head">
         <div>
-          <h2>{file?.name ?? "الملف"}</h2>
+          <h2 dir="ltr">{file?.name ?? "الملف"}</h2>
           <p>
-            {file ? `${file.type} · ${file.size} · ${file.source}` : "غير موجود"}
+            {file ? (
+              <>
+                <span dir="ltr">{file.type}</span> · <span dir="ltr">{file.size}</span> · {file.source}
+              </>
+            ) : (
+              "غير موجود"
+            )}
           </p>
         </div>
         <button className="icon-btn" type="button" aria-label="إغلاق" onClick={close}>
@@ -1367,6 +1586,7 @@ function CommandDialog() {
         <Search />
         <input
           autoFocus
+          dir="auto"
           aria-label="أمر أو محادثة"
           placeholder="أمر أو اسم محادثة"
           value={query}
@@ -1420,11 +1640,57 @@ export function Workspace() {
   const dialog = useNabd((s) => s.dialog);
   const setSidebarOpen = useNabd((s) => s.setSidebarOpen);
   const closeDialog = useNabd((s) => s.closeDialog);
+  const drawerHistoryRef = useRef(false);
 
   useEffect(() => {
     void useNabd.persist.rehydrate();
     void useNabd.getState().refreshAuthStatus();
   }, []);
+
+  useEffect(() => {
+    const onPopState = () => {
+      if (drawerHistoryRef.current) {
+        drawerHistoryRef.current = false;
+        if (useNabd.getState().sidebarOpen) {
+          setSidebarOpen(false);
+        }
+      }
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => {
+      window.removeEventListener("popstate", onPopState);
+      if (drawerHistoryRef.current) {
+        drawerHistoryRef.current = false;
+        const cur = window.history.state as Record<string, unknown> | null;
+        if (cur?.__nabdDrawer === true) {
+          const rest = { ...cur };
+          delete rest.__nabdDrawer;
+          window.history.replaceState(rest, "", window.location.href);
+        }
+      }
+    };
+  }, [setSidebarOpen]);
+
+  useEffect(() => {
+    if (drawer) {
+      const isMobileDrawer = !window.matchMedia("(min-width: 960px)").matches;
+      const cur =
+        window.history.state && typeof window.history.state === "object"
+          ? (window.history.state as Record<string, unknown>)
+          : {};
+      if (!isMobileDrawer || drawerHistoryRef.current || cur.__nabdDrawer === true) return;
+      window.history.pushState({ ...cur, __nabdDrawer: true }, "", window.location.href);
+      drawerHistoryRef.current = true;
+      return;
+    }
+    if (drawerHistoryRef.current) {
+      drawerHistoryRef.current = false;
+      const cur = window.history.state as Record<string, unknown> | null;
+      if (cur?.__nabdDrawer === true) {
+        window.history.back();
+      }
+    }
+  }, [drawer]);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
