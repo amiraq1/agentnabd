@@ -129,7 +129,20 @@ function exportChat() {
   useNabd.getState().notify("تم تصدير Markdown");
 }
 
-function Sidebar() {
+function useIsMobile(): boolean {
+  // العرض الأول يطابق SSR دائماً (false) ثم تتزامن القيمة بعد التركيب لمنع Hydration mismatch.
+  const [isMobile, setIsMobile] = useState(false);
+  useEffect(() => {
+    const mq = window.matchMedia("(min-width: 960px)");
+    const sync = () => setIsMobile(!mq.matches);
+    sync();
+    mq.addEventListener("change", sync);
+    return () => mq.removeEventListener("change", sync);
+  }, []);
+  return isMobile;
+}
+
+function Sidebar({ hidden }: { hidden: boolean }) {
   const nav = useNabd((s) => s.nav);
   const conversations = useNabd((s) => s.conversations);
   const activeId = useNabd((s) => s.activeConvId);
@@ -151,7 +164,12 @@ function Sidebar() {
   const recent = conversations.filter((conv) => !q || conv.title.toLowerCase().includes(q));
 
   return (
-    <aside className="sidebar" aria-label="الشريط الجانبي">
+    <aside
+      className="sidebar"
+      aria-label="الشريط الجانبي"
+      inert={hidden || undefined}
+      aria-hidden={hidden || undefined}
+    >
       <div className="side-head">
         <div className="brand">
           <span className="mark">
@@ -218,6 +236,9 @@ function Sidebar() {
       {searchOn ? (
         <input
           className="search"
+          type="search"
+          enterKeyHint="search"
+          autoCorrect="off"
           dir="auto"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
@@ -837,6 +858,11 @@ function ChatPane() {
                     <span className="thinking">
                       <Activity /> يكتب الآن
                     </span>
+                  ) : msg.streaming ? (
+                    // أثناء البث: نص خام بدون إعادة تحليل Markdown في كل إطار (أداء الهاتف).
+                    <div className="user-text" dir="auto">
+                      {msg.text}
+                    </div>
                   ) : (
                     <MarkdownView text={msg.text} />
                   )}
@@ -1221,6 +1247,7 @@ function Dialogs() {
   useEffect(() => {
     if (!dialog || !ref.current) return;
     const root = ref.current;
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const items = () =>
       [...root.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((el) => el.offsetParent !== null);
     items()[0]?.focus();
@@ -1238,15 +1265,26 @@ function Dialogs() {
         first.focus();
       }
     };
+    // على iOS لا تُمرَّر الحقول إلى الرؤية عند ظهور لوحة المفاتيح داخل نافذة قابلة للتمرير.
+    const onFocusIn = (e: FocusEvent) => {
+      const el = e.target as HTMLElement | null;
+      if (!el || !el.matches("input, textarea, select")) return;
+      window.setTimeout(() => el.scrollIntoView({ block: "center", behavior: "smooth" }), 280);
+    };
     root.addEventListener("keydown", onKey);
-    return () => root.removeEventListener("keydown", onKey);
+    root.addEventListener("focusin", onFocusIn);
+    return () => {
+      root.removeEventListener("keydown", onKey);
+      root.removeEventListener("focusin", onFocusIn);
+      previous?.focus();
+    };
   }, [dialog]);
 
   if (!dialog) return null;
   return (
     <div
       className="backdrop"
-      onMouseDown={(e) => {
+      onPointerDown={(e) => {
         if (e.target === e.currentTarget) close();
       }}
     >
@@ -1299,6 +1337,8 @@ function AuthDialog() {
               dir="ltr"
               type="password"
               autoComplete="current-password"
+              enterKeyHint="go"
+              autoCapitalize="none"
               placeholder="أدخل رمز الوصول"
               value={token}
               onChange={(e) => {
@@ -1494,6 +1534,12 @@ function SettingsDialog() {
           <input
             className="field ltr"
             dir="ltr"
+            type="url"
+            inputMode="url"
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
+            enterKeyHint="done"
             placeholder="/api/chat أو https://…"
             value={draft.endpoint}
             onChange={(e) => setDraft({ ...draft, endpoint: e.target.value })}
@@ -1674,6 +1720,9 @@ function CommandDialog() {
         <Search />
         <input
           autoFocus
+          type="search"
+          enterKeyHint="search"
+          autoCorrect="off"
           dir="auto"
           aria-label="أمر أو محادثة"
           placeholder="أمر أو اسم محادثة"
@@ -1729,6 +1778,8 @@ export function Workspace() {
   const setSidebarOpen = useNabd((s) => s.setSidebarOpen);
   const closeDialog = useNabd((s) => s.closeDialog);
   const drawerHistoryRef = useRef(false);
+  const isMobile = useIsMobile();
+  const sidebarHidden = isMobile ? !drawer : collapsed;
 
   useEffect(() => {
     void useNabd.persist.rehydrate();
@@ -1781,7 +1832,26 @@ export function Workspace() {
   }, [drawer]);
 
   useEffect(() => {
-    document.documentElement.dataset.theme = theme;
+    const root = document.documentElement;
+    root.dataset.theme = theme;
+
+    // ميتاداتا المنصة تُثبّت theme-color على الأسود؛ نعيدها هنا إلى --c-bg مع الثيم الفعلي.
+    const scheme = window.matchMedia("(prefers-color-scheme: dark)");
+    const paintChrome = () => {
+      const dark = theme === "dark" || (theme === "auto" && scheme.matches);
+      let meta = document.head.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+      if (!meta) {
+        meta = document.createElement("meta");
+        meta.name = "theme-color";
+        document.head.appendChild(meta);
+      }
+      meta.content = dark ? "#0c1211" : "#e7efec";
+    };
+
+    paintChrome();
+    if (theme !== "auto") return;
+    scheme.addEventListener("change", paintChrome);
+    return () => scheme.removeEventListener("change", paintChrome);
   }, [theme]);
 
   useEffect(() => {
@@ -1836,7 +1906,7 @@ export function Workspace() {
   return (
     <div className={`shell${collapsed ? " is-collapsed" : ""}${drawer ? " is-drawer" : ""}`}>
       {drawer ? <button className="scrim" type="button" aria-label="إغلاق القائمة" onClick={() => setSidebarOpen(false)} /> : null}
-      <Sidebar />
+      <Sidebar hidden={sidebarHidden} />
       <div className="main">
         <Topbar />
         <div className="stage">
