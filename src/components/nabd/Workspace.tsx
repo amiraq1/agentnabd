@@ -399,6 +399,7 @@ function Topbar() {
 function AgentCard({ conv, msg }: { conv: Conversation; msg: ChatMessage }) {
   const plan = msg.agentPlan;
   const resolve = useNabd((s) => s.resolveApproval);
+  const busy = useNabd((s) => s.busy);
   if (!plan) return null;
   return (
     <div className="agent-card">
@@ -406,8 +407,8 @@ function AgentCard({ conv, msg }: { conv: Conversation; msg: ChatMessage }) {
         <span>خطة التنفيذ</span>
         <span className={`badge ${plan.status}`}>{PLAN_LABEL[plan.status]}</span>
       </div>
-      {plan.steps.map((step) => (
-        <div key={step.title} className="step">
+      {plan.steps.map((step, index) => (
+        <div key={`${step.tool}-${index}`} className="step">
           <span className="step-mark" aria-hidden="true">
             {step.status === "done" ? <Check /> : step.status === "running" ? <Activity /> : step.status === "awaiting" ? "!" : "•"}
           </span>
@@ -432,10 +433,10 @@ function AgentCard({ conv, msg }: { conv: Conversation; msg: ChatMessage }) {
             </p>
           ) : null}
           <div className="gate-actions">
-            <button className="primary" type="button" onClick={() => void resolve(conv.id, msg.id, true)}>
+            <button className="primary" type="button" disabled={busy} onClick={() => void resolve(conv.id, msg.id, true)}>
               موافقة والمتابعة
             </button>
-            <button className="ghost" type="button" onClick={() => void resolve(conv.id, msg.id, false)}>
+            <button className="ghost" type="button" disabled={busy} onClick={() => void resolve(conv.id, msg.id, false)}>
               رفض الأمر
             </button>
           </div>
@@ -599,8 +600,8 @@ function ChatPane() {
                     >
                       نسخ
                     </button>
-                    <button className="text-btn" type="button" onClick={() => regenerate(conv.id, msg.id)}>
-                      إعادة توليد
+                    <button className="text-btn" type="button" disabled={busy} onClick={() => regenerate(conv.id, msg.id)}>
+                      {msg.error ? "إعادة المحاولة" : "إعادة توليد"}
                     </button>
                     <button
                       className={msg.feedback === "up" ? "text-btn on" : "text-btn"}

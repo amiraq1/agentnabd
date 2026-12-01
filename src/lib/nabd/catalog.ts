@@ -89,6 +89,7 @@ export interface ChatMessage {
   streaming?: boolean;
   error?: boolean;
   incomplete?: boolean;
+  aborted?: boolean;
   provider?: string;
   actualModel?: string;
   fallbackFrom?: string;

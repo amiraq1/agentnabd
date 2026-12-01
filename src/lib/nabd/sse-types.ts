@@ -1,4 +1,112 @@
+import { z } from "zod";
 import type { AgentPlan, ApprovalGate } from "./catalog.ts";
+
+export const PlanStepSchema = z.object({
+  title: z.string(),
+  tool: z.string(),
+  status: z.enum(["done", "running", "pending", "awaiting", "denied", "stopped"]),
+  duration: z.string(),
+  detail: z.string(),
+});
+
+export const ApprovalGateSchema = z.object({
+  tool: z.string(),
+  reason: z.string(),
+  command: z.string(),
+  approvalId: z.string().optional(),
+  requestId: z.string().optional(),
+  toolCallId: z.string().optional(),
+  argsHash: z.string().optional(),
+  expiresAt: z.number().optional(),
+  validatedArgs: z.record(z.string(), z.unknown()).optional(),
+});
+
+export const RequiredApprovalGateSchema = ApprovalGateSchema.extend({
+  approvalId: z.string().min(1),
+  requestId: z.string().min(1),
+  toolCallId: z.string().min(1),
+  argsHash: z.string(),
+  expiresAt: z.number(),
+});
+
+export const AgentPlanSchema = z.object({
+  status: z.enum(["running", "awaiting", "done", "denied", "stopped"]),
+  steps: z.array(PlanStepSchema),
+  pendingApproval: ApprovalGateSchema.nullable(),
+});
+
+export const SseEventSchema = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("message_start"),
+    requestId: z.string(),
+    provider: z.string(),
+    model: z.string(),
+    requestedModel: z.string(),
+    fallback: z.boolean(),
+    fallbackFrom: z.string().optional(),
+    fallbackReason: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal("delta"),
+    text: z.string(),
+  }),
+  z.object({
+    type: z.literal("agent_plan"),
+    plan: AgentPlanSchema,
+  }),
+  z.object({
+    type: z.literal("tool_call"),
+    toolCallId: z.string(),
+    toolId: z.string(),
+    toolName: z.string(),
+    args: z.record(z.string(), z.unknown()),
+    stepIndex: z.number().optional(),
+  }),
+  z.object({
+    type: z.literal("approval_required"),
+    approval: RequiredApprovalGateSchema,
+  }),
+  z.object({
+    type: z.literal("approval_resolved"),
+    approvalId: z.string(),
+    toolCallId: z.string(),
+    approved: z.boolean(),
+    reason: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal("tool_result"),
+    toolCallId: z.string(),
+    toolId: z.string(),
+    ok: z.boolean(),
+    durationMs: z.number(),
+    summary: z.string(),
+    error: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal("error"),
+    code: z.string(),
+    message: z.string().min(1),
+    partial: z.boolean().optional(),
+    status: z.number().optional(),
+  }),
+  z.object({
+    type: z.literal("done"),
+    status: z.enum(["completed", "awaiting_approval", "stopped"]).optional(),
+    finishReason: z.string().optional(),
+  }),
+]);
+
+export const KNOWN_SSE_EVENT_TYPES = new Set([
+  "message_start",
+  "delta",
+  "agent_plan",
+  "tool_call",
+  "approval_required",
+  "approval_resolved",
+  "tool_result",
+  "error",
+  "done",
+]);
 
 export type SseEvent =
   | {
