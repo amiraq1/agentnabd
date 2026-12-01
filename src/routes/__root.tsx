@@ -17,6 +17,12 @@ export const Route = createRootRoute({
         name: "description",
         content: "مساحة عمل عربية للوكيل والمحادثة، مع بث SSE وبوابات موافقة.",
       },
+      {
+        property: "og:description",
+        content: "مساحة عمل عربية للوكيل والمحادثة، مع بث SSE وبوابات موافقة.",
+      },
+      { property: "og:url", content: "https://agent.amiraq.org/" },
+      { name: "twitter:image", content: "https://agent.amiraq.org/og.jpg" },
       { name: "theme-color", content: "#0f766e" },
     ],
     links: [
