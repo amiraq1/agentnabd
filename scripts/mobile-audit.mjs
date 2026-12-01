@@ -718,7 +718,7 @@ async function prepareState(page, stateName, mockApi) {
     await page.fill("#promptInput", "اختبر البث المباشر بالعربية مع كتلة كود");
     await page.click("#sendBtn");
     await page.waitForSelector("#stopBtn", { timeout: 5000 });
-    await page.waitForSelector(".msg.assistant .code-block", { timeout: 5000 });
+    await page.waitForSelector(".msg.assistant .user-text", { timeout: 5000 });
     await page.waitForTimeout(250);
     return;
   }
@@ -1085,7 +1085,7 @@ async function runInteractiveChecks(browser, url, mockApi) {
     mockApi.setMode("streaming");
     await page.fill("#promptInput", "اختبر انقطاع الشبكة");
     await page.click("#sendBtn");
-    await page.waitForSelector(".msg.assistant .code-block", { timeout: 5000 });
+    await page.waitForSelector(".msg.assistant .user-text", { timeout: 5000 });
     await page.evaluate(() => {
       window.dispatchEvent(new Event("offline"));
     });
