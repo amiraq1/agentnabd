@@ -1893,6 +1893,13 @@ textarea.field {
     display: inline-block;
   }
 
+  .model-menu {
+    position: fixed;
+    inset-inline: 0.75rem;
+    top: max(3.9rem, calc(3.65rem + env(safe-area-inset-top)));
+    width: auto;
+  }
+
   .welcome {
     padding: 0.75rem 0 0.5rem;
   }

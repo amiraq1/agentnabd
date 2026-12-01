@@ -736,10 +736,7 @@ function ChatPane() {
     setAwayFromBottom(false);
     const node = scRef.current;
     if (!node) return;
-    const reduced =
-      typeof window.matchMedia === "function" &&
-      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    node.scrollTo({ top: node.scrollHeight, behavior: reduced ? "auto" : "smooth" });
+    node.scrollTop = node.scrollHeight;
   };
 
   return (
