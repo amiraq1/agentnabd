@@ -58,6 +58,8 @@ export interface NabdState {
   toast: string | null;
   dialog: DialogState | null;
   composerEpoch: number;
+  composerDraft: string;
+  composerFocusSeq: number;
   authStatus: {
     checked: boolean;
     authenticated: boolean;
@@ -80,6 +82,9 @@ export interface NabdState {
   setSidebarOpen: (open: boolean) => void;
   openDialog: (dialog: DialogState) => void;
   closeDialog: () => void;
+  setComposerDraft: (draft: string) => void;
+  hydrateComposerDraft: () => void;
+  applyTemplate: (prompt: string, mode: Mode) => void;
   notify: (message: string) => void;
   newChat: () => void;
   openConversation: (id: string) => void;
@@ -135,6 +140,8 @@ function baseData() {
     toast: null as string | null,
     dialog: null as DialogState | null,
     composerEpoch: 0,
+    composerDraft: "",
+    composerFocusSeq: 0,
     authStatus: {
       checked: false,
       authenticated: false,
@@ -154,13 +161,27 @@ let idSeq = 0;
 
 export const COMPOSER_DRAFT_KEY = "nabd-composer-draft";
 
-export function clearComposerDraft(): void {
+function readStoredComposerDraft(): string {
+  if (typeof localStorage === "undefined") return "";
+  try {
+    return localStorage.getItem(COMPOSER_DRAFT_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function writeStoredComposerDraft(value: string): void {
   if (typeof localStorage === "undefined") return;
   try {
-    localStorage.removeItem(COMPOSER_DRAFT_KEY);
+    if (value) localStorage.setItem(COMPOSER_DRAFT_KEY, value);
+    else localStorage.removeItem(COMPOSER_DRAFT_KEY);
   } catch {
     // ignore storage errors
   }
+}
+
+export function clearComposerDraft(): void {
+  writeStoredComposerDraft("");
 }
 
 function isDesktopWide(): boolean {
@@ -722,6 +743,27 @@ export const useNabd = create<NabdState>()(
       setSidebarOpen: (sidebarOpen) => set({ sidebarOpen }),
       openDialog: (dialog) => set({ dialog, sidebarOpen: false }),
       closeDialog: () => set({ dialog: null }),
+      setComposerDraft: (composerDraft) => {
+        writeStoredComposerDraft(composerDraft);
+        set({ composerDraft });
+      },
+      hydrateComposerDraft: () => {
+        const saved = readStoredComposerDraft();
+        if (saved && !get().composerDraft) {
+          set({ composerDraft: saved });
+        }
+      },
+      applyTemplate: (prompt, mode) => {
+        writeStoredComposerDraft(prompt);
+        set((state) => ({
+          composerDraft: prompt,
+          mode,
+          nav: mode,
+          dialog: null,
+          sidebarOpen: false,
+          composerFocusSeq: state.composerFocusSeq + 1,
+        }));
+      },
       notify: (message) => {
         if (toastTimer) clearTimeout(toastTimer);
         set({ toast: message });
@@ -739,6 +781,7 @@ export const useNabd = create<NabdState>()(
           nav: "chat",
           mode: "chat",
           sidebarOpen: false,
+          composerDraft: "",
           composerEpoch: state.composerEpoch + 1,
         }));
         get().notify("محادثة جديدة");
@@ -836,6 +879,7 @@ export const useNabd = create<NabdState>()(
         const data = baseData();
         set((state) => ({
           ...data,
+          composerDraft: "",
           composerEpoch: state.composerEpoch + 1,
           toast: "استُعيدت البيانات الافتراضية",
         }));

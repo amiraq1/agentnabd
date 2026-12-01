@@ -725,6 +725,7 @@ async function prepareState(page, stateName, mockApi) {
 
   if (stateName === "approval") {
     mockApi.setMode("approval");
+    await page.click("#composerPlusBtn");
     await page.getByRole("tab", { name: "وكيل" }).click();
     await page.fill("#promptInput", "افحص المستودع واطلب موافقة الأداة");
     await page.click("#sendBtn");

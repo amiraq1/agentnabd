@@ -10,6 +10,7 @@ import {
   FileText,
   Folder,
   Globe,
+  LayoutTemplate,
   Menu,
   MessageSquare,
   Moon,
@@ -51,7 +52,7 @@ import {
   type ThemeMode,
   type WorkspaceFile,
 } from "@/lib/nabd/catalog";
-import { COMPOSER_DRAFT_KEY, activeConversation, activeProject, useNabd } from "@/lib/nabd/store";
+import { activeConversation, activeProject, useNabd } from "@/lib/nabd/store";
 import { utf8ByteLength } from "@/lib/nabd/context";
 import {
   MAX_MESSAGE_CHARS,
@@ -219,6 +220,14 @@ function Sidebar({ hidden }: { hidden: boolean }) {
         </button>
       </nav>
 
+      <div className="side-section" aria-label="قوالب سريعة">
+        <button type="button" className="nav-item" onClick={() => openDialog({ type: "templates" })}>
+          <LayoutTemplate />
+          <span>قوالب سريعة</span>
+          <span className="count">{SUGGESTIONS.length}</span>
+        </button>
+      </div>
+
       <div className="history-head">
         <span className="section-label">المحادثات الأخيرة</span>
         <button
@@ -355,17 +364,22 @@ function Topbar() {
               setOpen((v) => !v);
             }}
           >
-            <i className={`dot tone-${model.tone}`} />
-            <span className="model-name">{model.name}</span>
-            <span className="model-tag" dir="ltr">
-              {model.tag}
-            </span>
+            <i className={`dot tone-${model.tone} desktop-dot`} aria-hidden="true" />
             <span
               className={endpoint ? "trigger-conn live" : "trigger-conn"}
               aria-hidden="true"
               title={endpoint || "بدون نقطة خادم مهيأة"}
             />
-            <ChevronDown />
+            <span className="model-name model-name-full" dir="auto">
+              {model.name}
+            </span>
+            <span className="model-name model-name-short" dir="auto">
+              {model.shortName}
+            </span>
+            <span className="model-tag" dir="ltr">
+              {model.tag}
+            </span>
+            <ChevronDown aria-hidden="true" />
           </button>
           {open ? (
             <div className="model-menu" id={menuId} role="listbox">
@@ -459,6 +473,15 @@ function Topbar() {
         >
           <PanelLeft />
         </button>
+        <button
+          className="icon-btn desktop-top-item"
+          type="button"
+          aria-label="قوالب سريعة"
+          title="قوالب سريعة"
+          onClick={() => openDialog({ type: "templates" })}
+        >
+          <LayoutTemplate />
+        </button>
         <button className="icon-btn desktop-top-item" type="button" aria-label="تصدير المحادثة" onClick={exportChat}>
           <Download />
         </button>
@@ -544,6 +567,18 @@ function Topbar() {
                   </span>
                 </button>
               ) : null}
+              <button
+                type="button"
+                role="menuitem"
+                className="top-more-item"
+                onClick={() => {
+                  setMoreOpen(false);
+                  openDialog({ type: "templates" });
+                }}
+              >
+                <LayoutTemplate />
+                <span>قوالب سريعة</span>
+              </button>
               <button
                 type="button"
                 role="menuitem"
@@ -654,25 +689,6 @@ function AgentCard({ conv, msg }: { conv: Conversation; msg: ChatMessage }) {
   );
 }
 
-function readComposerDraft(): string {
-  if (typeof localStorage === "undefined") return "";
-  try {
-    return localStorage.getItem(COMPOSER_DRAFT_KEY) ?? "";
-  } catch {
-    return "";
-  }
-}
-
-function writeComposerDraft(value: string): void {
-  if (typeof localStorage === "undefined") return;
-  try {
-    if (value) localStorage.setItem(COMPOSER_DRAFT_KEY, value);
-    else localStorage.removeItem(COMPOSER_DRAFT_KEY);
-  } catch {
-    // ignore quota / private mode storage errors
-  }
-}
-
 function ChatPane() {
   const conv = useNabd(activeConversation);
   const mode = useNabd((s) => s.mode);
@@ -681,7 +697,9 @@ function ChatPane() {
   const pending = useNabd((s) => s.pendingAttachments);
   const tools = useNabd((s) => s.tools);
   const web = useNabd((s) => s.webEnabled);
-  const epoch = useNabd((s) => s.composerEpoch);
+  const draft = useNabd((s) => s.composerDraft);
+  const setDraft = useNabd((s) => s.setComposerDraft);
+  const composerFocusSeq = useNabd((s) => s.composerFocusSeq);
   const sendMessage = useNabd((s) => s.sendMessage);
   const stop = useNabd((s) => s.stop);
   const toggleWeb = useNabd((s) => s.toggleWeb);
@@ -689,32 +707,41 @@ function ChatPane() {
   const openDialog = useNabd((s) => s.openDialog);
   const setFeedback = useNabd((s) => s.setFeedback);
   const regenerate = useNabd((s) => s.regenerate);
-  const [draft, setDraft] = useState("");
   const [over, setOver] = useState(false);
+  const [plusOpen, setPlusOpen] = useState(false);
   const [awayFromBottom, setAwayFromBottom] = useState(false);
   const scRef = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
-  const prevEpochRef = useRef(epoch);
+  const prevFocusSeqRef = useRef(composerFocusSeq);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
+  const plusRef = useRef<HTMLDivElement>(null);
+  const plusMenuId = useId();
   const dragDepth = useRef(0);
 
-  const syncDraft = (next: string) => {
-    setDraft(next);
-    writeComposerDraft(next);
-  };
+  useEffect(() => {
+    if (!plusOpen) return;
+    const onDown = (e: PointerEvent) => {
+      const target = e.target as Node;
+      if (plusRef.current && !plusRef.current.contains(target)) {
+        setPlusOpen(false);
+      }
+    };
+    const onEsc = () => setPlusOpen(false);
+    document.addEventListener("pointerdown", onDown);
+    window.addEventListener("nabd-escape", onEsc);
+    return () => {
+      document.removeEventListener("pointerdown", onDown);
+      window.removeEventListener("nabd-escape", onEsc);
+    };
+  }, [plusOpen]);
 
   useEffect(() => {
-    const saved = readComposerDraft();
-    if (saved) setDraft(saved);
-  }, []);
-
-  useEffect(() => {
-    if (prevEpochRef.current === epoch) return;
-    prevEpochRef.current = epoch;
-    setDraft("");
-    writeComposerDraft("");
-  }, [epoch]);
+    if (prevFocusSeqRef.current === composerFocusSeq) return;
+    prevFocusSeqRef.current = composerFocusSeq;
+    const raf = requestAnimationFrame(() => inputRef.current?.focus());
+    return () => cancelAnimationFrame(raf);
+  }, [composerFocusSeq]);
 
   useEffect(() => {
     stick.current = true;
@@ -769,7 +796,7 @@ function ChatPane() {
   return (
     <section className="view" aria-label="المحادثة">
       <div
-        className="scroll"
+        className={!conv?.messages.length ? "scroll is-empty" : "scroll"}
         ref={scRef}
         onScroll={(e) => {
           const node = e.currentTarget;
@@ -783,38 +810,7 @@ function ChatPane() {
             <div className="welcome-mark" aria-hidden="true">
               <PulseMark />
             </div>
-            <p className="eyebrow" dir="ltr">
-              NABD AGENT
-            </p>
-            <h1>كيف ننجز المهمة اليوم؟</h1>
-            <p className="sub">
-              اسأل، ابحث، أو شغّل الوكيل ليضع خطة ويطلب موافقتك قبل أوامر الطرفية. الربط بخادم Go يتم عبر SSE من الإعدادات.
-            </p>
-            <div className="suggestions">
-              {SUGGESTIONS.map((card) => {
-                const Icon = card.title.includes("تدقيق") ? Shield : card.title.includes("بحث") ? Globe : card.title.includes("Go") ? Code : FileText;
-                return (
-                  <button
-                    key={card.title}
-                    type="button"
-                    className="suggestion"
-                    onClick={() => {
-                      setMode(card.mode);
-                      syncDraft(card.prompt);
-                      inputRef.current?.focus();
-                    }}
-                  >
-                    <span className={`sug-icon ${card.tone}`}>
-                      <Icon />
-                    </span>
-                    <span>
-                      <strong>{card.title}</strong>
-                      <small className="sub">{card.detail}</small>
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
+            <h1>كيف أساعدك اليوم؟</h1>
           </div>
         ) : (
           <div className="thread">
@@ -913,26 +909,6 @@ function ChatPane() {
       </div>
 
       <div className="composer-dock">
-        <div className="mode-switch" role="tablist" aria-label="وضع العمل">
-          <button
-            type="button"
-            className={mode === "chat" ? "mode-btn selected" : "mode-btn"}
-            role="tab"
-            aria-selected={mode === "chat"}
-            onClick={() => setMode("chat")}
-          >
-            <MessageSquare /> محادثة
-          </button>
-          <button
-            type="button"
-            className={mode === "agent" ? "mode-btn selected" : "mode-btn"}
-            role="tab"
-            aria-selected={mode === "agent"}
-            onClick={() => setMode("agent")}
-          >
-            <Sparkles /> وكيل
-          </button>
-        </div>
         <div
           className={over ? "composer over" : "composer"}
           onDragEnter={(e) => {
@@ -977,7 +953,7 @@ function ChatPane() {
             value={draft}
             placeholder={mode === "agent" ? "صف المهمة للوكيل. ستُطلب موافقتك قبل تنفيذ الأدوات المقيّدة." : "اكتب رسالتك أو صف المهمة"}
             aria-label="الرسالة"
-            onChange={(e) => syncDraft(e.target.value)}
+            onChange={(e) => setDraft(e.target.value)}
             onKeyDown={(e) => {
               const isCoarsePointer =
                 typeof window !== "undefined" &&
@@ -989,29 +965,156 @@ function ChatPane() {
                 stick.current = true;
                 setAwayFromBottom(false);
                 const value = draft;
-                syncDraft("");
+                setDraft("");
                 void sendMessage(value);
               }
             }}
           />
-          <div className="composer-tools">
-            <div className="chips">
-              <button className="chip-btn" type="button" onClick={() => fileRef.current?.click()}>
-                <Paperclip /> إرفاق
-              </button>
-              <button className={web ? "chip-btn on" : "chip-btn"} type="button" aria-pressed={web} onClick={toggleWeb}>
-                <Globe /> بحث
-              </button>
-              <button className="chip-btn" type="button" onClick={() => openDialog({ type: "tools" })}>
-                <Wrench /> الأدوات ({enabledTools(tools).length})
-              </button>
+          <div className="composer-bar">
+            <div className="composer-bar-start">
+              <div className="composer-plus-wrap" ref={plusRef}>
+                <button
+                  type="button"
+                  id="composerPlusBtn"
+                  className={plusOpen ? "icon-btn plus-btn on" : "icon-btn plus-btn"}
+                  aria-label="خيارات الإدخال"
+                  aria-haspopup="dialog"
+                  aria-expanded={plusOpen}
+                  aria-controls={plusMenuId}
+                  onClick={() => setPlusOpen((v) => !v)}
+                >
+                  <Plus />
+                </button>
+                {plusOpen ? (
+                  <div
+                    className="backdrop composer-sheet-backdrop"
+                    onPointerDown={(e) => {
+                      if (e.target === e.currentTarget) setPlusOpen(false);
+                    }}
+                  >
+                    <div id={plusMenuId} className="composer-menu" role="dialog" aria-label="خيارات الإدخال">
+                      <div className="composer-sheet-head">
+                        <span className="sheet-grabber" aria-hidden="true" />
+                        <div className="composer-sheet-title">
+                          <strong>خيارات الإدخال</strong>
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            aria-label="إغلاق الخيارات"
+                            onClick={() => setPlusOpen(false)}
+                          >
+                            <X />
+                          </button>
+                        </div>
+                      </div>
+                      <div className="composer-menu-mode" role="tablist" aria-label="وضع العمل">
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={mode === "chat"}
+                          className={mode === "chat" ? "composer-mode-opt selected" : "composer-mode-opt"}
+                          onClick={() => {
+                            setMode("chat");
+                            setPlusOpen(false);
+                          }}
+                        >
+                          <MessageSquare />
+                          <span>محادثة</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={mode === "agent"}
+                          className={mode === "agent" ? "composer-mode-opt selected" : "composer-mode-opt"}
+                          onClick={() => {
+                            setMode("agent");
+                            setPlusOpen(false);
+                          }}
+                        >
+                          <Sparkles />
+                          <span>وكيل</span>
+                        </button>
+                      </div>
+                      <div className="composer-menu-list">
+                        <button
+                          type="button"
+                          className="composer-menu-item"
+                          onClick={() => {
+                            setPlusOpen(false);
+                            fileRef.current?.click();
+                          }}
+                        >
+                          <Paperclip />
+                          <span className="composer-menu-copy">
+                            <strong>إرفاق ملف</strong>
+                            <small>قراءة نصية حتى 512 ك.ب</small>
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          className={web ? "composer-menu-item on" : "composer-menu-item"}
+                          aria-pressed={web}
+                          onClick={() => {
+                            toggleWeb();
+                            setPlusOpen(false);
+                          }}
+                        >
+                          <Globe />
+                          <span className="composer-menu-copy">
+                            <strong>بحث الويب</strong>
+                            <small>{web ? "مفعّل لهذه المحادثة" : "جلب مصادر الويب عند الحاجة"}</small>
+                          </span>
+                          <span className={web ? "menu-pill on" : "menu-pill"}>{web ? "مفعّل" : "متوقف"}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="composer-menu-item"
+                          onClick={() => {
+                            setPlusOpen(false);
+                            openDialog({ type: "tools" });
+                          }}
+                        >
+                          <Wrench />
+                          <span className="composer-menu-copy">
+                            <strong>الأدوات</strong>
+                            <small>إدارة الصلاحيات والموافقات</small>
+                          </span>
+                          <span className="count">{enabledTools(tools).length}</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+              {mode === "agent" || web ? (
+                <div className="composer-active-badges" aria-label="الخيارات المفعّلة">
+                  {mode === "agent" ? (
+                    <span className="composer-badge agent">
+                      <Sparkles aria-hidden="true" />
+                      <span>وكيل</span>
+                    </span>
+                  ) : null}
+                  {web ? (
+                    <span className="composer-badge web">
+                      <Globe aria-hidden="true" />
+                      <span>بحث</span>
+                    </span>
+                  ) : null}
+                </div>
+              ) : null}
             </div>
-            <div className="row">
+            <div className="composer-bar-end">
               <span className="hint">
                 {draft.length > 500 ? (
-                  `${draft.length}/${MAX_MESSAGE_CHARS} (${utf8ByteLength(draft)} B)`
-                ) : mode === "agent" ? (
-                  "بوابة الموافقة خادمية"
+                  <>
+                    <span>
+                      {draft.length}/{MAX_MESSAGE_CHARS}
+                    </span>
+                    <span className="hint-bytes" dir="ltr">
+                      {" "}
+                      ({utf8ByteLength(draft)} B)
+                    </span>
+                  </>
                 ) : (
                   <span className="hint-enter">Enter للإرسال</span>
                 )}
@@ -1031,7 +1134,7 @@ function ChatPane() {
                     stick.current = true;
                     setAwayFromBottom(false);
                     const value = draft;
-                    syncDraft("");
+                    setDraft("");
                     void sendMessage(value);
                   }}
                 >
@@ -1295,8 +1398,54 @@ function Dialogs() {
         {dialog.type === "preview" ? <PreviewDialog fileId={dialog.fileId ?? ""} /> : null}
         {dialog.type === "command" ? <CommandDialog /> : null}
         {dialog.type === "auth" ? <AuthDialog /> : null}
+        {dialog.type === "templates" ? <TemplatesDialog /> : null}
       </div>
     </div>
+  );
+}
+
+function TemplatesDialog() {
+  const applyTemplate = useNabd((s) => s.applyTemplate);
+  const close = useNabd((s) => s.closeDialog);
+  return (
+    <>
+      <div className="modal-head">
+        <div>
+          <h2>قوالب سريعة</h2>
+          <p>اختر قالباً جاهزاً لتعبئة صندوق الإدخال فوراً.</p>
+        </div>
+        <button className="icon-btn" type="button" aria-label="إغلاق" onClick={close}>
+          <X />
+        </button>
+      </div>
+      <div className="suggestions templates-grid">
+        {SUGGESTIONS.map((card) => {
+          const Icon = card.title.includes("تدقيق")
+            ? Shield
+            : card.title.includes("بحث")
+              ? Globe
+              : card.title.includes("Go")
+                ? Code
+                : FileText;
+          return (
+            <button
+              key={card.title}
+              type="button"
+              className="suggestion"
+              onClick={() => applyTemplate(card.prompt, card.mode)}
+            >
+              <span className={`sug-icon ${card.tone}`}>
+                <Icon />
+              </span>
+              <span>
+                <strong>{card.title}</strong>
+                <small className="sub">{card.detail}</small>
+              </span>
+            </button>
+          );
+        })}
+      </div>
+    </>
   );
 }
 
@@ -1696,6 +1845,7 @@ function CommandDialog() {
   const close = useNabd((s) => s.closeDialog);
   const commands = [
     { label: "محادثة جديدة", meta: "إجراء", run: () => useNabd.getState().newChat() },
+    { label: "قوالب سريعة", meta: "قوالب", run: () => useNabd.getState().openDialog({ type: "templates" }) },
     { label: "وضع الوكيل", meta: "وضع", run: () => useNabd.getState().setNav("agent") },
     { label: "وضع المحادثة", meta: "وضع", run: () => useNabd.getState().setNav("chat") },
     { label: "تبديل المظهر", meta: "مظهر", run: () => useNabd.getState().toggleTheme() },
@@ -1783,6 +1933,7 @@ export function Workspace() {
 
   useEffect(() => {
     void useNabd.persist.rehydrate();
+    useNabd.getState().hydrateComposerDraft();
     void useNabd.getState().refreshAuthStatus();
   }, []);
 

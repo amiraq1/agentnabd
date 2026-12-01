@@ -14,6 +14,7 @@ export type ToolImplementationStatus = "implemented" | "partially_implemented" |
 export interface ModelInfo {
   id: string;
   name: string;
+  shortName: string;
   provider: string;
   upstreamModel: string;
   tag: string;
@@ -122,7 +123,7 @@ export interface Settings {
 }
 
 export interface DialogState {
-  type: "tools" | "settings" | "project" | "preview" | "command" | "auth";
+  type: "tools" | "settings" | "project" | "preview" | "command" | "auth" | "templates";
   fileId?: string;
 }
 
@@ -141,6 +142,7 @@ export const MODELS: ModelInfo[] = [
   {
     id: "auto",
     name: "التوجيه التلقائي (UnoRouter)",
+    shortName: "تلقائي",
     provider: "unorouter",
     upstreamModel: "gemini-3-flash:free",
     tag: "تلقائي",
@@ -150,6 +152,7 @@ export const MODELS: ModelInfo[] = [
   {
     id: "anthropic",
     name: "Claude Haiku 5.5 (UnoRouter)",
+    shortName: "Claude Haiku 5.5",
     provider: "unorouter",
     upstreamModel: "claude-haiku-5-5:free",
     tag: "برمجة",
@@ -159,6 +162,7 @@ export const MODELS: ModelInfo[] = [
   {
     id: "google",
     name: "Gemini 3 Flash (UnoRouter)",
+    shortName: "Gemini 3 Flash",
     provider: "unorouter",
     upstreamModel: "gemini-3-flash:free",
     tag: "سريع",
@@ -168,6 +172,7 @@ export const MODELS: ModelInfo[] = [
   {
     id: "openai",
     name: "GPT-4o Free (UnoRouter)",
+    shortName: "GPT-4o Free",
     provider: "unorouter",
     upstreamModel: "gpt-4o:free",
     tag: "متوازن",
@@ -177,6 +182,7 @@ export const MODELS: ModelInfo[] = [
   {
     id: "openrouter",
     name: "مسار UnoRouter الافتراضي",
+    shortName: "UnoRouter",
     provider: "unorouter",
     upstreamModel: "gemini-3-flash:free",
     tag: "سحابي",
@@ -186,6 +192,7 @@ export const MODELS: ModelInfo[] = [
   {
     id: "local",
     name: "نموذج محلي (معزول)",
+    shortName: "نموذج محلي",
     provider: "local",
     upstreamModel: "LOCAL_LLM_MODEL",
     tag: "خصوصية",
