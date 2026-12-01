@@ -72,6 +72,8 @@ export interface ApprovalGate {
   argsHash?: string;
   expiresAt?: number;
   validatedArgs?: Record<string, unknown>;
+  /** توقيع الخادم الذي يسمح باستئناف الموافقة على أي مثيل (HMAC-SHA256). */
+  approvalToken?: string;
 }
 
 export interface AgentPlan {

@@ -960,6 +960,8 @@ export const useNabd = create<NabdState>()(
             requestId: pending.requestId,
             toolCallId: pending.toolCallId,
             decision: approved ? "approve" : "deny",
+            // موقّع على الخادم: يجعل الموافقة صالحة على أي مثيل Serverless.
+            ...(pending.approvalToken ? { approvalToken: pending.approvalToken } : {}),
           },
           signal: ctl.signal,
         });

@@ -882,6 +882,8 @@ export async function runAgentLoopStream(options: {
             argsHash: record.argsHash,
             expiresAt: record.expiresAt,
             validatedArgs: record.validatedArgs,
+            // توقيع HMAC يحمل كامل حالة الاستئناف: أي مثيل خادم يقبله دون ذاكرة مشتركة.
+            approvalToken: record.approvalToken,
           };
 
           emit({
@@ -1250,6 +1252,8 @@ export async function resumeAgentApproval(options: {
   toolCallId: string;
   subjectId: string;
   decision: "approve" | "deny";
+  /** توقيع الموافقة كما وصل من العميل — يسمح لمثيل آخر بقبولها. */
+  approvalToken?: string;
   clientSignal: AbortSignal;
   deps?: AgentEngineDeps;
   nowMs?: number;
@@ -1266,6 +1270,7 @@ export async function resumeAgentApproval(options: {
     toolCallId: options.toolCallId,
     subjectId: options.subjectId,
     decision: options.decision,
+    approvalToken: options.approvalToken,
     nowMs: options.nowMs,
   });
 
