@@ -727,7 +727,13 @@ function ChatPane() {
       isSticky: stick.current,
       scrollHeight: node.scrollHeight,
     });
-    if (nextTop !== null) node.scrollTop = nextTop;
+    if (nextTop !== null) {
+      node.scrollTop = nextTop;
+      const gate = node.querySelector<HTMLElement>(".gate-actions");
+      if (gate) {
+        gate.scrollIntoView({ block: "nearest" });
+      }
+    }
   }, [conv?.id, conv?.messages, busy]);
 
   const canSend = !busy && (draft.trim().length > 0 || pending.length > 0);

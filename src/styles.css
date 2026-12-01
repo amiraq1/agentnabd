@@ -144,8 +144,8 @@ html[data-theme="dark"] {
   gap: 0.75rem;
   overflow-y: auto;
   overscroll-behavior: contain;
-  padding: max(0.9rem, env(safe-area-inset-top)) max(0.85rem, env(safe-area-inset-inline-end))
-    max(0.8rem, env(safe-area-inset-bottom)) max(0.85rem, env(safe-area-inset-inline-start));
+  padding: max(0.9rem, env(safe-area-inset-top, 0px)) max(0.85rem, env(safe-area-inset-right, 0px))
+    max(0.8rem, env(safe-area-inset-bottom, 0px)) max(0.85rem, env(safe-area-inset-left, 0px));
   background: var(--c-sidebar);
   border-inline-end: 1px solid var(--c-line);
   transform: translateX(110%);
@@ -549,8 +549,8 @@ html[data-theme="dark"] {
 
 .topbar {
   min-height: 3.6rem;
-  padding: max(0.4rem, env(safe-area-inset-top)) max(0.55rem, env(safe-area-inset-inline-end))
-    0.4rem max(0.55rem, env(safe-area-inset-inline-start));
+  padding: max(0.4rem, env(safe-area-inset-top, 0px)) max(0.55rem, env(safe-area-inset-right, 0px))
+    0.4rem max(0.55rem, env(safe-area-inset-left, 0px));
   border-bottom: 1px solid var(--c-line);
   background: color-mix(in srgb, var(--c-sidebar) 86%, transparent);
 }
@@ -594,7 +594,7 @@ html[data-theme="dark"] {
 
 .model-name {
   font-weight: 600;
-  max-width: 11.5rem;
+  max-width: min(17rem, 52vw);
   min-width: 0;
 }
 
@@ -1157,9 +1157,9 @@ html[data-theme="dark"] {
 }
 
 .composer-dock {
-  padding: 0.35rem max(0.75rem, env(safe-area-inset-inline-end))
-    max(2.65rem, calc(2.35rem + env(safe-area-inset-bottom)))
-    max(0.75rem, env(safe-area-inset-inline-start));
+  padding: 0.35rem max(0.75rem, env(safe-area-inset-right, 0px))
+    max(2.65rem, calc(2.35rem + env(safe-area-inset-bottom, 0px)))
+    max(0.75rem, env(safe-area-inset-left, 0px));
 }
 
 .mode-switch {
@@ -1268,7 +1268,7 @@ html[data-theme="auto"] .stop-btn {
 }
 
 .subview {
-  padding: 1rem 0.9rem max(4.25rem, calc(3.5rem + env(safe-area-inset-bottom)));
+  padding: 1rem 0.9rem max(4.25rem, calc(3.5rem + env(safe-area-inset-bottom, 0px)));
   overflow: auto;
   overscroll-behavior: contain;
 }
@@ -1372,7 +1372,7 @@ html[data-theme="auto"] .stop-btn {
 .insp-body {
   overflow: auto;
   overscroll-behavior: contain;
-  padding: 0.7rem 0.7rem max(4.25rem, calc(3.5rem + env(safe-area-inset-bottom)));
+  padding: 0.7rem 0.7rem max(4.25rem, calc(3.5rem + env(safe-area-inset-bottom, 0px)));
   display: grid;
   align-content: start;
   gap: 0.55rem;
@@ -1407,9 +1407,9 @@ html[data-theme="auto"] .stop-btn {
   background: var(--c-overlay);
   display: grid;
   place-items: end center;
-  padding: max(0.6rem, env(safe-area-inset-top)) max(0.6rem, env(safe-area-inset-inline-end))
-    max(2.75rem, calc(2.25rem + env(safe-area-inset-bottom)))
-    max(0.6rem, env(safe-area-inset-inline-start));
+  padding: max(0.6rem, env(safe-area-inset-top, 0px)) max(0.6rem, env(safe-area-inset-right, 0px))
+    max(2.75rem, calc(2.25rem + env(safe-area-inset-bottom, 0px)))
+    max(0.6rem, env(safe-area-inset-left, 0px));
 }
 
 .modal {
@@ -1578,7 +1578,7 @@ textarea.field {
   position: fixed;
   z-index: 60;
   inset-inline: 0.8rem;
-  top: max(4rem, calc(3.85rem + env(safe-area-inset-top)));
+  top: max(4rem, calc(3.85rem + env(safe-area-inset-top, 0px)));
   bottom: auto;
   margin-inline: auto;
   width: fit-content;
@@ -1806,9 +1806,8 @@ textarea.field {
     inset: 0;
     z-index: 35;
     width: auto;
-    padding-top: env(safe-area-inset-top);
-    padding-bottom: env(safe-area-inset-bottom);
-    padding-inline: env(safe-area-inset-inline-start) env(safe-area-inset-inline-end);
+    padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px)
+      env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
   }
 
   .status-label,
@@ -1896,7 +1895,7 @@ textarea.field {
   .model-menu {
     position: fixed;
     inset-inline: 0.75rem;
-    top: max(3.9rem, calc(3.65rem + env(safe-area-inset-top)));
+    top: max(3.9rem, calc(3.65rem + env(safe-area-inset-top, 0px)));
     width: auto;
   }
 
@@ -1930,8 +1929,8 @@ textarea.field {
 @media (max-width: 959px) and (max-height: 540px) {
   .sidebar {
     gap: 0.45rem;
-    padding-top: max(0.5rem, env(safe-area-inset-top));
-    padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+    padding-top: max(0.5rem, env(safe-area-inset-top, 0px));
+    padding-bottom: max(0.5rem, env(safe-area-inset-bottom, 0px));
   }
 
   .recent-list {
@@ -1943,7 +1942,20 @@ textarea.field {
 
 @media (max-height: 500px) {
   .composer-dock {
-    padding-bottom: max(2.1rem, calc(1.85rem + env(safe-area-inset-bottom)));
+    padding-top: 0.2rem;
+    padding-bottom: max(2.15rem, calc(1.9rem + env(safe-area-inset-bottom, 0px)));
+  }
+
+  .mode-switch {
+    margin-bottom: 0.2rem;
+  }
+
+  .composer {
+    padding: 0.35rem 0.55rem 0.3rem;
+  }
+
+  .disclaimer {
+    margin-top: 0.2rem;
   }
 }
 
