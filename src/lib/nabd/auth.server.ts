@@ -1,4 +1,8 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import {
+  getPublicProviderCapabilities,
+  type PublicProviderCapabilities,
+} from "./providers.server.ts";
 
 export const NABD_SESSION_COOKIE = "nabd_session";
 export const SESSION_TTL_SECONDS = 12 * 60 * 60;
@@ -29,6 +33,7 @@ export interface SessionStatus {
   authConfigured: boolean;
   mode: AuthMode;
   subject: string | null;
+  providers?: PublicProviderCapabilities;
 }
 
 interface SessionPayload {
@@ -378,6 +383,7 @@ export async function getSessionStatus(
       authConfigured: true,
       mode: res.mode,
       subject: res.subjectId,
+      providers: getPublicProviderCapabilities(env),
     };
   }
   return {

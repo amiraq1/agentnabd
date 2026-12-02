@@ -11,6 +11,11 @@ export type Tone = "teal" | "amber" | "ink";
 
 export type ToolImplementationStatus = "implemented" | "partially_implemented" | "not_implemented";
 
+export type ModelToolSupport = "supported" | "conditional" | "chat_only";
+
+export const DEFAULT_OPENROUTER_MODEL = "openai/gpt-4o-mini";
+export const DEFAULT_OPENAI_MODEL = "gpt-4o-mini";
+
 export interface ModelInfo {
   id: string;
   name: string;
@@ -20,6 +25,10 @@ export interface ModelInfo {
   tag: string;
   tone: Tone;
   desc: string;
+  /** True only when built-in defaults are verified for native OpenAI tool calling. */
+  supportsTools: boolean;
+  /** Explicit capability level used for fail-closed checks and honest UI labels. */
+  toolSupport: ModelToolSupport;
 }
 
 export interface ToolInfo {
@@ -177,9 +186,35 @@ export const MODELS: ModelInfo[] = [
     shortName: "تلقائي",
     provider: "unorouter",
     upstreamModel: "gemini-3-flash:free",
-    tag: "تلقائي",
+    tag: "دردشة فقط",
+    tone: "ink",
+    supportsTools: false,
+    toolSupport: "chat_only",
+    desc: "دردشة فقط عبر UnoRouter (gemini-3-flash:free) — لا يمرّر أدوات نبض في وضع الوكيل",
+  },
+  {
+    id: "openrouter-direct",
+    name: "OpenRouter المباشر",
+    shortName: "OpenRouter مباشر",
+    provider: "openrouter",
+    upstreamModel: DEFAULT_OPENROUTER_MODEL,
+    tag: "يدعم الأدوات",
     tone: "teal",
-    desc: "يبدأ بـ gemini-3-flash:free عبر UnoRouter مع إظهار أي تبديل عند التعذر",
+    supportsTools: true,
+    toolSupport: "supported",
+    desc: `اتصال مباشر بـ OpenRouter (OPENROUTER_API_KEY)؛ الافتراضي ${DEFAULT_OPENROUTER_MODEL} مع دعم OPENROUTER_MODEL`,
+  },
+  {
+    id: "openai-direct",
+    name: "OpenAI المباشر",
+    shortName: "OpenAI مباشر",
+    provider: "openai",
+    upstreamModel: DEFAULT_OPENAI_MODEL,
+    tag: "يدعم الأدوات",
+    tone: "teal",
+    supportsTools: true,
+    toolSupport: "supported",
+    desc: `اتصال مباشر بـ OpenAI (OPENAI_API_KEY)؛ الافتراضي ${DEFAULT_OPENAI_MODEL} مع دعم OPENAI_MODEL`,
   },
   {
     id: "anthropic",
@@ -187,9 +222,11 @@ export const MODELS: ModelInfo[] = [
     shortName: "Claude Haiku 5.5",
     provider: "unorouter",
     upstreamModel: "claude-haiku-5-5:free",
-    tag: "برمجة",
+    tag: "دردشة فقط",
     tone: "amber",
-    desc: "النموذج الفعلي: claude-haiku-5-5:free عبر مزوّد UnoRouter",
+    supportsTools: false,
+    toolSupport: "chat_only",
+    desc: "دردشة فقط عبر UnoRouter (claude-haiku-5-5:free) — لا يدعم أدوات نبض",
   },
   {
     id: "google",
@@ -197,9 +234,11 @@ export const MODELS: ModelInfo[] = [
     shortName: "Gemini 3 Flash",
     provider: "unorouter",
     upstreamModel: "gemini-3-flash:free",
-    tag: "سريع",
-    tone: "teal",
-    desc: "النموذج الفعلي: gemini-3-flash:free عبر مزوّد UnoRouter",
+    tag: "دردشة فقط",
+    tone: "ink",
+    supportsTools: false,
+    toolSupport: "chat_only",
+    desc: "دردشة فقط عبر UnoRouter (gemini-3-flash:free) — لا يدعم أدوات نبض",
   },
   {
     id: "openai",
@@ -207,9 +246,11 @@ export const MODELS: ModelInfo[] = [
     shortName: "GPT-4o Free",
     provider: "unorouter",
     upstreamModel: "gpt-4o:free",
-    tag: "متوازن",
+    tag: "دردشة فقط",
     tone: "ink",
-    desc: "النموذج الفعلي: gpt-4o:free عبر مزوّد UnoRouter",
+    supportsTools: false,
+    toolSupport: "chat_only",
+    desc: "دردشة فقط عبر UnoRouter (gpt-4o:free) — لا يدعم أدوات نبض",
   },
   {
     id: "openrouter",
@@ -217,9 +258,11 @@ export const MODELS: ModelInfo[] = [
     shortName: "UnoRouter",
     provider: "unorouter",
     upstreamModel: "gemini-3-flash:free",
-    tag: "سحابي",
+    tag: "دردشة فقط",
     tone: "ink",
-    desc: "يستخدم gemini-3-flash:free عبر UnoRouter (ليس اتصالاً مباشراً بـ OpenRouter)",
+    supportsTools: false,
+    toolSupport: "chat_only",
+    desc: "دردشة فقط عبر UnoRouter (ليس اتصالاً مباشراً بـ OpenRouter ولا يمرّر أدوات نبض)",
   },
   {
     id: "local",
@@ -229,7 +272,9 @@ export const MODELS: ModelInfo[] = [
     upstreamModel: "LOCAL_LLM_MODEL",
     tag: "خصوصية",
     tone: "teal",
-    desc: "يتصل فقط بـ LOCAL_LLM_BASE_URL داخل شبكتك دون إرسال بيانات للسحابة أو fallback سحابي",
+    supportsTools: false,
+    toolSupport: "conditional",
+    desc: "يتصل فقط بـ LOCAL_LLM_BASE_URL دون سحابة؛ دعم الأدوات يتوقف على الخادم والنموذج المحلي",
   },
 ];
 
@@ -548,8 +593,181 @@ export const SUGGESTIONS: { title: string; detail: string; mode: Mode; prompt: s
   },
 ];
 
+export function isModelKnown(id: string): boolean {
+  return MODELS.some((m) => m.id === id);
+}
+
 export function modelById(id: string): ModelInfo {
-  return MODELS.find((m) => m.id === id) ?? MODELS[0]!;
+  return MODELS.find((m) => m.id === id) ?? MODELS.find((m) => m.id === "auto") ?? MODELS[0]!;
+}
+
+export interface ProviderCapabilitySnapshot {
+  checked: boolean;
+  unorouter: boolean;
+  openrouter: boolean;
+  openai: boolean;
+  local: boolean;
+  openrouterTools: ModelToolSupport;
+  openaiTools: ModelToolSupport;
+  localTools: ModelToolSupport;
+}
+
+export interface EffectiveModelCapability {
+  toolSupport: ModelToolSupport;
+  label: string;
+  configured: boolean;
+}
+
+/** حساب التسمية الفعلية لدعم الأدوات وحالة التهيئة دون كشف أي أسرار أو إعدادات خاصة. */
+export function getModelEffectiveCapability(
+  item: ModelInfo,
+  providers?: ProviderCapabilitySnapshot,
+): EffectiveModelCapability {
+  const checked = Boolean(providers?.checked);
+  if (item.provider === "openrouter") {
+    const eff = checked ? providers!.openrouterTools : item.toolSupport;
+    return {
+      toolSupport: eff,
+      label:
+        eff === "supported"
+          ? "يدعم الأدوات"
+          : eff === "conditional"
+            ? "مخصّص (حسب النموذج)"
+            : "دردشة فقط",
+      configured: checked ? providers!.openrouter : true,
+    };
+  }
+  if (item.provider === "openai") {
+    const eff = checked ? providers!.openaiTools : item.toolSupport;
+    return {
+      toolSupport: eff,
+      label:
+        eff === "supported"
+          ? "يدعم الأدوات"
+          : eff === "conditional"
+            ? "مخصّص (حسب النموذج)"
+            : "دردشة فقط",
+      configured: checked ? providers!.openai : true,
+    };
+  }
+  if (item.provider === "local") {
+    const eff = checked ? providers!.localTools : item.toolSupport;
+    return {
+      toolSupport: eff,
+      label:
+        eff === "supported"
+          ? "يدعم الأدوات (محلي)"
+          : eff === "chat_only"
+            ? "دردشة فقط (محلي)"
+            : "محلي (حسب الخادم)",
+      configured: checked ? providers!.local : true,
+    };
+  }
+  return {
+    toolSupport: "chat_only",
+    label: "دردشة فقط",
+    configured: checked ? providers!.unorouter : true,
+  };
+}
+
+export interface AgentComposerCompatibility {
+  status: "ok" | "conditional" | "incompatible" | "unconfigured";
+  title: string;
+  detail: string;
+  suggestedModels: { id: string; label: string }[];
+}
+
+/**
+ * اشتقاق تحذير التوافق وإجراءات الاختيار الآمنة في الواجهة بدون تبديل صامت غير مهيأ.
+ */
+export function resolveAgentComposerCompatibility(
+  modelId: string,
+  mode: Mode,
+  providers?: ProviderCapabilitySnapshot,
+): AgentComposerCompatibility {
+  if (mode !== "agent") {
+    return { status: "ok", title: "", detail: "", suggestedModels: [] };
+  }
+
+  const current = modelById(modelId);
+  const eff = getModelEffectiveCapability(current, providers);
+
+  const suggestedModels: { id: string; label: string }[] = [];
+  if (providers?.checked) {
+    if (
+      current.id !== "openrouter-direct" &&
+      providers.openrouter &&
+      providers.openrouterTools !== "chat_only"
+    ) {
+      suggestedModels.push({ id: "openrouter-direct", label: "استخدام OpenRouter المباشر" });
+    }
+    if (
+      current.id !== "openai-direct" &&
+      providers.openai &&
+      providers.openaiTools !== "chat_only"
+    ) {
+      suggestedModels.push({ id: "openai-direct", label: "استخدام OpenAI المباشر" });
+    }
+    if (
+      current.provider !== "local" &&
+      providers.local &&
+      providers.localTools !== "chat_only" &&
+      suggestedModels.length === 0
+    ) {
+      suggestedModels.push({ id: "local", label: "استخدام النموذج المحلي" });
+    }
+  }
+
+  if (eff.toolSupport === "chat_only") {
+    const configHint =
+      providers?.checked && suggestedModels.length === 0
+        ? " لم يُضبط مزوّد أدوات مباشر بعد — عيّن OPENROUTER_API_KEY أو OPENAI_API_KEY (أو LOCAL_LLM_BASE_URL) على الخادم، أو اختر نموذجاً من القائمة."
+        : " اختر نموذجاً داعماً للأدوات أو بدّل إلى وضع المحادثة.";
+    return {
+      status: "incompatible",
+      title:
+        current.provider === "unorouter"
+          ? `${current.shortName} عبر UnoRouter للمحادثة فقط`
+          : `أدوات الوكيل معطّلة لهذا المسار (${current.shortName})`,
+      detail:
+        current.provider === "unorouter"
+          ? `مسار UnoRouter لا يمرّر أدوات نبض وسيُرفض في وضع الوكيل.${configHint}`
+          : `إعدادات الخادم عطّلت استدعاء الأدوات لهذا المسار.${configHint}`,
+      suggestedModels,
+    };
+  }
+
+  if (providers?.checked && !eff.configured) {
+    const envVar =
+      current.provider === "openrouter"
+        ? "OPENROUTER_API_KEY"
+        : current.provider === "openai"
+          ? "OPENAI_API_KEY"
+          : "LOCAL_LLM_BASE_URL";
+    return {
+      status: "unconfigured",
+      title: `${current.shortName} غير مهيأ على الخادم`,
+      detail: `أضف ${envVar} في متغيرات بيئة الخادم، أو اختر مزوّداً مهيأً أو بدّل إلى وضع المحادثة.`,
+      suggestedModels,
+    };
+  }
+
+  if (eff.toolSupport === "conditional") {
+    return {
+      status: "conditional",
+      title:
+        current.provider === "local"
+          ? "دعم الأدوات محلياً يعتمد على الخادم والنموذج"
+          : "نموذج مخصّص — دعم الأدوات يتوقف على النموذج",
+      detail:
+        current.provider === "local"
+          ? "تأكد أن LOCAL_LLM_MODEL يدعم OpenAI tool_calls (أو عيّن LOCAL_LLM_SUPPORTS_TOOLS=true/false)."
+          : "المزوّد يعمل بنموذج مخصّص؛ تأكد من دعمه لاستدعاء الأدوات أو اضبط متغير *_SUPPORTS_TOOLS.",
+      suggestedModels: [],
+    };
+  }
+
+  return { status: "ok", title: "", detail: "", suggestedModels: [] };
 }
 
 export function formatBytes(bytes: number): string {

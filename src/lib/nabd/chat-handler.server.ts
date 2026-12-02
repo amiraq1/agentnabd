@@ -1,7 +1,6 @@
 import {
   ChatPayloadSchema,
   MAX_BODY_BYTES,
-  MAX_OUTPUT_TOKENS,
   authorizeApiRequest,
   buildRateLimitKey,
   buildUpstreamMessages,
@@ -10,33 +9,22 @@ import {
   isJsonContentType,
   isSameOriginRequest,
   readBoundedJson,
-  resolveLocalLlmConfig,
   type RateLimiter,
 } from "./chat.server.ts";
 import {
+  CLOUD_FALLBACKS,
+  CLOUD_MODEL_MAP,
+  resolveAgentModelCapability,
+  resolveProviderUpstreamTargets,
+} from "./providers.server.ts";
+import {
   openUpstreamWithFallback,
-  type UpstreamAttemptTarget,
   type UpstreamTimeouts,
 } from "./upstream.server.ts";
 import { runAgentLoopStream, type AgentEngineDeps } from "./agent/engine.server.ts";
 import type { Policy } from "./catalog.ts";
 
-/** خريطة النماذج السحابية — لا تضم "local" عمداً لمنع أي توجيه سحابي أو fallback صامت. */
-export const CLOUD_MODEL_MAP: Record<string, string> = {
-  auto: "gemini-3-flash:free",
-  anthropic: "claude-haiku-5-5:free",
-  google: "gemini-3-flash:free",
-  openai: "gpt-4o:free",
-  openrouter: "gemini-3-flash:free",
-};
-
-export const CLOUD_FALLBACKS = [
-  "gemini-3-flash:free",
-  "claude-haiku-5-5:free",
-  "minimax-m3.1-flash:free",
-  "glm-5.3-flash:free",
-  "qwen3.8-max:free",
-];
+export { CLOUD_FALLBACKS, CLOUD_MODEL_MAP };
 
 const PLAIN = { "content-type": "text/plain; charset=utf-8" };
 
@@ -118,9 +106,8 @@ export async function handleChatPost(
   const messages = buildUpstreamMessages(validated.data);
   const temperature = validated.data.temperature ?? 0.4;
   const requestedModelId = validated.data.model || "auto";
-  const isLocal = requestedModelId === "local";
 
-  // NABD-001: مسار الوكيل الحقيقي على الخادم
+  // NABD-001: مسار الوكيل الحقيقي على الخادم (فشل مغلق إذا كان النموذج/المسار لا يدعم الأدوات)
   if (validated.data.mode === "agent") {
     const toolPolicies: Record<string, Policy> = { ...(validated.data.toolPolicies ?? {}) };
     if (validated.data.tools && !validated.data.toolPolicies) {
@@ -139,13 +126,24 @@ export async function handleChatPost(
       timeouts: deps.timeouts,
       ...deps.agentDeps,
     };
-    if (firecrawlKey || parallelMcpUrl) {
-      agentDeps.env = {
-        ...(agentDeps.env ?? env),
-        ...(firecrawlKey ? { FIRECRAWL_API_KEY: firecrawlKey } : {}),
-        ...(parallelMcpUrl ? { PARALLEL_MCP_URL: parallelMcpUrl } : {}),
-      };
+    const effectiveEnv =
+      firecrawlKey || parallelMcpUrl
+        ? {
+            ...(agentDeps.env ?? env),
+            ...(firecrawlKey ? { FIRECRAWL_API_KEY: firecrawlKey } : {}),
+            ...(parallelMcpUrl ? { PARALLEL_MCP_URL: parallelMcpUrl } : {}),
+          }
+        : (agentDeps.env ?? env);
+    agentDeps.env = effectiveEnv;
+
+    const capability = resolveAgentModelCapability(requestedModelId, effectiveEnv);
+    if (!capability.ok) {
+      return new Response(capability.message, {
+        status: capability.status,
+        headers: PLAIN,
+      });
     }
+
     return runAgentLoopStream({
       subjectId: auth.subjectId,
       requestedModelId,
@@ -158,107 +156,41 @@ export async function handleChatPost(
     });
   }
 
-  // NABD-002: عزل النموذج المحلي بالكامل — يفحص LOCAL_LLM_BASE_URL قبل فحص مفاتيح السحابة،
-  // ولا يمر عبر UnoRouter أو FALLBACKS تحت أي ظرف.
-  if (isLocal) {
-    const localCfg = resolveLocalLlmConfig(env);
-    if (!localCfg.configured || !localCfg.baseUrl) {
+  // وضع المحادثة: يعزل النموذج المحلي والمزوّدات المباشرة وUnoRouter كلٌّ في مساره الصريح دون خلط.
+  const chatTargets = resolveProviderUpstreamTargets({
+    requestedModelId,
+    mode: "chat",
+    messages,
+    temperature,
+    env,
+  });
+
+  if (!chatTargets.ok) {
+    if (requestedModelId === "local") {
       console.error("[chat/local] LOCAL_LLM_BASE_URL not configured or invalid");
-      return new Response(
-        localCfg.error ?? "النموذج المحلي غير مهيأ — لن تُرسل البيانات إلى أي مزوّد سحابي.",
-        { status: 503, headers: PLAIN },
-      );
+    } else {
+      console.error("[chat] Missing or invalid upstream configuration");
     }
-
-    const localHeaders: Record<string, string> = {
-      "content-type": "application/json",
-      accept: "text/event-stream",
-    };
-    if (localCfg.apiKey) {
-      localHeaders.authorization = `Bearer ${localCfg.apiKey}`;
-    }
-
-    const localTarget: UpstreamAttemptTarget = {
-      url: `${localCfg.baseUrl}/chat/completions`,
-      provider: "local",
-      model: localCfg.model,
-      requestedModel: "local",
-      headers: localHeaders,
-      body: {
-        model: localCfg.model,
-        messages,
-        temperature,
-        max_tokens: MAX_OUTPUT_TOKENS,
-        stream: true,
-      },
-    };
-
-    const localResult = await openUpstreamWithFallback({
-      targets: [localTarget],
-      allowFallback: false,
-      clientSignal: request.signal,
-      fetchImpl,
-      timeouts: deps.timeouts,
-    });
-
-    if (!localResult.ok) {
-      return new Response(localResult.message, {
-        status: localResult.status,
-        headers: PLAIN,
-      });
-    }
-    return localResult.response;
-  }
-
-  // المسار السحابي (UnoRouter)
-  const apiKey = env.UNOROUTER_API_KEY?.trim();
-  if (!apiKey) {
-    console.error("[chat] Missing upstream API key configuration");
-    return new Response("تعذّر الاتصال بالنموذج السحابي: خدمة المحادثة غير مهيأة حالياً.", {
-      status: 503,
+    return new Response(chatTargets.message, {
+      status: chatTargets.status,
       headers: PLAIN,
     });
   }
 
-  const upstreamBase =
-    env.UNOROUTER_BASE_URL?.replace(/\/$/, "") || "https://api.unorouter.com/v1";
-  const upstreamUrl = `${upstreamBase}/chat/completions`;
-  const preferred = CLOUD_MODEL_MAP[requestedModelId] ?? CLOUD_MODEL_MAP.auto!;
-  const chain = [...new Set([preferred, ...CLOUD_FALLBACKS])];
-
-  const targets: UpstreamAttemptTarget[] = chain.map((model) => ({
-    url: upstreamUrl,
-    provider: "unorouter",
-    model,
-    requestedModel: requestedModelId,
-    headers: {
-      "content-type": "application/json",
-      authorization: `Bearer ${apiKey}`,
-      accept: "text/event-stream",
-    },
-    body: {
-      model,
-      messages,
-      temperature,
-      max_tokens: MAX_OUTPUT_TOKENS,
-      stream: true,
-    },
-  }));
-
-  const cloudResult = await openUpstreamWithFallback({
-    targets,
-    allowFallback: true,
+  const upstreamResult = await openUpstreamWithFallback({
+    targets: chatTargets.targets,
+    allowFallback: chatTargets.allowFallback,
     clientSignal: request.signal,
     fetchImpl,
     timeouts: deps.timeouts,
   });
 
-  if (!cloudResult.ok) {
-    return new Response(cloudResult.message, {
-      status: cloudResult.status,
+  if (!upstreamResult.ok) {
+    return new Response(upstreamResult.message, {
+      status: upstreamResult.status,
       headers: PLAIN,
     });
   }
 
-  return cloudResult.response;
+  return upstreamResult.response;
 }
