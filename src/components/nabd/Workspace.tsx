@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { memo, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import {
   Activity,
   ArrowDown,
@@ -44,7 +44,6 @@ import {
   readFileSafely,
   resolveConfiguredEndpoint,
   type ChatMessage,
-  type Conversation,
   type NavKey,
   type PlanStatus,
   type Policy,
@@ -624,7 +623,7 @@ function Topbar() {
   );
 }
 
-function AgentCard({ conv, msg }: { conv: Conversation; msg: ChatMessage }) {
+function AgentCard({ convId, msg }: { convId: string; msg: ChatMessage }) {
   const plan = msg.agentPlan;
   const resolve = useNabd((s) => s.resolveApproval);
   const busy = useNabd((s) => s.busy);
@@ -677,10 +676,10 @@ function AgentCard({ conv, msg }: { conv: Conversation; msg: ChatMessage }) {
             </p>
           ) : null}
           <div className="gate-actions">
-            <button className="primary" type="button" disabled={busy} onClick={() => void resolve(conv.id, msg.id, true)}>
+            <button className="primary" type="button" disabled={busy} onClick={() => void resolve(convId, msg.id, true)}>
               موافقة والمتابعة
             </button>
-            <button className="ghost" type="button" disabled={busy} onClick={() => void resolve(conv.id, msg.id, false)}>
+            <button className="ghost" type="button" disabled={busy} onClick={() => void resolve(convId, msg.id, false)}>
               رفض الأمر
             </button>
           </div>
@@ -689,6 +688,105 @@ function AgentCard({ conv, msg }: { conv: Conversation; msg: ChatMessage }) {
     </div>
   );
 }
+
+interface MessageItemProps {
+  convId: string;
+  msg: ChatMessage;
+  busy: boolean;
+  regenerate: (convId: string, msgId: string) => void;
+  setFeedback: (convId: string, msgId: string) => void;
+}
+
+const MessageItem = memo(function MessageItem({
+  convId,
+  msg,
+  busy,
+  regenerate,
+  setFeedback,
+}: MessageItemProps) {
+  return (
+    <article className={`msg ${msg.role}${msg.error ? " error" : ""}`}>
+      <div className="meta">
+        <strong>{msg.role === "user" ? "أنت" : "Nabd Agent"}</strong>
+        {msg.mode === "agent" ? <span className="pill">Agent</span> : null}
+        {msg.actualModel ? (
+          <span className="pill" dir="ltr">
+            {msg.provider ? `${msg.provider}: ` : ""}
+            {msg.actualModel}
+          </span>
+        ) : null}
+        {msg.fallbackFrom ? (
+          <span className="pill" title={msg.fallbackReason || "تم التبديل التلقائي"}>
+            تبديل من {msg.fallbackFrom}
+          </span>
+        ) : null}
+        {msg.incomplete ? <span className="pill">غير مكتمل</span> : null}
+        <span>{msg.time || nowTime()}</span>
+      </div>
+      <div className="bubble">
+        {msg.role === "user" ? (
+          <>
+            <div className="user-text" dir="auto">
+              {msg.text}
+            </div>
+            {msg.attachments?.length ? (
+              <div className="attach-row">
+                {msg.attachments.map((name) => (
+                  <span key={name} className="chip">
+                    <Paperclip />
+                    <span dir="ltr">{name}</span>
+                  </span>
+                ))}
+              </div>
+            ) : null}
+          </>
+        ) : msg.streaming && !msg.text ? (
+          <span className="thinking">
+            <Activity /> يكتب الآن
+          </span>
+        ) : msg.streaming ? (
+          // أثناء البث: نص خام بدون إعادة تحليل Markdown في كل إطار (أداء الهاتف).
+          <div className="user-text" dir="auto">
+            {msg.text}
+          </div>
+        ) : (
+          <MarkdownView text={msg.text} />
+        )}
+        {msg.agentPlan ? <AgentCard convId={convId} msg={msg} /> : null}
+      </div>
+      {msg.role === "assistant" && !msg.streaming && msg.incomplete ? (
+        <div className="interrupted-bar" role="status">
+          <span>انقطع البث — احتُفظ بالنص المستلم، يمكنك إعادة المحاولة يدوياً.</span>
+        </div>
+      ) : null}
+      {msg.role === "assistant" && !msg.streaming && msg.text ? (
+        <div className="actions">
+          <button
+            className="text-btn"
+            type="button"
+            onClick={() => {
+              void copyText(msg.text).then((ok) =>
+                useNabd.getState().notify(ok ? "نُسخ النص" : "تعذّر النسخ"),
+              );
+            }}
+          >
+            نسخ
+          </button>
+          <button className="text-btn" type="button" disabled={busy} onClick={() => regenerate(convId, msg.id)}>
+            {msg.error ? "إعادة المحاولة" : "إعادة توليد"}
+          </button>
+          <button
+            className={msg.feedback === "up" ? "text-btn on" : "text-btn"}
+            type="button"
+            onClick={() => setFeedback(convId, msg.id)}
+          >
+            مفيد
+          </button>
+        </div>
+      ) : null}
+    </article>
+  );
+});
 
 function ChatPane() {
   const conv = useNabd(activeConversation);
@@ -886,86 +984,14 @@ function ChatPane() {
         ) : (
           <div className="thread" role="log" aria-busy={busy}>
             {conv.messages.map((msg) => (
-              <article key={msg.id} className={`msg ${msg.role}${msg.error ? " error" : ""}`}>
-                <div className="meta">
-                  <strong>{msg.role === "user" ? "أنت" : "Nabd Agent"}</strong>
-                  {msg.mode === "agent" ? <span className="pill">Agent</span> : null}
-                  {msg.actualModel ? (
-                    <span className="pill" dir="ltr">
-                      {msg.provider ? `${msg.provider}: ` : ""}
-                      {msg.actualModel}
-                    </span>
-                  ) : null}
-                  {msg.fallbackFrom ? (
-                    <span className="pill" title={msg.fallbackReason || "تم التبديل التلقائي"}>
-                      تبديل من {msg.fallbackFrom}
-                    </span>
-                  ) : null}
-                  {msg.incomplete ? <span className="pill">غير مكتمل</span> : null}
-                  <span>{msg.time || nowTime()}</span>
-                </div>
-                <div className="bubble">
-                  {msg.role === "user" ? (
-                    <>
-                      <div className="user-text" dir="auto">
-                        {msg.text}
-                      </div>
-                      {msg.attachments?.length ? (
-                        <div className="attach-row">
-                          {msg.attachments.map((name) => (
-                            <span key={name} className="chip">
-                              <Paperclip />
-                              <span dir="ltr">{name}</span>
-                            </span>
-                          ))}
-                        </div>
-                      ) : null}
-                    </>
-                  ) : msg.streaming && !msg.text ? (
-                    <span className="thinking">
-                      <Activity /> يكتب الآن
-                    </span>
-                  ) : msg.streaming ? (
-                    // أثناء البث: نص خام بدون إعادة تحليل Markdown في كل إطار (أداء الهاتف).
-                    <div className="user-text" dir="auto">
-                      {msg.text}
-                    </div>
-                  ) : (
-                    <MarkdownView text={msg.text} />
-                  )}
-                  {msg.agentPlan ? <AgentCard conv={conv} msg={msg} /> : null}
-                </div>
-                {msg.role === "assistant" && !msg.streaming && msg.incomplete ? (
-                  <div className="interrupted-bar" role="status">
-                    <span>انقطع البث — احتُفظ بالنص المستلم، يمكنك إعادة المحاولة يدوياً.</span>
-                  </div>
-                ) : null}
-                {msg.role === "assistant" && !msg.streaming && msg.text ? (
-                  <div className="actions">
-                    <button
-                      className="text-btn"
-                      type="button"
-                      onClick={() => {
-                        void copyText(msg.text).then((ok) =>
-                          useNabd.getState().notify(ok ? "نُسخ النص" : "تعذّر النسخ"),
-                        );
-                      }}
-                    >
-                      نسخ
-                    </button>
-                    <button className="text-btn" type="button" disabled={busy} onClick={() => regenerate(conv.id, msg.id)}>
-                      {msg.error ? "إعادة المحاولة" : "إعادة توليد"}
-                    </button>
-                    <button
-                      className={msg.feedback === "up" ? "text-btn on" : "text-btn"}
-                      type="button"
-                      onClick={() => setFeedback(conv.id, msg.id)}
-                    >
-                      مفيد
-                    </button>
-                  </div>
-                ) : null}
-              </article>
+              <MessageItem
+                key={msg.id}
+                convId={conv.id}
+                msg={msg}
+                busy={busy}
+                regenerate={regenerate}
+                setFeedback={setFeedback}
+              />
             ))}
           </div>
         )}
@@ -1347,6 +1373,7 @@ function Inspector() {
   const tools = useNabd((s) => s.tools);
   const prompt = useNabd((s) => s.settings.systemPrompt);
   const enabled = enabledTools(tools).length;
+  const tabsUid = useId();
   return (
     <aside className="inspector" aria-label="تتبع الوكيل">
       <div className="insp-head">
@@ -1363,12 +1390,26 @@ function Inspector() {
             ["context", "السياق"],
           ] as const
         ).map(([id, label]) => (
-          <button key={id} type="button" className={tab === id ? "on" : ""} onClick={() => setTab(id)}>
+          <button
+            key={id}
+            type="button"
+            role="tab"
+            id={`${tabsUid}-tab-${id}`}
+            aria-selected={tab === id}
+            aria-controls={`${tabsUid}-panel-${id}`}
+            className={tab === id ? "on" : ""}
+            onClick={() => setTab(id)}
+          >
             {label}
           </button>
         ))}
       </div>
-      <div className="insp-body">
+      <div
+        className="insp-body"
+        role="tabpanel"
+        id={`${tabsUid}-panel-${tab}`}
+        aria-labelledby={`${tabsUid}-tab-${tab}`}
+      >
         {!conv ? <div className="empty">ابدأ مهمة في وضع الوكيل ليظهر السجل هنا.</div> : null}
         {conv && tab === "trace" && conv.traces.length === 0 ? <div className="empty">لا استدعاءات بعد.</div> : null}
         {conv && tab === "trace"
@@ -1974,6 +2015,8 @@ function CommandDialog() {
     })),
   ].filter((item) => item.label.toLowerCase().includes(query.trim().toLowerCase()));
 
+  const safeIndex = commands.length === 0 ? -1 : Math.min(Math.max(0, index), commands.length - 1);
+
   useEffect(() => {
     setIndex(0);
   }, [query]);
@@ -1993,17 +2036,19 @@ function CommandDialog() {
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           onKeyDown={(e) => {
+            if (commands.length === 0) return;
             if (e.key === "ArrowDown") {
               e.preventDefault();
-              setIndex((i) => Math.min(commands.length - 1, i + 1));
+              setIndex(Math.min(commands.length - 1, safeIndex + 1));
             } else if (e.key === "ArrowUp") {
               e.preventDefault();
-              setIndex((i) => Math.max(0, i - 1));
+              setIndex(Math.max(0, safeIndex - 1));
             } else if (e.key === "Enter") {
               e.preventDefault();
-              const cmd = commands[index];
+              const cmd = commands[safeIndex];
+              if (!cmd) return;
               close();
-              cmd?.run();
+              cmd.run();
             }
           }}
         />
@@ -2012,9 +2057,11 @@ function CommandDialog() {
       <div className="cmd-list" role="listbox">
         {commands.map((cmd, i) => (
           <button
-            key={cmd.label + cmd.meta}
+            key={`${cmd.meta}-${i}-${cmd.label}`}
             type="button"
-            className={i === index ? "cmd-item on" : "cmd-item"}
+            role="option"
+            aria-selected={i === safeIndex}
+            className={i === safeIndex ? "cmd-item on" : "cmd-item"}
             onMouseEnter={() => setIndex(i)}
             onClick={() => {
               close();

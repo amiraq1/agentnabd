@@ -1,4 +1,3 @@
-import { lookup } from "node:dns/promises";
 import { readFile, realpath, stat } from "node:fs/promises";
 import https from "node:https";
 import net from "node:net";
@@ -8,6 +7,22 @@ import { z } from "zod";
 import type { Policy, ToolImplementationStatus, ToolInfo } from "../catalog.ts";
 import { sanitizeErrorText } from "../chat.server.ts";
 import { callMcpTool } from "./mcp-client.server.ts";
+import {
+  isBlockedIpAddress,
+  validateSafeHttpsUrlSyntax,
+  validateSafePublicHttpsUrl,
+  type ResolvedIpRecord,
+  type SafeUrlResult,
+} from "./ssrf.server.ts";
+
+export {
+  isBlockedIpAddress,
+  validateSafePublicHttpsUrl,
+  type ResolvedIpRecord,
+  type SafeUrlResult,
+};
+
+const NULL_BODY_STATUSES = new Set([204, 205, 304]);
 
 export type ToolPermissionLevel = "read" | "network" | "write" | "exec" | "external";
 
@@ -26,10 +41,6 @@ export interface ToolExecutionContext {
    */
   pinnedRequestImpl?: PinnedRequest;
 }
-
-export type SafeUrlResult =
-  | { ok: true; url: URL; address: string; family: number }
-  | { ok: false; reason: string };
 
 export const ToolResultSchema = z.object({
   ok: z.boolean(),
@@ -56,55 +67,79 @@ export interface ToolDefinition<TInput = Record<string, unknown>, TResult = Tool
   execute: ((args: TInput, ctx: ToolExecutionContext) => Promise<TResult>) | null;
 }
 
-// ─── SSRF IP & Host Validation ───────────────────────────────────────────────
+// ─── Pinned HTTPS Transport (DNS Rebinding / TOCTOU Protection) ─────────────
 
-function ipv4ToInt(ip: string): number | null {
-  const parts = ip.split(".");
-  if (parts.length !== 4) return null;
-  let out = 0;
-  for (const part of parts) {
-    if (!/^\d+$/.test(part)) return null;
-    const n = Number(part);
-    if (n < 0 || n > 255) return null;
-    out = (out << 8) | n;
+function normalizePinnedRecords(
+  addressOrRecords: string | readonly ResolvedIpRecord[],
+  family = 4,
+): ResolvedIpRecord[] {
+  const rawList: ResolvedIpRecord[] =
+    typeof addressOrRecords === "string"
+      ? [{ address: addressOrRecords, family }]
+      : [...addressOrRecords];
+  const deduped: ResolvedIpRecord[] = [];
+  const seen = new Set<string>();
+  for (const item of rawList) {
+    const clean = item.address.trim().replace(/^\[|\]$/g, "");
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const detected = net.isIP(clean);
+    const resolvedFamily = detected === 4 || detected === 6 ? detected : item.family;
+    deduped.push({ address: clean, family: resolvedFamily });
   }
-  return out >>> 0;
+  return deduped.sort((a, b) => (a.family === b.family ? 0 : a.family === 4 ? -1 : 1));
 }
 
-export function isBlockedIpAddress(rawIp: string): boolean {
-  const ip = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, "");
-  const zoneIdx = ip.indexOf("%");
-  const cleanIp = zoneIdx === -1 ? ip : ip.slice(0, zoneIdx);
-
-  if (net.isIPv4(cleanIp)) {
-    const n = ipv4ToInt(cleanIp);
-    if (n === null) return true;
-    const first = (n >>> 24) & 0xff;
-    const second = (n >>> 16) & 0xff;
-    if (first === 0) return true; // 0.0.0.0/8
-    if (first === 10) return true; // 10.0.0.0/8
-    if (first === 100 && second >= 64 && second <= 127) return true; // 100.64.0.0/10 CGNAT
-    if (first === 127) return true; // 127.0.0.0/8 loopback
-    if (first === 169 && second === 254) return true; // 169.254.0.0/16 link-local / cloud metadata
-    if (first === 172 && second >= 16 && second <= 31) return true; // 172.16.0.0/12
-    if (first === 192 && second === 168) return true; // 192.168.0.0/16
-    if (first >= 224) return true; // multicast / reserved
-    return false;
-  }
-
-  if (net.isIPv6(cleanIp)) {
-    if (cleanIp === "::" || cleanIp === "::1") return true;
-    if (cleanIp.startsWith("::ffff:")) {
-      return isBlockedIpAddress(cleanIp.slice(7));
+/**
+ * دالة `lookup` مثبّتة على العناوين المُتحقَّق منها بترتيب IPv4 أولاً؛ تدعم
+ * `options.all === true` المطلوبة في Node 20+ مع `autoSelectFamily` حتى يتمكّن
+ * الاتصال على حاويات IPv4-only من اختيار عنوان IPv4 تلقائياً قبل IPv6.
+ */
+export function createPinnedLookup(
+  addressOrRecords: string | readonly ResolvedIpRecord[],
+  family = 4,
+) {
+  const ordered = normalizePinnedRecords(addressOrRecords, family);
+  return (
+    _hostname: string,
+    options:
+      | { all?: boolean; family?: number }
+      | ((err: NodeJS.ErrnoException | null, address: string, family?: number) => void)
+      | undefined,
+    callback?: (
+      err: NodeJS.ErrnoException | null,
+      address: string | { address: string; family: number }[],
+      family?: number,
+    ) => void,
+  ): void => {
+    const primary = ordered[0];
+    if (typeof options === "function") {
+      if (!primary) {
+        options(new Error("No pinned IP addresses available"), "");
+        return;
+      }
+      options(null, primary.address, primary.family);
+      return;
     }
-    // Unique local (fc00::/7) and link-local (fe80::/10)
-    if (cleanIp.startsWith("fc") || cleanIp.startsWith("fd") || cleanIp.startsWith("fe8") || cleanIp.startsWith("fe9") || cleanIp.startsWith("fea") || cleanIp.startsWith("feb") || cleanIp.startsWith("ff")) {
-      return true;
+    if (!callback) return;
+    if (!primary) {
+      callback(new Error("No pinned IP addresses available"), "");
+      return;
     }
-    return false;
-  }
-
-  return true;
+    if (options?.all) {
+      callback(
+        null,
+        ordered.map((r) => ({ address: r.address, family: r.family })),
+      );
+    } else if (options?.family === 4 || options?.family === 6) {
+      const match = ordered.find((r) => r.family === options.family) ?? primary;
+      callback(null, match.address, match.family);
+    } else {
+      callback(null, primary.address, primary.family);
+    }
+  };
 }
 
 /**
@@ -115,38 +150,65 @@ export type PinnedRequest = (
   url: URL,
   address: string,
   family: number,
-  init: { signal: AbortSignal; headers?: Record<string, string> },
+  init: {
+    signal: AbortSignal;
+    headers?: Record<string, string>;
+    addresses?: readonly ResolvedIpRecord[];
+  },
 ) => Promise<Response>;
 
-/**
- * جالب HTTPS يتصل حصراً بالعنوان الذي تم التحقق منه، دون إعادة تحليل DNS بين
- * الفحص والجلب. لا يتبع إعادة التوجيه أبداً (المستدعي يرفض 3xx).
- */
-export const defaultPinnedRequest: PinnedRequest = (url, address, family, init) =>
-  new Promise((resolve, reject) => {
-    if (init.signal.aborted) {
+function executePinnedHttpsRequest(
+  url: URL,
+  addressOrRecords: string | readonly ResolvedIpRecord[],
+  family: number,
+  init: {
+    method: string;
+    signal?: AbortSignal;
+    headers?: HeadersInit;
+    body?: string | Uint8Array;
+  },
+): Promise<Response> {
+  return new Promise((resolve, reject) => {
+    if (init.signal?.aborted) {
       reject(new DOMException("Aborted", "AbortError"));
       return;
     }
+
+    const reqHeaders: Record<string, string> = {};
+    if (init.headers) {
+      const h = new Headers(init.headers);
+      h.forEach((value, key) => {
+        if (key.toLowerCase() === "host") return;
+        reqHeaders[key] = value;
+      });
+    }
+    reqHeaders.host = url.host;
+    if (!reqHeaders.accept) reqHeaders.accept = "*/*";
+    // بلا ضغط تلقائي: الحجم يُقاس على البايتات الفعلية.
+    reqHeaders["accept-encoding"] = "identity";
+
+    const cleanHost = url.hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+    const servername = net.isIP(cleanHost) ? undefined : cleanHost;
+
+    let settled = false;
     const req = https.request(
       {
         protocol: "https:",
-        host: url.hostname,
+        host: cleanHost,
         port: url.port || 443,
         path: `${url.pathname}${url.search}`,
-        method: "GET",
-        headers: {
-          host: url.host,
-          accept: init.headers?.accept ?? "*/*",
-          // بلا ضغط تلقائي: الحجم يُقاس على البايتات الفعلية.
-          "accept-encoding": "identity",
-        },
-        servername: url.hostname,
-        // الثبيت: أي اسم مضيف يُحلّ إلى هذا العنوان بالضبط، ولا DNS ثانٍ.
-        lookup: (_hostname, _options, callback) => callback(null, address, family),
+        method: init.method,
+        headers: reqHeaders,
+        ...(servername ? { servername } : {}),
+        // الثبيت: أي اسم مضيف يُحلّ إلى العناوين المثبّتة فقط (IPv4 أولاً)، ولا DNS ثانٍ.
+        lookup: createPinnedLookup(
+          addressOrRecords,
+          family,
+        ) as unknown as https.RequestOptions["lookup"],
         signal: init.signal,
       },
       (res) => {
+        settled = true;
         const headers = new Headers();
         for (const [key, value] of Object.entries(res.headers)) {
           if (Array.isArray(value)) {
@@ -155,78 +217,234 @@ export const defaultPinnedRequest: PinnedRequest = (url, address, family, init) 
             headers.set(key, String(value));
           }
         }
+        const status = res.statusCode ?? 502;
+        if (NULL_BODY_STATUSES.has(status)) {
+          res.resume();
+          resolve(new Response(null, { status, headers }));
+          return;
+        }
         const body = Readable.toWeb(res) as unknown as ReadableStream<Uint8Array>;
-        resolve(new Response(body, { status: res.statusCode ?? 502, headers }));
+        resolve(new Response(body, { status, headers }));
       },
     );
-    req.on("error", reject);
-    req.end();
+    req.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
+    if (init.body !== undefined) {
+      req.end(init.body);
+    } else {
+      req.end();
+    }
   });
-
-/**
- * يتحقق من رابط HTTPS عام ويُعيد **العنوان الذي تم التحقق منه** أيضاً، كي يتم
- * الجلب منه مباشرة بدل ترك `fetch` يعيد تحليل DNS (TOCTOU / DNS rebinding).
- */
-export async function validateSafePublicHttpsUrl(
-  rawUrl: string,
-  dnsLookup: (hostname: string) => Promise<{ address: string; family: number }[]> = (h) =>
-    lookup(h, { all: true }),
-): Promise<SafeUrlResult> {
-  let url: URL;
-  try {
-    url = new URL(rawUrl);
-  } catch {
-    return { ok: false, reason: "عنوان URL غير صالح" };
-  }
-  if (url.protocol !== "https:") {
-    return { ok: false, reason: "يُسمح ببروتوكول https:// فقط" };
-  }
-  if (url.username || url.password) {
-    return { ok: false, reason: "غير مسموح ببيانات اعتماد داخل الرابط" };
-  }
-  const host = url.hostname.toLowerCase();
-  if (
-    !host ||
-    host === "localhost" ||
-    host.endsWith(".localhost") ||
-    host.endsWith(".local") ||
-    host.endsWith(".internal")
-  ) {
-    return { ok: false, reason: "ممنوع الوصول إلى العناوين المحلية أو الداخلية (SSRF)" };
-  }
-
-  if (net.isIP(host)) {
-    if (isBlockedIpAddress(host)) {
-      return { ok: false, reason: "ممنوع الوصول إلى عناوين IP الخاصة أو المحلية" };
-    }
-    const address = host.replace(/^\[|\]$/g, "");
-    return { ok: true, url, address, family: net.isIPv6(address) ? 6 : 4 };
-  }
-
-  try {
-    const records = await dnsLookup(host);
-    if (!records.length) {
-      return { ok: false, reason: "تعذّر تحليل DNS للنطاق المطلوب" };
-    }
-    for (const rec of records) {
-      if (isBlockedIpAddress(rec.address)) {
-        return { ok: false, reason: "النطاق يشير إلى عنوان IP داخلي أو محجوز (SSRF)" };
-      }
-    }
-    const pinned = records[0]!;
-    return { ok: true, url, address: pinned.address, family: pinned.family };
-  } catch {
-    return { ok: false, reason: "تعذّر فحص DNS للنطاق المطلوب" };
-  }
 }
 
-async function readResponseTextBounded(res: Response, maxBytes: number): Promise<string> {
+/**
+ * جالب HTTPS يتصل حصراً بالعناوين التي تم التحقق منها، دون إعادة تحليل DNS بين
+ * الفحص والجلب. لا يتبع إعادة التوجيه أبداً (المستدعي يرفض 3xx).
+ */
+export const defaultPinnedRequest: PinnedRequest = (url, address, family, init) =>
+  executePinnedHttpsRequest(
+    url,
+    init.addresses?.length ? init.addresses : address,
+    family,
+    {
+      method: "GET",
+      signal: init.signal,
+      headers: init.headers,
+    },
+  );
+
+/**
+ * إنشاء دالة `fetch` مثبّتة على العناوين المُتحقَّق منها لاستدعاءات API/MCP الآمنة.
+ */
+function createPinnedFetch(
+  expectedUrl: URL,
+  addressOrRecords: string | readonly ResolvedIpRecord[],
+  family = 4,
+): typeof fetch {
+  return async (input, init) => {
+    const raw = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    const target = new URL(raw);
+    if (target.protocol !== "https:" || target.origin !== expectedUrl.origin) {
+      throw new Error("Pinned transport refused cross-origin or non-HTTPS URL");
+    }
+    const body =
+      typeof init?.body === "string" || init?.body instanceof Uint8Array ? init.body : undefined;
+    return executePinnedHttpsRequest(target, addressOrRecords, family, {
+      method: (init?.method ?? "GET").toUpperCase(),
+      headers: init?.headers,
+      body,
+      signal: init?.signal ?? undefined,
+    });
+  };
+}
+
+const SENSITIVE_REDIRECT_HEADERS = new Set([
+  "authorization",
+  "cookie",
+  "proxy-authorization",
+  "x-api-key",
+]);
+
+function stripSensitiveHeaders(headers: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(headers)) {
+    if (!SENSITIVE_REDIRECT_HEADERS.has(key.toLowerCase())) {
+      out[key] = value;
+    }
+  }
+  return out;
+}
+
+type ExternalRedirectResult =
+  | { ok: true; response: Response }
+  | { ok: false; reason: string; status?: number };
+
+/**
+ * تنفيذ طلب HTTPS خارجي مع متابعة محدودة لإعادة التوجيه: يُعاد فحص كل `Location`
+ * عبر SSRF وتثبيت DNS، وتُحذف ترويسات التفويض عند أي انتقال عبر نطاق مختلف.
+ */
+async function fetchExternalWithSafeRedirects(options: {
+  url: string;
+  method: "GET" | "POST";
+  headers: Record<string, string>;
+  body?: string;
+  ctx: Pick<ToolExecutionContext, "fetchImpl" | "dnsLookup" | "signal">;
+  maxRedirects: number;
+  sameOriginOnly?: boolean;
+  postMethodPreservingOnly?: boolean;
+}): Promise<ExternalRedirectResult> {
+  let currentUrl: URL;
+  try {
+    currentUrl = new URL(options.url);
+  } catch {
+    return { ok: false, reason: "عنوان URL الخارجي غير صالح" };
+  }
+  let currentHeaders = { ...options.headers };
+
+  for (let hop = 0; hop <= options.maxRedirects; hop += 1) {
+    const syntax = validateSafeHttpsUrlSyntax(currentUrl.href);
+    if (!syntax.ok) {
+      return { ok: false, reason: syntax.reason };
+    }
+
+    let hopFetch = options.ctx.fetchImpl;
+    if (options.ctx.fetchImpl === fetch || options.ctx.dnsLookup !== undefined) {
+      const pubCheck = await validateSafePublicHttpsUrl(currentUrl.href, options.ctx.dnsLookup);
+      if (!pubCheck.ok) {
+        return { ok: false, reason: pubCheck.reason };
+      }
+      if (options.ctx.fetchImpl === fetch) {
+        hopFetch = createPinnedFetch(pubCheck.url, pubCheck.addresses);
+      }
+    }
+
+    const res = await hopFetch(currentUrl.href, {
+      method: options.method,
+      headers: currentHeaders,
+      ...(options.body !== undefined ? { body: options.body } : {}),
+      signal: options.ctx.signal,
+      redirect: "manual",
+    });
+
+    if (res.status < 300 || res.status >= 400) {
+      return { ok: true, response: res };
+    }
+
+    await res.body?.cancel().catch(() => {
+      /* ignore */
+    });
+
+    if (hop >= options.maxRedirects) {
+      return {
+        ok: false,
+        status: res.status,
+        reason: `تجاوزت إعادة التوجيه الحد الأقصى (${options.maxRedirects}) عند HTTP ${res.status}`,
+      };
+    }
+
+    if (options.postMethodPreservingOnly && res.status !== 307 && res.status !== 308) {
+      return {
+        ok: false,
+        status: res.status,
+        reason: `رُفضت إعادة التوجيه (HTTP ${res.status}) لأن طلب POST يتطلب 307 أو 308`,
+      };
+    }
+
+    const rawLocation = res.headers.get("location")?.trim();
+    if (!rawLocation) {
+      return {
+        ok: false,
+        status: res.status,
+        reason: `استجابة إعادة التوجيه (HTTP ${res.status}) تفتقر إلى ترويسة Location`,
+      };
+    }
+
+    let nextUrl: URL;
+    try {
+      nextUrl = new URL(rawLocation, currentUrl);
+    } catch {
+      return {
+        ok: false,
+        status: res.status,
+        reason: `عنوان إعادة التوجيه غير صالح (HTTP ${res.status})`,
+      };
+    }
+
+    const nextSyntax = validateSafeHttpsUrlSyntax(nextUrl.href);
+    if (!nextSyntax.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        reason: `رُفضت إعادة التوجيه حمايةً من SSRF (HTTP ${res.status}): ${nextSyntax.reason}`,
+      };
+    }
+
+    const crossOrigin = nextUrl.origin !== currentUrl.origin;
+    if (crossOrigin && options.sameOriginOnly) {
+      return {
+        ok: false,
+        status: res.status,
+        reason: `رُفضت إعادة التوجيه إلى نطاق مختلف (${nextUrl.origin}) حمايةً لبيانات الاعتماد (HTTP ${res.status})`,
+      };
+    }
+    if (crossOrigin) {
+      currentHeaders = stripSensitiveHeaders(currentHeaders);
+    }
+    currentUrl = nextUrl;
+  }
+
+  return { ok: false, reason: "فشلت متابعة إعادة التوجيه" };
+}
+
+async function readResponseTextBounded(
+  res: Response,
+  maxBytes: number,
+  signal?: AbortSignal,
+): Promise<string> {
   if (!res.body) return "";
+  if (signal?.aborted) {
+    await res.body.cancel().catch(() => {
+      /* ignore */
+    });
+    throw new DOMException("Aborted", "AbortError");
+  }
   const reader = res.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
+  const onAbort = () => {
+    void reader.cancel().catch(() => {
+      /* ignore */
+    });
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
   try {
     while (total < maxBytes) {
+      if (signal?.aborted) {
+        throw new DOMException("Aborted", "AbortError");
+      }
       const { done, value } = await reader.read();
       if (done) break;
       if (!value || value.byteLength === 0) continue;
@@ -236,6 +454,7 @@ async function readResponseTextBounded(res: Response, maxBytes: number): Promise
       if (take.byteLength < value.byteLength) break;
     }
   } finally {
+    signal?.removeEventListener("abort", onAbort);
     await reader.cancel().catch(() => {
       /* ignore */
     });
@@ -317,14 +536,6 @@ const NoopUnavailableSchema = z.object({
   input: z.string().optional(),
 });
 
-function isHttpsUrl(raw: string): boolean {
-  try {
-    return new URL(raw).protocol === "https:";
-  } catch {
-    return false;
-  }
-}
-
 // ─── Firecrawl ───────────────────────────────────────────────────────────────
 
 type FirecrawlOutcome =
@@ -338,26 +549,37 @@ type FirecrawlOutcome =
  * يرجع fallback فيستخدم الجلب المباشر المثبَّت.
  */
 async function fetchUrlViaFirecrawl(
-  fetchImpl: ToolExecutionContext["fetchImpl"],
+  ctx: Pick<ToolExecutionContext, "fetchImpl" | "dnsLookup" | "signal">,
   url: string,
   apiKey: string,
-  signal: AbortSignal,
 ): Promise<FirecrawlOutcome> {
-  let res: Response;
+  let outcome: ExternalRedirectResult;
   try {
-    res = await fetchImpl("https://api.firecrawl.dev/v2/scrape", {
+    outcome = await fetchExternalWithSafeRedirects({
+      url: "https://api.firecrawl.dev/v2/scrape",
       method: "POST",
       headers: {
         "content-type": "application/json",
         authorization: `Bearer ${apiKey}`,
       },
       body: JSON.stringify({ url, formats: ["markdown"] }),
-      signal,
+      ctx,
+      maxRedirects: 2,
+      sameOriginOnly: true,
+      postMethodPreservingOnly: true,
     });
-  } catch {
+  } catch (err) {
+    if (ctx.signal.aborted) throw err;
     return { status: "fallback" };
   }
+  if (!outcome.ok) {
+    return { status: "fallback" };
+  }
+  const res = outcome.response;
   if (res.status === 401 || res.status === 403) {
+    await res.body?.cancel().catch(() => {
+      /* ignore */
+    });
     return {
       status: "auth_failed",
       result: {
@@ -367,11 +589,18 @@ async function fetchUrlViaFirecrawl(
       },
     };
   }
-  if (!res.ok) return { status: "fallback" };
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => {
+      /* ignore */
+    });
+    return { status: "fallback" };
+  }
   let json: unknown;
   try {
-    json = await res.json();
-  } catch {
+    const bodyText = await readResponseTextBounded(res, 128 * 1024, ctx.signal);
+    json = JSON.parse(bodyText);
+  } catch (err) {
+    if (ctx.signal.aborted) throw err;
     return { status: "fallback" };
   }
   const markdown = (json as { data?: { markdown?: unknown } })?.data?.markdown;
@@ -396,6 +625,7 @@ async function searchViaParallelMcp(
   ctx: ToolExecutionContext,
   mcpUrl: string,
   query: string,
+  mcpFetchImpl: typeof fetch,
 ): Promise<{ ok: boolean; result: ToolResult }> {
   const fail = (error: string): { ok: boolean; result: ToolResult } => ({
     ok: false,
@@ -407,11 +637,12 @@ async function searchViaParallelMcp(
       endpoint: mcpUrl,
       toolName: "web_search",
       args: { objective: query, search_queries: [query] },
-      fetchImpl: ctx.fetchImpl,
+      fetchImpl: mcpFetchImpl,
       signal: ctx.signal,
     });
   } catch (err) {
-    const message = err instanceof Error ? err.message : "خطأ غير معروف";
+    if (ctx.signal.aborted) throw err;
+    const message = sanitizeErrorText(err instanceof Error ? err.message : "خطأ غير معروف");
     return fail(`فشل بحث Parallel MCP: ${message}`);
   }
   if (called.isError || !called.contentText) {
@@ -580,10 +811,22 @@ export function createToolRegistry(): Record<string, ToolDefinition<any, ToolRes
             return { ok: false, summary: "مطلوب استعلام بحث", error: "query مطلوب" };
           }
           // Parallel MCP أولاً عند ضبط رابطه (بلا مفتاح في الخطة المجانية)؛
-          // وعند فشله يسقط لـ Tavily إن كان مهيأً.
+          // يُتحقق من الرابط عبر SSRF + DNS pinning قبل أي اتصال، وعند فشله يسقط لـ Tavily.
           const mcpUrl = ctx.env.PARALLEL_MCP_URL?.trim();
-          if (mcpUrl && isHttpsUrl(mcpUrl)) {
-            const parallel = await searchViaParallelMcp(ctx, mcpUrl, args.query);
+          if (mcpUrl) {
+            const mcpCheck = await validateSafePublicHttpsUrl(mcpUrl, ctx.dnsLookup);
+            if (!mcpCheck.ok) {
+              return {
+                ok: false,
+                summary: "رابط خادم MCP مرفوض أمنياً",
+                error: mcpCheck.reason,
+              };
+            }
+            const mcpFetch =
+              ctx.fetchImpl === fetch
+                ? createPinnedFetch(mcpCheck.url, mcpCheck.addresses)
+                : ctx.fetchImpl;
+            const parallel = await searchViaParallelMcp(ctx, mcpCheck.url.href, args.query, mcpFetch);
             if (parallel.ok) return parallel.result;
             if (!ctx.env.TAVILY_API_KEY?.trim()) return parallel.result;
             // وإلا يسقط لـ Tavily أدناه.
@@ -596,7 +839,8 @@ export function createToolRegistry(): Record<string, ToolDefinition<any, ToolRes
               error: "محرك البحث غير مهيأ: اضبط رابط خادم MCP في الإعدادات أو TAVILY_API_KEY على الخادم. استخدم fetch_url مع رابط HTTPS محدد.",
             };
           }
-          const res = await ctx.fetchImpl("https://api.tavily.com/search", {
+          const tavilyOutcome = await fetchExternalWithSafeRedirects({
+            url: "https://api.tavily.com/search",
             method: "POST",
             headers: { "content-type": "application/json" },
             body: JSON.stringify({
@@ -604,20 +848,43 @@ export function createToolRegistry(): Record<string, ToolDefinition<any, ToolRes
               query: args.query,
               max_results: 5,
             }),
-            signal: ctx.signal,
+            ctx,
+            maxRedirects: 2,
+            sameOriginOnly: true,
+            postMethodPreservingOnly: true,
           });
+          if (!tavilyOutcome.ok) {
+            return {
+              ok: false,
+              summary: "رُفضت إعادة التوجيه في البحث",
+              error: tavilyOutcome.reason,
+            };
+          }
+          const res = tavilyOutcome.response;
           if (!res.ok) {
+            await res.body?.cancel().catch(() => { /* ignore */ });
             return {
               ok: false,
               summary: `تعذّر البحث (HTTP ${res.status})`,
               error: `فشل طلب البحث: HTTP ${res.status}`,
             };
           }
-          const json = (await res.json()) as { results?: { title?: string; url?: string; content?: string }[] };
-          const results = (json.results ?? []).slice(0, 5).map((r) => ({
-            title: r.title ?? "",
-            url: r.url ?? "",
-            snippet: (r.content ?? "").slice(0, 400),
+          let json: { results?: { title?: string; url?: string; content?: string }[] };
+          try {
+            const rawBody = await readResponseTextBounded(res, 128 * 1024, ctx.signal);
+            json = JSON.parse(rawBody) as { results?: { title?: string; url?: string; content?: string }[] };
+          } catch (err) {
+            if (ctx.signal.aborted) throw err;
+            return {
+              ok: false,
+              summary: "استجابة بحث غير صالحة",
+              error: "أعاد محرك البحث JSON غير صالح",
+            };
+          }
+          const results = (Array.isArray(json?.results) ? json.results : []).slice(0, 5).map((r) => ({
+            title: typeof r?.title === "string" ? r.title : "",
+            url: typeof r?.url === "string" ? r.url : "",
+            snippet: (typeof r?.content === "string" ? r.content : "").slice(0, 400),
           }));
           return {
             ok: true,
@@ -642,29 +909,25 @@ export function createToolRegistry(): Record<string, ToolDefinition<any, ToolRes
         // يسقط للجلب المباشر المثبَّت أدناه.
         const firecrawlKey = ctx.env.FIRECRAWL_API_KEY?.trim();
         if (firecrawlKey) {
-          const viaFirecrawl = await fetchUrlViaFirecrawl(
-            ctx.fetchImpl,
-            check.url.href,
-            firecrawlKey,
-            ctx.signal,
-          );
+          const viaFirecrawl = await fetchUrlViaFirecrawl(ctx, check.url.href, firecrawlKey);
           if (viaFirecrawl.status === "scraped" || viaFirecrawl.status === "auth_failed") {
             return viaFirecrawl.result;
           }
         }
 
-        // C4: الاتصال بالعنوان المُتحقَّق منه فقط — لا إعادة تحليل DNS بين الفحص والجلب.
+        // C4: الاتصال بالعناوين المُتحقَّق منها فقط — لا إعادة تحليل DNS بين الفحص والجلب.
         const pinnedRequest = ctx.pinnedRequestImpl ?? defaultPinnedRequest;
         const res = await pinnedRequest(check.url, check.address, check.family, {
           signal: ctx.signal,
           headers: { accept: "text/plain, text/markdown, application/json, text/html" },
+          addresses: check.addresses,
         });
         if (res.status >= 300 && res.status < 400) {
           await res.body?.cancel().catch(() => { /* ignore */ });
           return {
             ok: false,
             summary: "رُفضت إعادة التوجيه حمايةً من SSRF",
-            error: "تم إيقاف إعادة التوجيه التلقائية لمنع التوجيه إلى عناوين غير مصرّح بها",
+            error: `تم إيقاف إعادة التوجيه التلقائية (HTTP ${res.status}) لمنع التوجيه إلى عناوين غير مصرّح بها`,
           };
         }
         if (!res.ok) {
@@ -675,10 +938,10 @@ export function createToolRegistry(): Record<string, ToolDefinition<any, ToolRes
             error: `HTTP ${res.status}`,
           };
         }
-        const rawText = await readResponseTextBounded(res, 48 * 1024);
+        const rawText = await readResponseTextBounded(res, 48 * 1024, ctx.signal);
         const plain = rawText
-          .replace(/<script[\s\S]*?<\/script>/gi, " ")
-          .replace(/<style[\s\S]*?<\/style>/gi, " ")
+          .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
+          .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ")
           .replace(/<[^>]+>/g, " ")
           .replace(/\s+/g, " ")
           .trim()
@@ -722,10 +985,16 @@ export function createToolRegistry(): Record<string, ToolDefinition<any, ToolRes
         if (args.action === "list_issues") {
           targetUrl = `${base}/issues?state=open&per_page=10`;
         } else if (args.action === "read_file") {
-          if (!args.path || args.path.includes("..") || args.path.startsWith("/")) {
+          const segments = args.path?.split("/") ?? [];
+          if (
+            !args.path ||
+            args.path.startsWith("/") ||
+            args.path.includes("\\") ||
+            segments.some((s) => !s || s === "." || s === "..")
+          ) {
             return { ok: false, summary: "مسار ملف غير صالح", error: "path مطلوب وبصيغة نسبية آمنة" };
           }
-          const cleanPath = args.path.split("/").map(encodeURIComponent).join("/");
+          const cleanPath = segments.map(encodeURIComponent).join("/");
           targetUrl = `${base}/contents/${cleanPath}`;
         }
 
@@ -736,20 +1005,31 @@ export function createToolRegistry(): Record<string, ToolDefinition<any, ToolRes
         const ghToken = ctx.env.GITHUB_TOKEN?.trim();
         if (ghToken) headers.authorization = `Bearer ${ghToken}`;
 
-        const res = await ctx.fetchImpl(targetUrl, {
+        const ghOutcome = await fetchExternalWithSafeRedirects({
+          url: targetUrl,
           method: "GET",
           headers,
-          signal: ctx.signal,
+          ctx,
+          maxRedirects: 3,
+          sameOriginOnly: false,
         });
+        if (!ghOutcome.ok) {
+          return {
+            ok: false,
+            summary: "رُفضت إعادة التوجيه في GitHub API",
+            error: ghOutcome.reason,
+          };
+        }
+        const res = ghOutcome.response;
         if (!res.ok) {
-          const msg = sanitizeErrorText(await readResponseTextBounded(res, 2048));
+          const msg = sanitizeErrorText(await readResponseTextBounded(res, 2048, ctx.signal));
           return {
             ok: false,
             summary: `GitHub API error (HTTP ${res.status})`,
             error: msg || `HTTP ${res.status}`,
           };
         }
-        const bodyText = await readResponseTextBounded(res, 48 * 1024);
+        const bodyText = await readResponseTextBounded(res, 48 * 1024, ctx.signal);
         let parsed: unknown;
         try {
           parsed = JSON.parse(bodyText);

@@ -8,6 +8,8 @@ import {
 } from "./limits.ts";
 import { formatSseEvent } from "./sse-types.ts";
 
+const MAX_UPSTREAM_SSE_BUFFER_CHARS = 2 * 1024 * 1024;
+
 export interface UpstreamTimeouts {
   connectTimeoutMs?: number;
   ttfbTimeoutMs?: number;
@@ -543,6 +545,15 @@ export async function openUpstreamWithFallback(options: {
           continue;
         }
 
+        if (sseBuffer.length > MAX_UPSTREAM_SSE_BUFFER_CHARS) {
+          preStreamError = {
+            status: 502,
+            message: "تجاوزت حزمة البث الأولى من المزوّد الحد المسموح.",
+            retryable: true,
+          };
+          break;
+        }
+
         sseBuffer = normalizeSseBuffer(sseBuffer, false);
         let sep = sseBuffer.indexOf("\n\n");
         while (sep !== -1) {
@@ -655,7 +666,11 @@ export async function openUpstreamWithFallback(options: {
 
         const emit = (str: string) => {
           if (streamClosed) return;
-          controller.enqueue(encoder.encode(str));
+          try {
+            controller.enqueue(encoder.encode(str));
+          } catch {
+            streamClosed = true;
+          }
         };
 
         const emitTerminalAndClose = (
@@ -663,7 +678,11 @@ export async function openUpstreamWithFallback(options: {
         ) => {
           if (!streamClosed && !terminalEmitted) {
             terminalEmitted = true;
-            controller.enqueue(encoder.encode(formatSseEvent(ev)));
+            try {
+              controller.enqueue(encoder.encode(formatSseEvent(ev)));
+            } catch {
+              streamClosed = true;
+            }
           }
           if (!streamClosed) {
             streamClosed = true;
@@ -721,6 +740,16 @@ export async function openUpstreamWithFallback(options: {
                   sseBuffer = "";
                 }
                 continue;
+              }
+
+              if (sseBuffer.length > MAX_UPSTREAM_SSE_BUFFER_CHARS) {
+                emitTerminalAndClose({
+                  type: "error",
+                  code: "frame_too_large",
+                  message: "تجاوزت حزمة البث من المزوّد الحد المسموح.",
+                  partial: true,
+                });
+                return;
               }
 
               sseBuffer = normalizeSseBuffer(sseBuffer, false);

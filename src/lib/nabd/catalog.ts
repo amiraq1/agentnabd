@@ -604,6 +604,50 @@ export function normalizeEndpoint(
 }
 
 /**
+ * Browser-safe syntax/safety validation for a user-supplied Parallel MCP URL.
+ * Empty string explicitly disables remote MCP search.
+ */
+export function normalizeParallelMcpUrl(
+  value: string,
+): { ok: true; value: string } | { ok: false; reason: string } {
+  const v = value.trim();
+  if (!v) return { ok: true, value: "" };
+  if (v.length > 500) {
+    return { ok: false, reason: "رابط خادم Parallel MCP طويل جداً (الحد الأقصى 500 حرف)" };
+  }
+  let url: URL;
+  try {
+    url = new URL(v);
+  } catch {
+    return { ok: false, reason: "صيغة رابط خادم Parallel MCP غير صالحة" };
+  }
+  if (url.protocol !== "https:") {
+    return { ok: false, reason: "رابط خادم Parallel MCP يتطلب HTTPS" };
+  }
+  if (url.username || url.password) {
+    return { ok: false, reason: "يُمنع تضمين بيانات اعتماد داخل رابط MCP" };
+  }
+  const rawHost = url.hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
+  const isDisallowedHost =
+    !rawHost ||
+    rawHost === "localhost" ||
+    rawHost.endsWith(".localhost") ||
+    rawHost.endsWith(".local") ||
+    rawHost.endsWith(".internal") ||
+    rawHost.includes(":") ||
+    /^\d+(?:\.\d+){0,3}$/.test(rawHost) ||
+    /^0x[0-9a-f]+(?:\.[0-9a-f]+)*$/.test(rawHost);
+  if (isDisallowedHost) {
+    return { ok: false, reason: "رابط خادم MCP يجب أن يشير إلى نطاق عام صالح عبر HTTPS" };
+  }
+  const normalized = url.toString();
+  if (normalized.length > 500) {
+    return { ok: false, reason: "رابط خادم Parallel MCP طويل جداً (الحد الأقصى 500 حرف)" };
+  }
+  return { ok: true, value: normalized };
+}
+
+/**
  * Validate `window.NABD_CONFIG?.endpoint` through `normalizeEndpoint` without
  * overriding an endpoint the user has already configured.
  */

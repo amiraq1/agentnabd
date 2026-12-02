@@ -8,6 +8,8 @@ import {
 
 export { NabdStreamError, type SseEvent };
 
+const MAX_CLIENT_SSE_BUFFER_CHARS = 4 * 1024 * 1024;
+
 function firstString(...vals: unknown[]): string {
   for (const value of vals) if (typeof value === "string" && value) return value;
   return "";
@@ -450,6 +452,12 @@ export async function* readHttpStream(
         }
         continue;
       }
+      if (buf.length > MAX_CLIENT_SSE_BUFFER_CHARS) {
+        throw new NabdStreamError("تجاوزت حزمة البث المستلمة الحد الأقصى المسموح.", {
+          code: "frame_too_large",
+          partial: true,
+        });
+      }
       buf = normalizeSseBuffer(buf, false);
       let sep = buf.indexOf("\n\n");
       while (sep !== -1) {
@@ -526,6 +534,12 @@ export async function* readStructuredStream(
       if (STRUCTURED_ACTIVITY_TYPES.has(ev.type)) sawStructuredActivity = true;
       if (ev.type === "delta" && ev.text) sawAnyDelta = true;
       if (ev.type === "done") sawDone = true;
+    }
+    return parsed.events;
+  };
+
+  const emitOrThrowFrame = function* (frame: string): Generator<SseEvent> {
+    for (const ev of handleFrame(frame)) {
       if (ev.type === "error") {
         throw new NabdStreamError(ev.message, {
           code: ev.code,
@@ -533,8 +547,8 @@ export async function* readStructuredStream(
           partial: Boolean(ev.partial || sawAnyDelta),
         });
       }
+      yield ev;
     }
-    return parsed.events;
   };
 
   try {
@@ -551,15 +565,19 @@ export async function* readStructuredStream(
         }
         continue;
       }
+      if (buf.length > MAX_CLIENT_SSE_BUFFER_CHARS) {
+        throw new NabdStreamError("تجاوزت حزمة البث المستلمة الحد الأقصى المسموح.", {
+          code: "frame_too_large",
+          partial: sawAnyDelta,
+        });
+      }
       buf = normalizeSseBuffer(buf, false);
       let sep = buf.indexOf("\n\n");
       while (sep !== -1) {
         const frame = buf.slice(0, sep);
         buf = buf.slice(sep + 2);
         if (frame.trim()) {
-          for (const ev of handleFrame(frame)) {
-            yield ev;
-          }
+          yield* emitOrThrowFrame(frame);
           if (sawDone) return;
         }
         sep = buf.indexOf("\n\n");
@@ -576,9 +594,7 @@ export async function* readStructuredStream(
       const normalizedTail = normalizeSseBuffer(tail, true);
       for (const frame of normalizedTail.split("\n\n")) {
         if (!frame.trim()) continue;
-        for (const ev of handleFrame(frame)) {
-          yield ev;
-        }
+        yield* emitOrThrowFrame(frame);
         if (sawDone) return;
       }
     }

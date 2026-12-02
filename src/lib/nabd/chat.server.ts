@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { validateSafeHttpsUrlSyntax } from "./agent/ssrf.server.ts";
 import {
   authorizeApiRequest,
   getSessionStatus,
@@ -75,14 +76,8 @@ export const ChatPayloadSchema = z
       .trim()
       .max(500)
       .refine(
-        (v) => {
-          try {
-            return new URL(v).protocol === "https:";
-          } catch {
-            return false;
-          }
-        },
-        "رابط خادم MCP غير صالح: يلزم HTTPS",
+        (v) => validateSafeHttpsUrlSyntax(v).ok,
+        "رابط خادم MCP غير صالح أو غير آمن: يلزم HTTPS عام",
       )
       .optional(),
     messages: z.array(ChatMessageSchema).min(1).max(MAX_MESSAGES),
@@ -137,7 +132,7 @@ export function isTrustedReverseProxy(env: NodeJS.ProcessEnv = process.env): boo
   return env.NABD_TRUST_PROXY === "true" || env.VERCEL === "1";
 }
 
-const VALID_HOST_RE = /^[a-z0-9.-]+(:\d{1,5})?$/i;
+const VALID_HOST_RE = /^(\[[0-9a-f:]+\]|[a-z0-9.-]+)(:\d{1,5})?$/i;
 
 function parseAllowedOriginsEnv(raw: string | undefined): string[] {
   if (!raw) return [];
@@ -450,15 +445,35 @@ export function resolveLocalLlmConfig(env: NodeJS.ProcessEnv = process.env): Loc
   }
 }
 
+const SENSITIVE_QUERY_KEYS = new Set([
+  "api_key",
+  "apikey",
+  "key",
+  "token",
+  "access_token",
+  "secret",
+  "auth",
+  "password",
+]);
+
 /** إخفاء أي مفاتيح أو توكنات محتملة من نصوص الأخطاء قبل إرسالها للعميل أو تسجيلها. */
 export function sanitizeErrorText(text: string, maxLen = 280): string {
   const cleaned = text
     .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, "Bearer [REDACTED]")
-    .replace(/\b(sk|unorouter|ghp|gho|tvly)-[A-Za-z0-9_-]{8,}/gi, "$1-[REDACTED]")
+    .replace(/\b(sk|unorouter|tvly|fc)-[A-Za-z0-9._-]{8,}/gi, "$1-[REDACTED]")
+    .replace(/\b(ghp|gho|ghs|ghu|ghr)_[A-Za-z0-9_]{8,}/gi, "$1_[REDACTED]")
+    .replace(/\bgithub_pat_[A-Za-z0-9_]{12,}/gi, "github_pat_[REDACTED]")
+    .replace(/\bAIza[A-Za-z0-9_-]{20,}/g, "AIza[REDACTED]")
     .replace(/https?:\/\/[^\s"'<>]+/gi, (match) => {
       try {
         const u = new URL(match);
-        return u.username || u.password ? `${u.protocol}//[REDACTED]@${u.host}${u.pathname}` : match;
+        for (const k of [...u.searchParams.keys()]) {
+          if (SENSITIVE_QUERY_KEYS.has(k.toLowerCase())) {
+            u.searchParams.set(k, "[REDACTED]");
+          }
+        }
+        const auth = u.username || u.password ? "[REDACTED]@" : "";
+        return `${u.protocol}//${auth}${u.host}${u.pathname}${u.search}`;
       } catch {
         return "[URL]";
       }

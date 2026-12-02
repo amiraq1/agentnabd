@@ -262,6 +262,16 @@ export function budgetChatContext(
       continue;
     }
 
+    // Fallback when no non-system messages precede latestUserIdx (e.g. trailing turns or no user message)
+    const trailingDroppableIdx = messages.findIndex(
+      (m, idx) => m.role !== "system" && idx !== latestUserIdx,
+    );
+    if (trailingDroppableIdx !== -1) {
+      messages.splice(trailingDroppableIdx, 1);
+      droppedMessages += 1;
+      continue;
+    }
+
     // Also drop any trailing assistant messages after latest user only if needed? No,
     // latest turn is user; next shrink attachments proportionally!
     const nonEmptyAttIdx = attachments.findIndex((a) => a.content.length > 0);
@@ -302,6 +312,22 @@ export function budgetChatContext(
         truncatedLatestMessage = true;
         continue;
       }
+    }
+
+    // Extreme fallback: trim or drop oversized client-provided system messages if payload is still over budget
+    const sysMsgIdx = messages.findIndex((m) => m.role === "system");
+    if (sysMsgIdx !== -1) {
+      const target = messages[sysMsgIdx]!;
+      const curBytes = utf8ByteLength(target.content);
+      const nextBytes = curBytes <= 128 ? 0 : Math.floor(curBytes * 0.5);
+      if (nextBytes === 0) {
+        messages.splice(sysMsgIdx, 1);
+        droppedMessages += 1;
+      } else {
+        const shrunk = truncateUtf8Safe(target.content, target.content.length, nextBytes);
+        messages[sysMsgIdx] = { ...target, content: shrunk.text };
+      }
+      continue;
     }
 
     break;

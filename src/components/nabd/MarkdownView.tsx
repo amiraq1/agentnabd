@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { memo, useEffect, useRef, useState, type ReactNode } from "react";
 import { Check, Copy } from "lucide-react";
 import { copyText, isSafeMarkdownHref } from "@/lib/nabd/catalog";
 
@@ -29,6 +29,20 @@ function Inline({ text }: { text: string }) {
 
 function CodeBlock({ lang, code }: { lang: string; code: string }) {
   const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+    };
+  }, []);
+
   return (
     <div className="code-block">
       <div className="code-head">
@@ -37,9 +51,16 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
           type="button"
           className="code-copy"
           onClick={() => {
-            void copyText(code).then(() => {
+            void copyText(code).then((ok) => {
+              if (!ok || !mountedRef.current) return;
               setCopied(true);
-              window.setTimeout(() => setCopied(false), 1400);
+              if (timerRef.current !== null) {
+                window.clearTimeout(timerRef.current);
+              }
+              timerRef.current = window.setTimeout(() => {
+                timerRef.current = null;
+                if (mountedRef.current) setCopied(false);
+              }, 1400);
             });
           }}
         >
@@ -54,15 +75,15 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
   );
 }
 
-export function MarkdownView({ text }: { text: string }) {
+export const MarkdownView = memo(function MarkdownView({ text }: { text: string }) {
   const blocks: { lang: string; code: string }[] = [];
   const src = String(text || "")
-    .replace(/```(\w*)\r?\n([\s\S]*?)```/g, (_, lang: string, code: string) => {
-      blocks.push({ lang: lang || "text", code: code.replace(/\s+$/, "") });
+    .replace(/```([^\r\n`]*)\r?\n([\s\S]*?)```/g, (_, lang: string, code: string) => {
+      blocks.push({ lang: lang.trim() || "text", code: code.replace(/\s+$/, "") });
       return `\n@@CODE_${blocks.length - 1}@@\n`;
     })
-    .replace(/```(\w*)\r?\n([\s\S]*)$/, (_, lang: string, code: string) => {
-      blocks.push({ lang: lang || "text", code });
+    .replace(/```([^\r\n`]*)\r?\n([\s\S]*)$/, (_, lang: string, code: string) => {
+      blocks.push({ lang: lang.trim() || "text", code });
       return `\n@@CODE_${blocks.length - 1}@@\n`;
     });
 
@@ -200,4 +221,4 @@ export function MarkdownView({ text }: { text: string }) {
   flushTable();
 
   return <div className="md">{nodes}</div>;
-}
+});
