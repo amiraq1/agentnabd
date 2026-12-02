@@ -45,7 +45,13 @@ import {
   type ToolResultStatus,
 } from "./pipeline.server.ts";
 import {
+  enforceApprovalPayloadBound,
+  isGithubWriteAction,
+} from "./github-write.server.ts";
+import {
   createToolRegistry,
+  isToolIdempotent,
+  isToolReadOnly,
   toOpenAiToolSpecs,
   type PinnedRequest,
   type ToolDefinition,
@@ -83,6 +89,8 @@ export interface AgentEngineDeps {
   dnsLookup?: (hostname: string) => Promise<{ address: string; family: number }[]>;
   /** جالب HTTPS مثبَّت على IP مُتحقَّق منه (يُستبدل في الاختبارات). */
   pinnedRequestImpl?: PinnedRequest;
+  /** Optional server-side policy overrides checked on resume (e.g. policy flipped to off). */
+  toolPolicies?: Record<string, Policy>;
 }
 
 interface RawToolCallAcc {
@@ -765,11 +773,17 @@ function resolveStrictToolPolicy(
   toolId: string,
 ):
   | { ok: true; policy: "auto" | "ask" }
-  | { ok: false; status: "unavailable" | "denied"; reason: string } {
+  | {
+      ok: false;
+      status: "unavailable" | "denied";
+      code: "unavailable" | "policy_off" | "invalid_policy";
+      reason: string;
+    } {
   if (!tool || !tool.execute || tool.implementationStatus === "not_implemented") {
     return {
       ok: false,
       status: "unavailable",
+      code: "unavailable",
       reason: `الأداة "${toolId}" غير منفّذة أو غير متاحة على الخادم.`,
     };
   }
@@ -779,6 +793,7 @@ function resolveStrictToolPolicy(
     return {
       ok: false,
       status: "denied",
+      code: "policy_off",
       reason: `الأداة "${tool.name}" معطلة وفق صلاحيات الجلسة.`,
     };
   }
@@ -787,6 +802,7 @@ function resolveStrictToolPolicy(
     return {
       ok: false,
       status: "denied",
+      code: "invalid_policy",
       reason: `سياسة الأداة "${tool.name}" غير صالحة (fail-closed).`,
     };
   }
@@ -809,6 +825,7 @@ interface ResumedPostGateResult {
   durationMs: number;
   summary: string;
   error?: string;
+  errorCode?: string;
   toolMessageContent: string;
   executionId?: string;
   source?: string;
@@ -997,13 +1014,96 @@ export async function runAgentLoopStream(options: {
         });
       };
 
+      const emitSkippedAfterFailure = (
+        call: { id: string; name: string; arguments: string },
+      ): { tool_call_id: string; content: string } => {
+        const now = clock.now();
+        const executionId = `ex_${idGenerator().slice(0, 12)}`;
+        const tool = registry[call.name];
+        const source = tool?.source ?? "native";
+        const msg = "تم تخطي العملية بعد فشل أداة كتابة سابقة في نفس الدورة.";
+        const skippedEnv = buildToolResultEnvelope({
+          executionId,
+          toolCallId: call.id,
+          toolId: call.name,
+          source,
+          status: "denied",
+          summary: "تم تخطي العملية بعد فشل كتابة سابقة",
+          error: {
+            code: "skipped_after_failed_write",
+            origin: "policy",
+            retryable: false,
+            message: msg,
+          },
+          startedAt: now,
+          endedAt: now,
+          maxResultBytes: budgets.maxResultBytes,
+          sideEffecting: true,
+          env,
+        });
+        totalResultBytes += skippedEnv.truncation.keptBytes;
+        executionRecords.push({
+          executionId,
+          toolCallId: call.id,
+          toolId: call.name,
+          source,
+          argsHash: "skipped",
+          state: "DENIED",
+          status: skippedEnv.status,
+          startedAt: now,
+          endedAt: now,
+          durationMs: 0,
+          summary: skippedEnv.summary,
+          errorCode: skippedEnv.error?.code,
+        });
+        planSteps.push({
+          title: `تخطي أداة: ${call.name}`,
+          tool: call.name,
+          status: "denied",
+          duration: "0ms",
+          detail: msg,
+        });
+        emit({
+          type: "tool_result",
+          toolCallId: call.id,
+          toolId: call.name,
+          ok: false,
+          durationMs: 0,
+          summary: skippedEnv.summary,
+          error: skippedEnv.error?.message,
+          errorCode: skippedEnv.error?.code,
+          executionId,
+          source,
+          status: "denied",
+          truncation: skippedEnv.truncation,
+        });
+        emit({
+          type: "agent_plan",
+          plan: { status: "running", steps: [...planSteps], pendingApproval: null },
+        });
+        return {
+          tool_call_id: call.id,
+          content: formatToolMessageContent(
+            call.name,
+            projectEnvelopeForModel(skippedEnv) as unknown as ToolResult,
+            tool?.permissionLevel,
+          ),
+        };
+      };
+
       const executeSingleToolCall = async (
         call: { id: string; name: string; arguments: string },
         loopIndex: number,
         pendingToolCalls: { id: string; name: string; arguments: string }[],
         priorToolMessages: { tool_call_id: string; content: string }[],
       ): Promise<
-        | { status: "executed"; toolMessage: { tool_call_id: string; content: string }; budgetExhausted?: boolean }
+        | {
+            status: "executed";
+            ok: boolean;
+            isWriteCall: boolean;
+            toolMessage: { tool_call_id: string; content: string };
+            budgetExhausted?: boolean;
+          }
         | { status: "awaiting_approval" }
       > => {
         const startedAt = clock.now();
@@ -1013,6 +1113,7 @@ export async function runAgentLoopStream(options: {
         const permissionLevel = tool?.permissionLevel;
         let state: ToolExecutionState = "PENDING";
         let argsHash = "unvalidated";
+        let isWriteCall = tool ? tool.readOnly !== true && !tool.isReadOnly : false;
 
         const finishEnvelope = (input: {
           nextState: ToolExecutionState;
@@ -1083,7 +1184,9 @@ export async function runAgentLoopStream(options: {
             ok: envelope.ok,
             durationMs: envelope.timing.durationMs,
             summary: envelope.summary,
-            ...(envelope.error ? { error: envelope.error.message } : {}),
+            ...(envelope.error
+              ? { error: envelope.error.message, errorCode: envelope.error.code }
+              : {}),
             executionId,
             source,
             status: envelope.status,
@@ -1099,6 +1202,8 @@ export async function runAgentLoopStream(options: {
 
           return {
             status: "executed" as const,
+            ok: envelope.ok,
+            isWriteCall,
             toolMessage: {
               tool_call_id: call.id,
               content: formatToolMessageContent(
@@ -1149,7 +1254,7 @@ export async function runAgentLoopStream(options: {
             status: policyCheck.status,
             summary: policyCheck.reason,
             error: {
-              code: policyCheck.status,
+              code: policyCheck.code,
               origin: "policy",
               retryable: false,
               message: policyCheck.reason,
@@ -1189,6 +1294,10 @@ export async function runAgentLoopStream(options: {
           });
         }
 
+        if (safeTool.id === "github" && isGithubWriteAction(rawArgs)) {
+          isWriteCall = true;
+        }
+
         const zodRes = safeTool.inputSchema.safeParse(rawArgs);
         if (!zodRes.success) {
           const attempts = (repairAttemptsByTool.get(safeTool.id) ?? 0) + 1;
@@ -1206,7 +1315,9 @@ export async function runAgentLoopStream(options: {
             status: exhaustedRepairs ? "denied" : "failed",
             summary: errMsg,
             error: {
-              code: exhaustedRepairs ? "repair_limit_exceeded" : "schema_validation_failed",
+              code: exhaustedRepairs
+                ? "repair_limit_exceeded"
+                : (safeTool.validationErrorCode ?? "schema_validation_failed"),
               origin: "validation",
               retryable: false,
               message: errMsg,
@@ -1216,6 +1327,9 @@ export async function runAgentLoopStream(options: {
         }
 
         const validatedArgs = zodRes.data as Record<string, unknown>;
+        const callReadOnly = isToolReadOnly(safeTool, validatedArgs);
+        const callIdempotent = isToolIdempotent(safeTool, validatedArgs);
+        isWriteCall = !callReadOnly;
         argsHash = hashToolArgs(validatedArgs);
         const deniedKey = `${safeTool.id}:${argsHash}`;
         if (deniedCallHashes.has(deniedKey)) {
@@ -1229,23 +1343,62 @@ export async function runAgentLoopStream(options: {
           });
         }
 
-        const safeArgsForEvents = redactValueSecrets(validatedArgs, env) as Record<string, unknown>;
+        // Static pre-approval validation (e.g. token missing, allowlist, protected branch, path, size, secrets):
+        // Never emit approval_required for a call that deterministically fails validation.
+        const preCheckErr = safeTool.preApprovalValidate?.(validatedArgs, { env });
+        if (preCheckErr && !preCheckErr.ok) {
+          const preCode = preCheckErr.errorCode ?? "validation_failed";
+          const policyOriginCodes = new Set([
+            "repo_not_allowed",
+            "write_allowlist_misconfigured",
+            "protected_branch",
+            "sensitive_path",
+          ]);
+          return finishEnvelope({
+            nextState: "FAILED",
+            status: "failed",
+            summary: preCheckErr.summary,
+            error: {
+              code: preCode,
+              origin: policyOriginCodes.has(preCode) ? "policy" : "validation",
+              retryable: false,
+              message: preCheckErr.error ?? preCheckErr.summary,
+            },
+            stepTitle: `رفض تحقق ${safeTool.name}`,
+            sideEffecting: !callReadOnly,
+          });
+        }
 
-        if (policyCheck.policy === "ask") {
+        const safeArgsRaw = safeTool.sanitizeArgsForEvents
+          ? safeTool.sanitizeArgsForEvents(validatedArgs, env)
+          : validatedArgs;
+        const safeArgsForEvents = redactValueSecrets(safeArgsRaw, env) as Record<string, unknown>;
+
+        const effectivePolicy = safeTool.resolveEffectivePolicy
+          ? safeTool.resolveEffectivePolicy(validatedArgs, policyCheck.policy)
+          : policyCheck.policy;
+
+        if (effectivePolicy === "ask") {
           state = transitionExecutionState(state, "AWAITING_APPROVAL");
-          const reason = sanitizeErrorText(
+          const baseReason = sanitizeErrorText(
             `سياسة الأداة "${safeTool.name}" مضبوطة على «يتطلب موافقة» قبل التنفيذ الفعلي على الخادم.`,
             240,
             env,
           );
+          const display = safeTool.buildApprovalDisplay?.(validatedArgs, env, baseReason) ?? null;
+          const reason = display?.reason ?? baseReason;
           const stepIndex = planSteps.length;
-          const safeArgsSummary = sanitizeErrorText(JSON.stringify(safeArgsForEvents), 240, env);
+          const safeArgsSummary = sanitizeErrorText(
+            JSON.stringify(display?.validatedArgs ?? safeArgsForEvents),
+            240,
+            env,
+          );
           planSteps.push({
             title: `بانتظار الموافقة: ${safeTool.name}`,
             tool: safeTool.id,
             status: "awaiting",
             duration: "",
-            detail: safeArgsSummary,
+            detail: display?.command ?? safeArgsSummary,
           });
           const record: ApprovalRecord = approvalStore.create({
             requestId,
@@ -1270,19 +1423,20 @@ export async function runAgentLoopStream(options: {
             },
           });
 
-          const approvalPayload = {
+          const approvalPayload = enforceApprovalPayloadBound({
             tool: safeTool.id,
             reason,
-            command: `${safeTool.id}(${safeArgsSummary})`,
+            command: display?.command ?? `${safeTool.id}(${safeArgsSummary})`,
             approvalId: record.approvalId,
             requestId: record.requestId,
             toolCallId: record.toolCallId,
             argsHash: record.argsHash,
             expiresAt: record.expiresAt,
-            validatedArgs: safeArgsForEvents,
+            validatedArgs: display?.validatedArgs ?? safeArgsForEvents,
+            ...(display?.preview ? { preview: display.preview } : {}),
             // توقيع HMAC يحمل كامل حالة الاستئناف: أي مثيل خادم يقبله دون ذاكرة مشتركة.
             approvalToken: record.approvalToken,
-          };
+          });
 
           emit({
             type: "tool_call",
@@ -1308,7 +1462,7 @@ export async function runAgentLoopStream(options: {
 
         // Run-scoped duplicate read-only suppression & repeated failure circuit breaker
         const dedupKey = `${options.subjectId}:${requestId}:${safeTool.id}:${argsHash}`;
-        if (safeTool.readOnly === true && readOnlyCache.has(dedupKey)) {
+        if (callReadOnly && readOnlyCache.has(dedupKey)) {
           const cachedEnv = readOnlyCache.get(dedupKey)!;
           state = transitionExecutionState(state, "RUNNING");
           emit({
@@ -1376,8 +1530,8 @@ export async function runAgentLoopStream(options: {
           safeTool.timeoutMs > 0
             ? Math.min(safeTool.timeoutMs, budgets.maxToolTimeoutMs)
             : budgets.defaultToolTimeoutMs;
-        const canRetryReadOnly = safeTool.readOnly === true && safeTool.idempotent === true;
-        const sideEffecting = !(safeTool.readOnly === true);
+        const canRetryReadOnly = callReadOnly && callIdempotent;
+        const sideEffecting = !callReadOnly;
 
         const keepAliveTimer = setInterval(() => {
           emitRaw(": keepalive\n\n");
@@ -1455,15 +1609,19 @@ export async function runAgentLoopStream(options: {
               timedOut = wasTimeout;
               execRes = {
                 ok: false,
+                ...(wasTimeout && sideEffecting ? { errorCode: "write_outcome_unknown" } : {}),
                 summary: wasTimeout
                   ? sideEffecting
                     ? "انتهت مهلة أداة ذات أثر جانبي (النتيجة غير مؤكدة)"
                     : "انتهت مهلة تنفيذ الأداة"
                   : "تعذّر تنفيذ الأداة",
                 error: sanitizeErrorText(err instanceof Error ? err.message : String(err), 280, env),
-                retryable: wasTimeout ? canRetryReadOnly : true,
+                retryable: canRetryReadOnly,
               };
             } finally {
+              if (!streamCtl.signal.aborted && timeoutCtl.signal.aborted) {
+                timedOut = true;
+              }
               clearTimeout(timer);
             }
 
@@ -1525,11 +1683,14 @@ export async function runAgentLoopStream(options: {
                 error: {
                   code: aborted
                     ? "cancelled"
-                    : timedOut
-                      ? "timed_out"
-                      : schemaInvalid
-                        ? "invalid_output"
-                        : "execution_failed",
+                    : (execRes.errorCode ??
+                      (timedOut
+                        ? sideEffecting
+                          ? "write_outcome_unknown"
+                          : "timed_out"
+                        : schemaInvalid
+                          ? "invalid_output"
+                          : "execution_failed")),
                   origin: aborted
                     ? "transport"
                     : timedOut
@@ -1550,7 +1711,7 @@ export async function runAgentLoopStream(options: {
         });
         totalResultBytes += envelope.truncation.keptBytes;
 
-        if (execRes.ok && safeTool.readOnly === true && envelope.status !== "invalid_output") {
+        if (execRes.ok && callReadOnly && envelope.status !== "invalid_output") {
           readOnlyCache.set(dedupKey, envelope);
         } else if (!execRes.ok && !aborted) {
           failedCallCounts.set(dedupKey, (failedCallCounts.get(dedupKey) ?? 0) + 1);
@@ -1586,7 +1747,9 @@ export async function runAgentLoopStream(options: {
           ok: envelope.ok,
           durationMs,
           summary: envelope.summary,
-          ...(envelope.error ? { error: envelope.error.message } : {}),
+          ...(envelope.error
+            ? { error: envelope.error.message, errorCode: envelope.error.code }
+            : {}),
           executionId,
           source,
           status: envelope.status,
@@ -1599,6 +1762,8 @@ export async function runAgentLoopStream(options: {
 
         return {
           status: "executed",
+          ok: envelope.ok,
+          isWriteCall,
           toolMessage: {
             tool_call_id: call.id,
             content: formatToolMessageContent(
@@ -1636,6 +1801,7 @@ export async function runAgentLoopStream(options: {
               durationMs: r.durationMs,
               summary: r.summary,
               ...(r.error ? { error: r.error } : {}),
+              ...(r.errorCode ? { errorCode: r.errorCode } : {}),
               ...(r.executionId ? { executionId: r.executionId } : {}),
               ...(r.source ? { source: r.source } : {}),
               ...(r.status ? { status: r.status } : {}),
@@ -1657,6 +1823,7 @@ export async function runAgentLoopStream(options: {
               durationMs: skipped.durationMs,
               summary: skipped.summary,
               ...(skipped.error ? { error: skipped.error } : {}),
+              ...(skipped.errorCode ? { errorCode: skipped.errorCode } : {}),
               ...(skipped.executionId ? { executionId: skipped.executionId } : {}),
               ...(skipped.source ? { source: skipped.source } : {}),
               ...(skipped.status ? { status: skipped.status } : {}),
@@ -1678,8 +1845,13 @@ export async function runAgentLoopStream(options: {
               plan: { status: "running", steps: [...planSteps], pendingApproval: null },
             });
           }
+          let writeFailedInRemaining = false;
           for (let j = 0; j < remaining.length; j += 1) {
             const call = remaining[j]!;
+            if (writeFailedInRemaining) {
+              toolMessages.push(emitSkippedAfterFailure(call));
+              continue;
+            }
             const stepResult = await executeSingleToolCall(
               call,
               startLoop,
@@ -1689,6 +1861,9 @@ export async function runAgentLoopStream(options: {
             if (stepResult.status === "awaiting_approval") {
               closeStream();
               return;
+            }
+            if (!stepResult.ok && stepResult.isWriteCall) {
+              writeFailedInRemaining = true;
             }
             toolMessages.push(stepResult.toolMessage);
           }
@@ -1880,17 +2055,21 @@ export async function runAgentLoopStream(options: {
             for (const c of turn.toolCalls) {
               const t = registry[c.name];
               const pol = resolveStrictToolPolicy(t, options.toolPolicies, c.name);
-              if (!pol.ok || pol.policy !== "auto" || t?.readOnly !== true) return false;
+              if (!pol.ok || pol.policy !== "auto") return false;
               let raw: unknown;
               try {
                 raw = c.arguments ? JSON.parse(c.arguments) : {};
               } catch {
                 return false;
               }
-              const parsed = t.inputSchema.safeParse(raw);
+              const parsed = t!.inputSchema.safeParse(raw);
               if (!parsed.success) return false;
+              const effectivePol = t!.resolveEffectivePolicy
+                ? t!.resolveEffectivePolicy(parsed.data, pol.policy)
+                : pol.policy;
+              if (effectivePol !== "auto" || !isToolReadOnly(t, parsed.data)) return false;
               const hash = hashToolArgs(parsed.data as Record<string, unknown>);
-              const key = `${t.id}:${hash}`;
+              const key = `${t!.id}:${hash}`;
               // Duplicate or previously denied calls stay sequential so dedup/denial handles them deterministically.
               if (batchHashes.has(key) || deniedCallHashes.has(key)) return false;
               batchHashes.add(key);
@@ -1922,8 +2101,13 @@ export async function runAgentLoopStream(options: {
               if (tm) toolMessages.push(tm);
             }
           } else {
+            let writeFailedInTurn = false;
             for (let j = 0; j < turn.toolCalls.length; j += 1) {
               const call = turn.toolCalls[j]!;
+              if (writeFailedInTurn) {
+                toolMessages.push(emitSkippedAfterFailure(call));
+                continue;
+              }
               const res = await executeSingleToolCall(
                 call,
                 loop,
@@ -1935,6 +2119,9 @@ export async function runAgentLoopStream(options: {
                 return;
               }
               if (res.budgetExhausted) budgetExhaustedInTurn = true;
+              if (!res.ok && res.isWriteCall) {
+                writeFailedInTurn = true;
+              }
               toolMessages.push(res.toolMessage);
             }
           }
@@ -2007,6 +2194,57 @@ export async function runAgentLoopStream(options: {
   });
 }
 
+function buildSkippedPostGateResults(input: {
+  calls: readonly { id: string; name: string; arguments: string }[];
+  registry: Record<string, ToolDefinition<any, ToolResult>>;
+  budgets: ReturnType<typeof resolveAgentBudgets>;
+  idGenerator: () => string;
+  now: number;
+  env: NodeJS.ProcessEnv;
+  code: string;
+  summary: string;
+  message: string;
+}): ResumedPostGateResult[] {
+  return input.calls.map((c) => {
+    const skippedEnv = buildToolResultEnvelope({
+      executionId: `ex_${input.idGenerator().slice(0, 12)}`,
+      toolCallId: c.id,
+      toolId: c.name,
+      source: input.registry[c.name]?.source ?? "native",
+      status: "denied",
+      summary: input.summary,
+      error: {
+        code: input.code,
+        origin: "policy",
+        retryable: false,
+        message: input.message,
+      },
+      startedAt: input.now,
+      endedAt: input.now,
+      maxResultBytes: input.budgets.maxResultBytes,
+      env: input.env,
+    });
+    return {
+      toolCallId: c.id,
+      toolId: c.name,
+      ok: false,
+      durationMs: 0,
+      summary: skippedEnv.summary,
+      error: skippedEnv.error?.message,
+      errorCode: skippedEnv.error?.code,
+      executionId: skippedEnv.executionId,
+      source: skippedEnv.source,
+      status: "denied",
+      truncation: skippedEnv.truncation,
+      toolMessageContent: formatToolMessageContent(
+        c.name,
+        projectEnvelopeForModel(skippedEnv) as unknown as ToolResult,
+        input.registry[c.name]?.permissionLevel,
+      ),
+    };
+  });
+}
+
 /**
  * استئناف تنفيذ الوكيل بعد التحقق الصارم من بوابة الموافقة على الخادم (NABD-001 C).
  */
@@ -2021,7 +2259,10 @@ export async function resumeAgentApproval(options: {
   clientSignal: AbortSignal;
   deps?: AgentEngineDeps;
   nowMs?: number;
-}): Promise<{ ok: true; response: Response } | { ok: false; status: number; message: string }> {
+}): Promise<
+  | { ok: true; response: Response }
+  | { ok: false; status: number; message: string; errorCode?: string }
+> {
   const deps = options.deps ?? {};
   const env = deps.env ?? process.env;
   const fetchImpl = deps.fetchImpl ?? fetch;
@@ -2099,42 +2340,16 @@ export async function resumeAgentApproval(options: {
       env,
     });
 
-    const postGateToolResults: ResumedPostGateResult[] = remainingCalls.map((c) => {
-      const skippedEnv = buildToolResultEnvelope({
-        executionId: `ex_${idGenerator().slice(0, 12)}`,
-        toolCallId: c.id,
-        toolId: c.name,
-        source: registry[c.name]?.source ?? "native",
-        status: "denied",
-        summary: "تم تخطي الأداة بعد رفض الأداة السابقة",
-        error: {
-          code: "skipped_after_denial",
-          origin: "policy",
-          retryable: false,
-          message: "تم تخطي الأداة بعد رفض المستخدم للأداة السابقة.",
-        },
-        startedAt: now,
-        endedAt: now,
-        maxResultBytes: budgets.maxResultBytes,
-        env,
-      });
-      return {
-        toolCallId: c.id,
-        toolId: c.name,
-        ok: false,
-        durationMs: 0,
-        summary: skippedEnv.summary,
-        error: skippedEnv.error?.message,
-        executionId: skippedEnv.executionId,
-        source: skippedEnv.source,
-        status: "denied",
-        truncation: skippedEnv.truncation,
-        toolMessageContent: formatToolMessageContent(
-          c.name,
-          projectEnvelopeForModel(skippedEnv) as unknown as ToolResult,
-          registry[c.name]?.permissionLevel,
-        ),
-      };
+    const postGateToolResults = buildSkippedPostGateResults({
+      calls: remainingCalls,
+      registry,
+      budgets,
+      idGenerator,
+      now,
+      env,
+      code: "skipped_after_denial",
+      summary: "تم تخطي الأداة بعد رفض الأداة السابقة",
+      message: "تم تخطي الأداة بعد رفض المستخدم للأداة السابقة.",
     });
 
     const res = await runAgentLoopStream({
@@ -2162,6 +2377,7 @@ export async function resumeAgentApproval(options: {
               durationMs: 0,
               summary: "رُفضت الموافقة بأمان",
               error: "رفض المستخدم التنفيذ",
+              errorCode: deniedEnv.error?.code,
               executionId: deniedEnv.executionId,
               source: deniedEnv.source,
               status: "denied",
@@ -2187,11 +2403,15 @@ export async function resumeAgentApproval(options: {
 
   // decision === "approve": أعد التحقق من السياسة والمخطط (I2 & I4) ثم نفّذ بالمعاملات المصدّقة فقط!
   const tool = registry[record.toolId];
-  const policyCheck = resolveStrictToolPolicy(tool, cont.toolPolicies, record.toolId);
+  const effectivePolicies: Record<string, Policy> = deps.toolPolicies
+    ? { ...cont.toolPolicies, ...deps.toolPolicies }
+    : cont.toolPolicies;
+  const policyCheck = resolveStrictToolPolicy(tool, effectivePolicies, record.toolId);
   if (!policyCheck.ok || !tool || !tool.execute) {
     return {
       ok: false,
       status: 409,
+      errorCode: policyCheck.ok ? "unavailable" : policyCheck.code,
       message: policyCheck.ok
         ? `الأداة "${record.toolId}" لم تعد متاحة للتنفيذ على الخادم.`
         : policyCheck.reason,
@@ -2203,6 +2423,7 @@ export async function resumeAgentApproval(options: {
     return {
       ok: false,
       status: 400,
+      errorCode: tool.validationErrorCode ?? "schema_validation_failed",
       message: `فشل إعادة التحقق من معاملات الأداة عند الموافقة (${record.toolId}).`,
     };
   }
@@ -2211,7 +2432,37 @@ export async function resumeAgentApproval(options: {
     return {
       ok: false,
       status: 409,
+      errorCode: "args_hash_mismatch",
       message: "تم رصد تغيّر غير مصرح به في معاملات الأداة بعد الموافقة.",
+    };
+  }
+
+  // Re-derive policy & static security checks on resume (never trust stored flags).
+  const derivedPolicy = tool.resolveEffectivePolicy
+    ? tool.resolveEffectivePolicy(validatedArgs, policyCheck.policy)
+    : policyCheck.policy;
+  if (derivedPolicy !== "auto" && derivedPolicy !== "ask") {
+    return {
+      ok: false,
+      status: 409,
+      errorCode: "invalid_policy",
+      message: "سياسة الأداة غير صالحة عند الاستئناف.",
+    };
+  }
+  const preCheckErr = tool.preApprovalValidate?.(validatedArgs, { env });
+  if (preCheckErr && !preCheckErr.ok) {
+    const code = preCheckErr.errorCode ?? "validation_failed";
+    const status =
+      code === "repo_not_allowed" || code === "write_allowlist_misconfigured"
+        ? 403
+        : code === "github_token_missing"
+          ? 409
+          : 400;
+    return {
+      ok: false,
+      status,
+      errorCode: code,
+      message: `[${code}] ${preCheckErr.error ?? preCheckErr.summary}`,
     };
   }
 
@@ -2224,7 +2475,8 @@ export async function resumeAgentApproval(options: {
   const timeoutCtl = new AbortController();
   const timer = setTimeout(() => timeoutCtl.abort(new Error("tool_timeout")), effectiveTimeoutMs);
   const toolSignal = AbortSignal.any([options.clientSignal, timeoutCtl.signal]);
-  const sideEffecting = !(tool.readOnly === true);
+  const callReadOnly = isToolReadOnly(tool, validatedArgs);
+  const sideEffecting = !callReadOnly;
 
   let execRes: ToolResult;
   let timedOut = false;
@@ -2256,6 +2508,7 @@ export async function resumeAgentApproval(options: {
     timedOut = !options.clientSignal.aborted && timeoutCtl.signal.aborted;
     execRes = {
       ok: false,
+      ...(timedOut && sideEffecting ? { errorCode: "write_outcome_unknown" } : {}),
       summary: options.clientSignal.aborted
         ? "أُلغي التنفيذ"
         : timedOut
@@ -2266,6 +2519,9 @@ export async function resumeAgentApproval(options: {
       error: sanitizeErrorText(err instanceof Error ? err.message : String(err), 280, env),
     };
   } finally {
+    if (!options.clientSignal.aborted && timeoutCtl.signal.aborted) {
+      timedOut = true;
+    }
     clearTimeout(timer);
   }
 
@@ -2289,7 +2545,15 @@ export async function resumeAgentApproval(options: {
     ...(!execRes.ok
       ? {
           error: {
-            code: timedOut ? "timed_out" : schemaInvalid ? "invalid_output" : "execution_failed",
+            code:
+              execRes.errorCode ??
+              (timedOut
+                ? sideEffecting
+                  ? "write_outcome_unknown"
+                  : "timed_out"
+                : schemaInvalid
+                  ? "invalid_output"
+                  : "execution_failed"),
             origin: timedOut ? "timeout" : schemaInvalid ? "validation" : "tool",
             retryable: false,
             message: execRes.error ?? execRes.summary,
@@ -2312,12 +2576,27 @@ export async function resumeAgentApproval(options: {
     };
   }
 
+  const abortRemainingAfterFailedWrite = sideEffecting && !envelope.ok && remainingCalls.length > 0;
+  const postGateSkipped = abortRemainingAfterFailedWrite
+    ? buildSkippedPostGateResults({
+        calls: remainingCalls,
+        registry,
+        budgets,
+        idGenerator,
+        now: endedAt,
+        env,
+        code: "skipped_after_failed_write",
+        summary: "تم تخطي الأداة بعد فشل أداة كتابة سابقة",
+        message: "تم تخطي العملية بعد فشل عملية كتابة سابقة في نفس الدورة.",
+      })
+    : undefined;
+
   const res = await runAgentLoopStream({
     requestId: record.requestId,
     subjectId: record.subjectId,
     requestedModelId: cont.requestedModelId,
     temperature: cont.temperature,
-    toolPolicies: cont.toolPolicies,
+    toolPolicies: effectivePolicies,
     attachments: cont.attachments,
     initialMessages: cont.upstreamMessages,
     clientSignal: options.clientSignal,
@@ -2326,7 +2605,7 @@ export async function resumeAgentApproval(options: {
       loopIndex: cont.loopIndex,
       planSteps,
       messages: cont.upstreamMessages.map((m) => ({ ...m })),
-      remainingToolCalls: remainingCalls,
+      remainingToolCalls: abortRemainingAfterFailedWrite ? [] : remainingCalls,
       priorToolMessages: cont.priorToolMessages,
       deniedCallHashes: deniedHashes,
       executedFirstCallResult: firstCall
@@ -2336,7 +2615,9 @@ export async function resumeAgentApproval(options: {
             ok: envelope.ok,
             durationMs,
             summary: envelope.summary,
-            ...(envelope.error ? { error: envelope.error.message } : {}),
+            ...(envelope.error
+              ? { error: envelope.error.message, errorCode: envelope.error.code }
+              : {}),
             executionId: envelope.executionId,
             source: envelope.source,
             status: envelope.status,
@@ -2348,6 +2629,7 @@ export async function resumeAgentApproval(options: {
             ),
           }
         : undefined,
+      ...(postGateSkipped ? { postGateToolResults: postGateSkipped } : {}),
       approvalResolutionEvent: {
         approvalId: record.approvalId,
         toolCallId: record.toolCallId,
