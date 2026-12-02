@@ -47,6 +47,8 @@ import {
   ToolResultSchema,
   createToolRegistry,
   getPublicToolCatalog,
+  isToolIdempotent,
+  isToolReadOnly,
   mergeMcpToolsIntoRegistry,
   toOpenAiToolSpecs,
   type ToolDefinition,
@@ -341,10 +343,37 @@ describe("Pipeline Contracts: State Machine, Envelope & Context Budgets", () => 
   });
 
   it("exposes bounded native tool definitions under baseline payload bytes and enables parallel flag only when explicitly configured", () => {
-    const specs = toOpenAiToolSpecs({}, createToolRegistry());
+    const registry = createToolRegistry();
+    const specs = toOpenAiToolSpecs({}, registry);
     const bytes = Buffer.byteLength(JSON.stringify(specs), "utf8");
     assert.equal(specs.length, 3);
-    assert.ok(bytes <= 1592, `expected <= 1592 bytes, got ${bytes}`);
+    // Baseline before GitHub write actions was 1338 bytes; growth stays strictly within +1.5 KiB (<= 2874).
+    assert.ok(bytes <= 2700, `expected <= 2700 bytes, got ${bytes}`);
+    assert.equal(
+      isToolReadOnly(registry.github, { action: "repo_info", owner: "o", repo: "r" }),
+      true,
+    );
+    assert.equal(
+      isToolReadOnly(registry.github, {
+        action: "create_branch",
+        owner: "o",
+        repo: "r",
+        branch: "feat/x",
+      }),
+      false,
+    );
+    assert.equal(
+      isToolIdempotent(registry.github, {
+        action: "upsert_file",
+        owner: "o",
+        repo: "r",
+        branch: "feat/x",
+        path: "a.txt",
+        content: "hi",
+        message: "m",
+      }),
+      false,
+    );
 
     const catalog = getPublicToolCatalog();
     assert.ok(catalog.some((t) => t.id === "files" && t.readOnly === true && t.source === "native"));

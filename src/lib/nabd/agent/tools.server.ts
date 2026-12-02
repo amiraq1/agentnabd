@@ -14,6 +14,27 @@ import {
   type SanitizedMcpToolDescriptor,
 } from "./mcp-client.server.ts";
 import {
+  GITHUB_ACCEPT_HEADER,
+  GITHUB_API_BASE_URL,
+  GITHUB_API_VERSION,
+  GITHUB_USER_AGENT,
+  GitHubInputSchema,
+  buildGithubApprovalDisplay,
+  checkGithubWriteAllowlistForRepo,
+  classifyGithubApiFailure,
+  encodeGithubPathSegments,
+  isGithubWriteAction,
+  isProtectedBranchName,
+  isValidGithubRepo,
+  isValidGithubWriteOwner,
+  protectedBranchError,
+  sanitizeGithubArgsForEvents,
+  validateGithubBranchName,
+  validateGithubWritePreExecution,
+  type GitHubInput,
+  type GitHubWriteInput,
+} from "./github-write.server.ts";
+import {
   isBlockedIpAddress,
   validateSafeHttpsUrlSyntax,
   validateSafePublicHttpsUrl,
@@ -55,6 +76,7 @@ export const ToolResultSchema = z.object({
   summary: z.string(),
   data: z.unknown().optional(),
   error: z.string().optional(),
+  errorCode: z.string().optional(),
   statusHint: z.enum(["empty", "partial"]).optional(),
   retryable: z.boolean().optional(),
   retryAfterMs: z.number().optional(),
@@ -79,10 +101,55 @@ export interface ToolDefinition<TInput = Record<string, unknown>, TResult = Tool
   /** Local idempotency metadata governing safe read-only retries. */
   idempotent?: boolean;
   sideEffects?: "none" | "network_read" | "external_write";
+  /** Optional per-call readOnly override for mixed read/write tools. */
+  isReadOnly?: (args: TInput) => boolean;
+  /** Optional per-call idempotency override for mixed read/write tools. */
+  isIdempotent?: (args: TInput) => boolean;
+  /** Optional per-call effective policy override (never lowers "off" or invalid policy). */
+  resolveEffectivePolicy?: (args: TInput, configuredPolicy: "auto" | "ask") => "auto" | "ask";
+  /** Optional static validation executed after schema parse and before emitting approval_required. */
+  preApprovalValidate?: (args: TInput, ctx: { env: NodeJS.ProcessEnv }) => ToolResult | null;
+  /** Optional sanitized projection of args for tool_call / plan events. */
+  sanitizeArgsForEvents?: (args: TInput, env: NodeJS.ProcessEnv) => Record<string, unknown>;
+  /** Optional bounded approval display/preview builder. */
+  buildApprovalDisplay?: (
+    args: TInput,
+    env: NodeJS.ProcessEnv,
+    baseReason: string,
+  ) => {
+    command: string;
+    reason: string;
+    validatedArgs: Record<string, unknown>;
+    preview: Record<string, unknown>;
+  } | null;
+  /** Optional machine-readable error code for schema validation failures. */
+  validationErrorCode?: string;
   inputSchema: z.ZodType<TInput>;
   resultSchema: z.ZodType<TResult>;
   openAiParameters: Record<string, unknown>;
   execute: ((args: TInput, ctx: ToolExecutionContext) => Promise<TResult>) | null;
+}
+
+export function isToolReadOnly<TInput>(
+  tool: ToolDefinition<TInput, any> | undefined,
+  args?: TInput,
+): boolean {
+  if (!tool) return false;
+  if (tool.isReadOnly && args !== undefined) {
+    return Boolean(tool.isReadOnly(args));
+  }
+  return tool.readOnly === true;
+}
+
+export function isToolIdempotent<TInput>(
+  tool: ToolDefinition<TInput, any> | undefined,
+  args?: TInput,
+): boolean {
+  if (!tool) return false;
+  if (tool.isIdempotent && args !== undefined) {
+    return Boolean(tool.isIdempotent(args));
+  }
+  return tool.idempotent === true;
 }
 
 // ─── Pinned HTTPS Transport (DNS Rebinding / TOCTOU Protection) ─────────────
@@ -318,7 +385,7 @@ function stripSensitiveHeaders(headers: Record<string, string>): Record<string, 
 
 type ExternalRedirectResult =
   | { ok: true; response: Response }
-  | { ok: false; reason: string; status?: number };
+  | { ok: false; reason: string; status?: number; redirectRefused?: boolean };
 
 /**
  * تنفيذ طلب HTTPS خارجي مع متابعة محدودة لإعادة التوجيه: يُعاد فحص كل `Location`
@@ -326,7 +393,7 @@ type ExternalRedirectResult =
  */
 async function fetchExternalWithSafeRedirects(options: {
   url: string;
-  method: "GET" | "POST";
+  method: "GET" | "POST" | "PUT";
   headers: Record<string, string>;
   body?: string;
   ctx: Pick<ToolExecutionContext, "fetchImpl" | "dnsLookup" | "signal">;
@@ -345,14 +412,14 @@ async function fetchExternalWithSafeRedirects(options: {
   for (let hop = 0; hop <= options.maxRedirects; hop += 1) {
     const syntax = validateSafeHttpsUrlSyntax(currentUrl.href);
     if (!syntax.ok) {
-      return { ok: false, reason: syntax.reason };
+      return { ok: false, reason: syntax.reason, ...(hop > 0 ? { redirectRefused: true } : {}) };
     }
 
     let hopFetch = options.ctx.fetchImpl;
     if (options.ctx.fetchImpl === fetch || options.ctx.dnsLookup !== undefined) {
       const pubCheck = await validateSafePublicHttpsUrl(currentUrl.href, options.ctx.dnsLookup);
       if (!pubCheck.ok) {
-        return { ok: false, reason: pubCheck.reason };
+        return { ok: false, reason: pubCheck.reason, ...(hop > 0 ? { redirectRefused: true } : {}) };
       }
       if (options.ctx.fetchImpl === fetch) {
         hopFetch = createPinnedFetch(pubCheck.url, pubCheck.addresses);
@@ -379,6 +446,7 @@ async function fetchExternalWithSafeRedirects(options: {
       return {
         ok: false,
         status: res.status,
+        redirectRefused: true,
         reason: `تجاوزت إعادة التوجيه الحد الأقصى (${options.maxRedirects}) عند HTTP ${res.status}`,
       };
     }
@@ -387,7 +455,8 @@ async function fetchExternalWithSafeRedirects(options: {
       return {
         ok: false,
         status: res.status,
-        reason: `رُفضت إعادة التوجيه (HTTP ${res.status}) لأن طلب POST يتطلب 307 أو 308`,
+        redirectRefused: true,
+        reason: `رُفضت إعادة التوجيه (HTTP ${res.status}) لأن طلب ${options.method} يتطلب 307 أو 308`,
       };
     }
 
@@ -396,6 +465,7 @@ async function fetchExternalWithSafeRedirects(options: {
       return {
         ok: false,
         status: res.status,
+        redirectRefused: true,
         reason: `استجابة إعادة التوجيه (HTTP ${res.status}) تفتقر إلى ترويسة Location`,
       };
     }
@@ -407,6 +477,7 @@ async function fetchExternalWithSafeRedirects(options: {
       return {
         ok: false,
         status: res.status,
+        redirectRefused: true,
         reason: `عنوان إعادة التوجيه غير صالح (HTTP ${res.status})`,
       };
     }
@@ -416,6 +487,7 @@ async function fetchExternalWithSafeRedirects(options: {
       return {
         ok: false,
         status: res.status,
+        redirectRefused: true,
         reason: `رُفضت إعادة التوجيه حمايةً من SSRF (HTTP ${res.status}): ${nextSyntax.reason}`,
       };
     }
@@ -425,6 +497,7 @@ async function fetchExternalWithSafeRedirects(options: {
       return {
         ok: false,
         status: res.status,
+        redirectRefused: true,
         reason: `رُفضت إعادة التوجيه إلى نطاق مختلف (${nextUrl.origin}) حمايةً لبيانات الاعتماد (HTTP ${res.status})`,
       };
     }
@@ -541,13 +614,6 @@ const WebInputSchema = z.object({
   action: z.enum(["fetch_url", "search"]),
   url: z.string().trim().max(500).optional(),
   query: z.string().trim().min(1).max(300).optional(),
-});
-
-const GitHubInputSchema = z.object({
-  action: z.enum(["repo_info", "list_issues", "read_file"]),
-  owner: z.string().regex(/^[a-zA-Z0-9._-]{1,60}$/, "اسم مالك المستودع غير صالح"),
-  repo: z.string().regex(/^[a-zA-Z0-9._-]{1,100}$/, "اسم المستودع غير صالح"),
-  path: z.string().trim().min(1).max(240).optional(),
 });
 
 const NoopUnavailableSchema = z.object({
@@ -724,6 +790,450 @@ async function searchViaParallelMcp(
       summary: `أُرجعت ${mapped.length} نتائج بحث (Parallel)`,
       data: mapped,
       ...(mapped.length === 0 ? { statusHint: "empty" as const } : {}),
+    },
+  };
+}
+
+function isClientCancelSignal(signal: AbortSignal): boolean {
+  if (!signal.aborted) return false;
+  const reason = (signal as { reason?: unknown }).reason;
+  if (reason instanceof Error && reason.message === "tool_timeout") return false;
+  if (reason instanceof DOMException && reason.name === "TimeoutError") return false;
+  return true;
+}
+
+async function executeGithubWriteAction(
+  args: GitHubWriteInput,
+  ctx: ToolExecutionContext,
+): Promise<ToolResult> {
+  if (ctx.signal.aborted) {
+    if (isClientCancelSignal(ctx.signal)) {
+      throw new DOMException("Aborted", "AbortError");
+    }
+    return {
+      ok: false,
+      errorCode: "write_outcome_unknown",
+      summary: "انتهت مهلة تنفيذ عملية GitHub قبل بدئها (النتيجة غير مؤكدة)",
+      error: "Timed out before GitHub write execution",
+      retryable: false,
+    };
+  }
+
+  const staticErr = validateGithubWritePreExecution(args, ctx.env);
+  if (staticErr) return staticErr;
+
+  const ghToken = ctx.env.GITHUB_TOKEN!.trim();
+  const ghRequest = async (req: {
+    url: string;
+    method: "GET" | "POST" | "PUT";
+    body?: unknown;
+    isWriteRequest: boolean;
+  }): Promise<{ ok: true; response: Response } | { ok: false; result: ToolResult }> => {
+    const headers: Record<string, string> = {
+      accept: GITHUB_ACCEPT_HEADER,
+      "user-agent": GITHUB_USER_AGENT,
+      "x-github-api-version": GITHUB_API_VERSION,
+      authorization: `Bearer ${ghToken}`,
+      ...(req.body !== undefined ? { "content-type": "application/json" } : {}),
+    };
+    let outcome: ExternalRedirectResult;
+    try {
+      outcome = await fetchExternalWithSafeRedirects({
+        url: req.url,
+        method: req.method,
+        headers,
+        body: req.body !== undefined ? JSON.stringify(req.body) : undefined,
+        ctx,
+        maxRedirects: 2,
+        sameOriginOnly: true,
+        postMethodPreservingOnly: req.isWriteRequest,
+      });
+    } catch (err) {
+      if (isClientCancelSignal(ctx.signal)) throw err;
+      return {
+        ok: false,
+        result: {
+          ok: false,
+          errorCode: "write_outcome_unknown",
+          summary: "انقطع الاتصال أو انتهت المهلة أثناء الكتابة على GitHub (النتيجة غير مؤكدة)",
+          error: sanitizeErrorText(err instanceof Error ? err.message : String(err), 500, ctx.env),
+          retryable: false,
+        },
+      };
+    }
+    if (!outcome.ok) {
+      if (outcome.redirectRefused) {
+        return {
+          ok: false,
+          result: {
+            ok: false,
+            errorCode: "redirect_refused",
+            summary: "رُفضت إعادة التوجيه في GitHub API",
+            error: sanitizeErrorText(outcome.reason, 500, ctx.env),
+            retryable: false,
+          },
+        };
+      }
+      return {
+        ok: false,
+        result: {
+          ok: false,
+          errorCode: "write_outcome_unknown",
+          summary: "فشل الاتصال الآمن بـ GitHub API (النتيجة غير مؤكدة)",
+          error: sanitizeErrorText(outcome.reason, 500, ctx.env),
+          retryable: false,
+        },
+      };
+    }
+    return { ok: true, response: outcome.response };
+  };
+
+  // Shared preflight: runs ONLY after approval and again on resume.
+  const preflightUrl = `${GITHUB_API_BASE_URL}/repos/${encodeURIComponent(args.owner)}/${encodeURIComponent(args.repo)}`;
+  const preflightResOut = await ghRequest({
+    url: preflightUrl,
+    method: "GET",
+    isWriteRequest: false,
+  });
+  if (!preflightResOut.ok) return preflightResOut.result;
+  const preflightRes = preflightResOut.response;
+  if (!preflightRes.ok) {
+    const rawErr = await readResponseTextBounded(preflightRes, 2048, ctx.signal);
+    return classifyGithubApiFailure({
+      action: args.action,
+      hasSha: args.action === "upsert_file" && args.sha !== undefined,
+      status: preflightRes.status,
+      headers: preflightRes.headers,
+      rawBodyText: rawErr,
+      env: ctx.env,
+    });
+  }
+
+  let repoObj: { full_name?: unknown; default_branch?: unknown } | null = null;
+  try {
+    const repoText = await readResponseTextBounded(preflightRes, 64 * 1024, ctx.signal);
+    const parsed = JSON.parse(repoText) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      repoObj = parsed as { full_name?: unknown; default_branch?: unknown };
+    }
+  } catch (err) {
+    if (isClientCancelSignal(ctx.signal)) throw err;
+    return {
+      ok: false,
+      errorCode: "write_outcome_unknown",
+      summary: "تعذّرت قراءة استجابة الفحص المسبق للمستودع",
+      error: "Invalid JSON from GitHub repository preflight",
+      retryable: false,
+    };
+  }
+
+  const fullName = typeof repoObj?.full_name === "string" ? repoObj.full_name : "";
+  const expectedFullName = `${args.owner}/${args.repo}`;
+  if (!fullName || fullName.toLowerCase() !== expectedFullName.toLowerCase()) {
+    return {
+      ok: false,
+      errorCode: "repo_moved",
+      summary: "تغيّر اسم المستودع أو نُقل (repo_moved)",
+      error: sanitizeErrorText(
+        `المستودع المُعاد من GitHub (${fullName || "unknown"}) لا يطابق المستودع المُعتمد (${expectedFullName}).`,
+        500,
+        ctx.env,
+      ),
+      retryable: false,
+    };
+  }
+
+  const fullParts = fullName.split("/");
+  const canonOwner = fullParts[0] ?? "";
+  const canonRepo = fullParts[1] ?? "";
+  if (fullParts.length !== 2 || !isValidGithubWriteOwner(canonOwner) || !isValidGithubRepo(canonRepo)) {
+    return {
+      ok: false,
+      errorCode: "repo_moved",
+      summary: "الاسم القانوني للمستودع غير صالح",
+      error: "Canonical repository full_name failed validation",
+      retryable: false,
+    };
+  }
+
+  const canonicalAllowErr = checkGithubWriteAllowlistForRepo(canonOwner, canonRepo, ctx.env);
+  if (canonicalAllowErr) return canonicalAllowErr;
+
+  const rawDefaultBranch =
+    typeof repoObj?.default_branch === "string" ? repoObj.default_branch : "";
+  const defaultBranchCheck = validateGithubBranchName(rawDefaultBranch);
+  if (!defaultBranchCheck.ok) {
+    return {
+      ok: false,
+      errorCode: "validation_failed",
+      summary: "الفرع الافتراضي للمستودع غير صالح",
+      error: `Invalid default_branch returned by GitHub: ${defaultBranchCheck.reason}`,
+      retryable: false,
+    };
+  }
+  const defaultBranch = defaultBranchCheck.value;
+  const canonicalFullName = `${canonOwner}/${canonRepo}`;
+  const canonicalRepoBase = `${GITHUB_API_BASE_URL}/repos/${encodeURIComponent(canonOwner)}/${encodeURIComponent(canonRepo)}`;
+
+  if (args.action === "create_branch" || args.action === "upsert_file") {
+    if (isProtectedBranchName(args.branch, defaultBranch)) {
+      return protectedBranchError(args.branch, ctx.env);
+    }
+  } else if (args.action === "create_pull_request") {
+    if (isProtectedBranchName(args.head, defaultBranch)) {
+      return protectedBranchError(args.head, ctx.env);
+    }
+  }
+
+  if (args.action === "create_branch") {
+    const fromBranch = args.fromBranch ?? defaultBranch;
+    const refResOut = await ghRequest({
+      url: `${canonicalRepoBase}/git/ref/heads/${encodeGithubPathSegments(fromBranch)}`,
+      method: "GET",
+      isWriteRequest: false,
+    });
+    if (!refResOut.ok) return refResOut.result;
+    const refRes = refResOut.response;
+    if (!refRes.ok) {
+      const rawErr = await readResponseTextBounded(refRes, 2048, ctx.signal);
+      return classifyGithubApiFailure({
+        action: "create_branch",
+        status: refRes.status,
+        headers: refRes.headers,
+        rawBodyText: rawErr,
+        env: ctx.env,
+      });
+    }
+
+    let sourceSha = "";
+    try {
+      const refText = await readResponseTextBounded(refRes, 64 * 1024, ctx.signal);
+      const refJson = JSON.parse(refText) as { ref?: unknown; object?: { sha?: unknown } } | unknown[];
+      if (
+        !Array.isArray(refJson) &&
+        refJson &&
+        typeof refJson === "object" &&
+        refJson.ref === `refs/heads/${fromBranch}` &&
+        typeof refJson.object?.sha === "string" &&
+        /^[A-Za-z0-9_-]{4,128}$/.test(refJson.object.sha)
+      ) {
+        sourceSha = refJson.object.sha;
+      }
+    } catch (err) {
+      if (isClientCancelSignal(ctx.signal)) throw err;
+      return {
+        ok: false,
+        errorCode: "write_outcome_unknown",
+        summary: "تعذّرت قراءة مرجع الفرع المصدر من GitHub",
+        error: "Invalid JSON when reading source branch ref",
+        retryable: false,
+      };
+    }
+
+    if (!sourceSha) {
+      return {
+        ok: false,
+        errorCode: "not_found_or_no_access",
+        summary: `الفرع المصدر "${fromBranch}" غير موجود`,
+        error: `Could not resolve exact ref refs/heads/${fromBranch}`,
+        retryable: false,
+      };
+    }
+
+    const createResOut = await ghRequest({
+      url: `${canonicalRepoBase}/git/refs`,
+      method: "POST",
+      body: { ref: `refs/heads/${args.branch}`, sha: sourceSha },
+      isWriteRequest: true,
+    });
+    if (!createResOut.ok) return createResOut.result;
+    const createRes = createResOut.response;
+    if (!createRes.ok) {
+      const rawErr = await readResponseTextBounded(createRes, 2048, ctx.signal);
+      return classifyGithubApiFailure({
+        action: "create_branch",
+        status: createRes.status,
+        headers: createRes.headers,
+        rawBodyText: rawErr,
+        env: ctx.env,
+      });
+    }
+
+    let createdSha = sourceSha;
+    try {
+      const createdText = await readResponseTextBounded(createRes, 64 * 1024, ctx.signal);
+      const createdJson = JSON.parse(createdText) as { object?: { sha?: unknown } };
+      if (typeof createdJson?.object?.sha === "string" && createdJson.object.sha) {
+        createdSha = createdJson.object.sha;
+      }
+    } catch (err) {
+      if (isClientCancelSignal(ctx.signal)) throw err;
+      return {
+        ok: false,
+        errorCode: "write_outcome_unknown",
+        summary: "استجابة غير صالحة بعد طلب إنشاء الفرع (النتيجة غير مؤكدة)",
+        error: "Invalid JSON from GitHub after create_branch",
+        retryable: false,
+      };
+    }
+
+    return {
+      ok: true,
+      summary: `تم إنشاء الفرع ${args.branch} من ${fromBranch} في ${canonicalFullName}`,
+      data: {
+        ok: true,
+        repo: canonicalFullName,
+        branch: args.branch,
+        fromBranch,
+        sha: createdSha,
+      },
+    };
+  }
+
+  if (args.action === "upsert_file") {
+    const putBody: Record<string, unknown> = {
+      message: args.message,
+      content: Buffer.from(args.content, "utf8").toString("base64"),
+      branch: args.branch,
+      ...(args.sha !== undefined ? { sha: args.sha } : {}),
+    };
+    const putResOut = await ghRequest({
+      url: `${canonicalRepoBase}/contents/${encodeGithubPathSegments(args.path)}`,
+      method: "PUT",
+      body: putBody,
+      isWriteRequest: true,
+    });
+    if (!putResOut.ok) return putResOut.result;
+    const putRes = putResOut.response;
+    if (!putRes.ok) {
+      const rawErr = await readResponseTextBounded(putRes, 2048, ctx.signal);
+      return classifyGithubApiFailure({
+        action: "upsert_file",
+        hasSha: args.sha !== undefined,
+        status: putRes.status,
+        headers: putRes.headers,
+        rawBodyText: rawErr,
+        env: ctx.env,
+      });
+    }
+
+    let commitSha = "";
+    let commitUrl = "";
+    let contentSha = "";
+    try {
+      const putText = await readResponseTextBounded(putRes, 64 * 1024, ctx.signal);
+      const putJson = JSON.parse(putText) as {
+        commit?: { sha?: unknown; html_url?: unknown };
+        content?: { sha?: unknown };
+      };
+      if (typeof putJson?.commit?.sha === "string") commitSha = putJson.commit.sha;
+      if (typeof putJson?.commit?.html_url === "string") {
+        commitUrl = sanitizeErrorText(putJson.commit.html_url, 400, ctx.env);
+      }
+      if (typeof putJson?.content?.sha === "string") contentSha = putJson.content.sha;
+    } catch (err) {
+      if (isClientCancelSignal(ctx.signal)) throw err;
+      return {
+        ok: false,
+        errorCode: "write_outcome_unknown",
+        summary: "استجابة غير صالحة بعد رفع الملف إلى GitHub (النتيجة غير مؤكدة)",
+        error: "Invalid JSON from GitHub after upsert_file",
+        retryable: false,
+      };
+    }
+
+    const created = putRes.status === 201;
+    return {
+      ok: true,
+      summary: `تم ${created ? "إنشاء" : "تحديث"} الملف ${args.path} على الفرع ${args.branch} في ${canonicalFullName}`,
+      data: {
+        ok: true,
+        repo: canonicalFullName,
+        branch: args.branch,
+        path: args.path,
+        created,
+        commitSha,
+        commitUrl,
+        contentSha,
+      },
+    };
+  }
+
+  // create_pull_request
+  const resolvedBase = args.base ?? defaultBranch;
+  if (args.head === resolvedBase) {
+    return {
+      ok: false,
+      errorCode: "invalid_args",
+      summary: "يجب أن يختلف الفرع head عن base",
+      error: `لا يمكن فتح طلب سحب عندما يتطابق head (${args.head}) مع base (${resolvedBase}).`,
+      retryable: false,
+    };
+  }
+
+  const prResOut = await ghRequest({
+    url: `${canonicalRepoBase}/pulls`,
+    method: "POST",
+    body: {
+      title: args.title,
+      head: args.head,
+      base: resolvedBase,
+      ...(args.body !== undefined ? { body: args.body } : {}),
+      draft: args.draft,
+    },
+    isWriteRequest: true,
+  });
+  if (!prResOut.ok) return prResOut.result;
+  const prRes = prResOut.response;
+  if (!prRes.ok) {
+    const rawErr = await readResponseTextBounded(prRes, 2048, ctx.signal);
+    return classifyGithubApiFailure({
+      action: "create_pull_request",
+      status: prRes.status,
+      headers: prRes.headers,
+      rawBodyText: rawErr,
+      env: ctx.env,
+    });
+  }
+
+  let number = 0;
+  let url = "";
+  let state = "open";
+  let draft = args.draft;
+  try {
+    const prText = await readResponseTextBounded(prRes, 64 * 1024, ctx.signal);
+    const prJson = JSON.parse(prText) as {
+      number?: unknown;
+      html_url?: unknown;
+      state?: unknown;
+      draft?: unknown;
+    };
+    if (typeof prJson?.number === "number") number = prJson.number;
+    if (typeof prJson?.html_url === "string") url = sanitizeErrorText(prJson.html_url, 400, ctx.env);
+    if (typeof prJson?.state === "string") state = prJson.state;
+    if (typeof prJson?.draft === "boolean") draft = prJson.draft;
+  } catch (err) {
+    if (isClientCancelSignal(ctx.signal)) throw err;
+    return {
+      ok: false,
+      errorCode: "write_outcome_unknown",
+      summary: "استجابة غير صالحة بعد فتح طلب السحب (النتيجة غير مؤكدة)",
+      error: "Invalid JSON from GitHub after create_pull_request",
+      retryable: false,
+    };
+  }
+
+  return {
+    ok: true,
+    summary: `تم فتح طلب السحب #${number} في ${canonicalFullName} (${args.head} -> ${resolvedBase})`,
+    data: {
+      ok: true,
+      number,
+      url,
+      state,
+      draft,
+      head: args.head,
+      base: resolvedBase,
     },
   };
 }
@@ -1036,34 +1546,99 @@ export function createToolRegistry(): Record<string, ToolDefinition<any, ToolRes
       id: "github",
       name: "تكامل GitHub",
       description:
-        "قراءة مستودع GitHub أو مشكلاته أو ملف عام. يتطلب action و owner و repo.",
+        "GitHub read (repo_info,list_issues,read_file) & write (create_branch,upsert_file,create_pull_request). Writes need user approval; work on a feature branch, then open a PR; never put secrets in content.",
       implementationStatus: "partially_implemented",
-      availabilityNote: "متاحة جزئياً: قراءة عامة فقط عبر GitHub API (بدون تعديل أو دمج)",
+      availabilityNote:
+        "متاحة جزئياً: قراءة، وإنشاء فرع/تعديل ملف/فتح PR بموافقة المستخدم دائماً (بدون حذف أو دمج أو كتابة على main)",
       permissionLevel: "network",
       defaultPolicy: "ask",
       timeoutMs: 10_000,
       supportsCancellation: true,
       source: "native",
-      readOnly: true,
-      idempotent: true,
+      readOnly: false,
+      idempotent: false,
       sideEffects: "network_read",
+      isReadOnly: (args: GitHubInput) => !isGithubWriteAction(args),
+      isIdempotent: (args: GitHubInput) => !isGithubWriteAction(args),
+      resolveEffectivePolicy: (args: GitHubInput, configuredPolicy: "auto" | "ask") =>
+        isGithubWriteAction(args) ? "ask" : configuredPolicy,
+      preApprovalValidate: (args: GitHubInput, ctx: { env: NodeJS.ProcessEnv }) =>
+        validateGithubWritePreExecution(args, ctx.env),
+      sanitizeArgsForEvents: (args: GitHubInput, env: NodeJS.ProcessEnv) =>
+        sanitizeGithubArgsForEvents(args, env),
+      buildApprovalDisplay: (args: GitHubInput, env: NodeJS.ProcessEnv, baseReason: string) =>
+        buildGithubApprovalDisplay(args, env, baseReason),
+      validationErrorCode: "invalid_args",
       inputSchema: GitHubInputSchema,
       resultSchema: ToolResultSchema,
       openAiParameters: {
         type: "object",
+        additionalProperties: false,
         properties: {
-          action: { type: "string", enum: ["repo_info", "list_issues", "read_file"] },
-          owner: { type: "string" },
-          repo: { type: "string" },
-          path: { type: "string" },
+          action: {
+            type: "string",
+            enum: [
+              "repo_info",
+              "list_issues",
+              "read_file",
+              "create_branch",
+              "upsert_file",
+              "create_pull_request",
+            ],
+            description: "Action; writes require user approval",
+          },
+          owner: { type: "string", description: "Repository owner" },
+          repo: { type: "string", description: "Repository name" },
+          path: { type: "string", description: "File path (read_file, upsert_file)" },
+          branch: {
+            type: "string",
+            description: "Feature branch, never main/master (create_branch, upsert_file)",
+          },
+          fromBranch: {
+            type: "string",
+            description: "Source branch, default: repo default (create_branch)",
+          },
+          content: {
+            type: "string",
+            description: "UTF-8 text <=256KiB, never put secrets (upsert_file)",
+          },
+          message: { type: "string", description: "Commit message 1-500 chars (upsert_file)" },
+          sha: { type: "string", description: "Blob sha to update; omit to create (upsert_file)" },
+          title: { type: "string", description: "PR title <=256 chars (create_pull_request)" },
+          head: { type: "string", description: "Feature branch for PR (create_pull_request)" },
+          base: {
+            type: "string",
+            description: "Target branch, default: repo default (create_pull_request)",
+          },
+          body: { type: "string", description: "PR body <=16KiB (create_pull_request)" },
+          draft: { type: "boolean", description: "Draft PR, default true (create_pull_request)" },
         },
         required: ["action", "owner", "repo"],
       },
-      execute: async (args: z.infer<typeof GitHubInputSchema>, ctx) => {
+      execute: async (rawArgs: GitHubInput, ctx) => {
+        const parsedInput = GitHubInputSchema.safeParse(rawArgs);
+        if (!parsedInput.success) {
+          const issuesText = parsedInput.error.issues
+            .slice(0, 4)
+            .map((x) => `${x.path.join(".") || "input"}: ${x.message}`)
+            .join("؛ ");
+          return {
+            ok: false,
+            errorCode: "invalid_args",
+            summary: "معاملات أداة GitHub غير صالحة",
+            error: sanitizeErrorText(issuesText || "invalid_args", 300, ctx.env),
+            retryable: false,
+          };
+        }
+        const args = parsedInput.data;
+        if (isGithubWriteAction(args)) {
+          return executeGithubWriteAction(args as GitHubWriteInput, ctx);
+        }
+
         if (ctx.signal.aborted) {
           throw new DOMException("Aborted", "AbortError");
         }
-        const base = `https://api.github.com/repos/${encodeURIComponent(args.owner)}/${encodeURIComponent(args.repo)}`;
+        const base = `${GITHUB_API_BASE_URL}/repos/${encodeURIComponent(args.owner)}/${encodeURIComponent(args.repo)}`;
         let targetUrl = base;
         if (args.action === "list_issues") {
           targetUrl = `${base}/issues?state=open&per_page=10`;
@@ -1082,8 +1657,9 @@ export function createToolRegistry(): Record<string, ToolDefinition<any, ToolRes
         }
 
         const headers: Record<string, string> = {
-          accept: "application/vnd.github+json",
-          "user-agent": "nabd-agent",
+          accept: GITHUB_ACCEPT_HEADER,
+          "user-agent": GITHUB_USER_AGENT,
+          "x-github-api-version": GITHUB_API_VERSION,
         };
         const ghToken = ctx.env.GITHUB_TOKEN?.trim();
         if (ghToken) headers.authorization = `Bearer ${ghToken}`;
@@ -1129,10 +1705,24 @@ export function createToolRegistry(): Record<string, ToolDefinition<any, ToolRes
           return { ok: false, summary: "استجابة غير صالحة من GitHub", error: "Invalid JSON" };
         }
         const isEmptyList = args.action === "list_issues" && Array.isArray(parsed) && parsed.length === 0;
+        let data: unknown = parsed;
+        let summary = `تمت قراءة ${args.action} من ${args.owner}/${args.repo}`;
+        if (
+          args.action === "read_file" &&
+          parsed &&
+          typeof parsed === "object" &&
+          !Array.isArray(parsed)
+        ) {
+          const obj = parsed as Record<string, unknown>;
+          if (typeof obj.sha === "string" && obj.sha) {
+            data = { sha: obj.sha, ...obj };
+            summary = `${summary} (sha: ${obj.sha})`;
+          }
+        }
         return {
           ok: true,
-          summary: `تمت قراءة ${args.action} من ${args.owner}/${args.repo}`,
-          data: parsed,
+          summary,
+          data,
           ...(isEmptyList ? { statusHint: "empty" as const } : {}),
         };
       },

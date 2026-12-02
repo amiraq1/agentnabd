@@ -1285,6 +1285,190 @@ button,
   flex: 1 1 8.5rem;
 }
 
+.gate-preview {
+  margin: 0.55rem 0 0.65rem;
+  border: 1px solid var(--c-line);
+  border-radius: 0.7rem;
+  background: var(--c-surface);
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}
+
+.gate-preview-toggle {
+  width: 100%;
+  min-height: 2.75rem;
+  min-width: 0;
+  border: 0;
+  border-radius: 0.65rem;
+  background: transparent;
+  color: var(--c-fg);
+  padding: 0.5rem 0.65rem;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  text-align: start;
+}
+
+.gate-preview-toggle:focus-visible {
+  outline: 2px solid var(--c-teal);
+  outline-offset: -2px;
+}
+
+.gate-preview-heading {
+  min-width: 0;
+  flex: 1;
+  display: grid;
+  gap: 0.22rem;
+  text-align: start;
+}
+
+.gate-preview-kind {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+  min-width: 0;
+}
+
+.gate-preview-badge {
+  border-radius: 999px;
+  padding: 0.08rem 0.5rem;
+  font-size: 0.74rem;
+  font-weight: 700;
+  background: var(--c-amber-soft);
+  color: var(--c-amber);
+}
+
+.gate-preview-action-code {
+  font-family: var(--font-mono);
+  font-size: 0.73rem;
+  color: var(--c-muted);
+  unicode-bidi: isolate;
+}
+
+.gate-preview-trunc {
+  border-radius: 999px;
+  padding: 0.06rem 0.45rem;
+  font-size: 0.72rem;
+  font-weight: 600;
+  background: var(--c-teal-soft);
+  color: var(--c-teal);
+}
+
+.gate-preview-summary {
+  font-size: 0.8rem;
+  color: var(--c-muted);
+  overflow-wrap: anywhere;
+  unicode-bidi: plaintext;
+}
+
+.gate-preview-chevron {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  color: var(--c-muted);
+}
+
+.gate-preview-chevron svg {
+  width: 1rem;
+  height: 1rem;
+  transition: transform 0.16s ease;
+}
+
+.gate-preview-chevron svg.is-open {
+  transform: rotate(180deg);
+}
+
+.gate-preview-panel {
+  padding: 0 0.65rem 0.65rem;
+  border-top: 1px solid var(--c-line-soft);
+  min-width: 0;
+  max-width: 100%;
+}
+
+.gate-preview-meta {
+  margin: 0.55rem 0 0;
+  display: grid;
+  gap: 0.35rem;
+  min-width: 0;
+}
+
+.gate-preview-row {
+  display: grid;
+  grid-template-columns: minmax(5.5rem, auto) minmax(0, 1fr);
+  gap: 0.2rem 0.65rem;
+  align-items: baseline;
+  min-width: 0;
+}
+
+.gate-preview-label {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--c-muted);
+}
+
+.gate-preview-value {
+  margin: 0;
+  font-size: 0.8rem;
+  color: var(--c-fg);
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  unicode-bidi: isolate;
+}
+
+.gate-preview-value.is-mono {
+  font-family: var(--font-mono);
+  font-size: 0.77rem;
+}
+
+.gate-preview-snippet {
+  margin-top: 0.55rem;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.gate-preview-snippet-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.35rem;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--c-muted);
+}
+
+.gate-preview-code {
+  margin: 0.3rem 0 0;
+  padding: 0.55rem 0.7rem;
+  border-radius: 0.55rem;
+  border: 1px solid var(--c-line);
+  background: var(--c-bg);
+  color: var(--c-fg);
+  font-family: var(--font-mono);
+  font-size: 0.77rem;
+  line-height: 1.5;
+  max-height: 11rem;
+  width: 100%;
+  max-width: 100%;
+  overflow: auto;
+  overscroll-behavior: contain;
+  direction: ltr;
+  unicode-bidi: isolate;
+  text-align: left;
+  white-space: pre;
+  box-sizing: border-box;
+}
+
+.gate-preview-empty {
+  margin: 0.3rem 0 0;
+  font-size: 0.78rem;
+  color: var(--c-muted);
+}
+
 .composer-dock {
   padding: 0.35rem max(0.75rem, env(safe-area-inset-right, 0px))
     max(2.65rem, calc(2.35rem + env(safe-area-inset-bottom, 0px)))
@@ -2258,6 +2442,11 @@ textarea.field {
   .hint-bytes {
     display: none;
   }
+
+  .gate-preview-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.08rem;
+  }
 }
 
 @media (max-width: 399px) {
@@ -2344,7 +2533,8 @@ textarea.field {
   .thinking svg,
   .thinking::before,
   .tool-pill,
-  .tool-pill::after {
+  .tool-pill::after,
+  .gate-preview-chevron svg {
     transition: none;
     animation: none;
   }

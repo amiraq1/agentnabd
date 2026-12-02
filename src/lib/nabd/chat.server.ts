@@ -516,10 +516,11 @@ export function collectKnownSecrets(
   return [...secrets].sort((a, b) => b.length - a.length);
 }
 
-/** إخفاء أي مفاتيح أو توكنات محتملة من نصوص الأخطاء قبل إرسالها للعميل أو تسجيلها. */
-export function sanitizeErrorText(
+/**
+ * إخفاء الأسرار والروابط الحساسة داخل النص مع الحفاظ على فواصل الأسطر وبنية النص الأصلية.
+ */
+export function redactSecretsInText(
   text: string,
-  maxLen = 280,
   extraSecrets?: NodeJS.ProcessEnv | readonly string[],
 ): string {
   let redacted = text;
@@ -528,11 +529,11 @@ export function sanitizeErrorText(
       redacted = redacted.replaceAll(secret, "[REDACTED]");
     }
   }
-  const cleaned = redacted
+  return redacted
     .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, "Bearer [REDACTED]")
     .replace(/\b(sk|unorouter|tvly|fc)-[A-Za-z0-9._-]{8,}/gi, "$1-[REDACTED]")
-    .replace(/\b(ghp|gho|ghs|ghu|ghr)_[A-Za-z0-9_]{8,}/gi, "$1_[REDACTED]")
-    .replace(/\bgithub_pat_[A-Za-z0-9_]{12,}/gi, "github_pat_[REDACTED]")
+    .replace(/(?<![A-Za-z0-9])(ghp|gho|ghs|ghu|ghr)_[A-Za-z0-9_]{4,}/gi, "$1_[REDACTED]")
+    .replace(/(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{4,}/gi, "github_pat_[REDACTED]")
     .replace(/\bAIza[A-Za-z0-9_-]{20,}/g, "AIza[REDACTED]")
     .replace(/https?:\/\/[^\s"'<>]+/gi, (match) => {
       try {
@@ -547,9 +548,16 @@ export function sanitizeErrorText(
       } catch {
         return "[URL]";
       }
-    })
-    .replace(/\s+/g, " ")
-    .trim();
+    });
+}
+
+/** إخفاء أي مفاتيح أو توكنات محتملة من نصوص الأخطاء قبل إرسالها للعميل أو تسجيلها. */
+export function sanitizeErrorText(
+  text: string,
+  maxLen = 280,
+  extraSecrets?: NodeJS.ProcessEnv | readonly string[],
+): string {
+  const cleaned = redactSecretsInText(text, extraSecrets).replace(/\s+/g, " ").trim();
   return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen)}…` : cleaned;
 }
 

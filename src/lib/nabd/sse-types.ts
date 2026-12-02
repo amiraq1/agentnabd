@@ -9,6 +9,31 @@ export const PlanStepSchema = z.object({
   detail: z.string(),
 });
 
+export const ApprovalGatePreviewSchema = z
+  .object({
+    action: z.string().max(64).optional(),
+    repo: z.string().max(240).optional(),
+    branch: z.string().max(260).optional(),
+    fromBranch: z.string().max(260).optional(),
+    path: z.string().max(600).optional(),
+    mode: z.string().max(32).optional(),
+    sha: z.string().max(160).optional(),
+    message: z.string().max(600).optional(),
+    contentBytes: z.number().nonnegative().optional(),
+    contentSha256: z.string().max(128).optional(),
+    contentPreview: z.string().max(8192).optional(),
+    truncated: z.boolean().optional(),
+    title: z.string().max(400).optional(),
+    head: z.string().max(260).optional(),
+    base: z.string().max(260).optional(),
+    headToBase: z.string().max(540).optional(),
+    draft: z.boolean().optional(),
+    bodyPreview: z.string().max(8192).optional(),
+    bodyTruncated: z.boolean().optional(),
+    allowlist: z.string().max(64).optional(),
+  })
+  .catchall(z.unknown());
+
 export const ApprovalGateSchema = z.object({
   tool: z.string(),
   reason: z.string(),
@@ -19,6 +44,7 @@ export const ApprovalGateSchema = z.object({
   argsHash: z.string().optional(),
   expiresAt: z.number().optional(),
   validatedArgs: z.record(z.string(), z.unknown()).optional(),
+  preview: ApprovalGatePreviewSchema.optional(),
   approvalToken: z.string().optional(),
 });
 
@@ -93,6 +119,7 @@ export const SseEventSchema = z.discriminatedUnion("type", [
     durationMs: z.number(),
     summary: z.string(),
     error: z.string().optional(),
+    errorCode: z.string().optional(),
     executionId: z.string().optional(),
     source: z.string().optional(),
     status: z
@@ -215,6 +242,7 @@ export type SseEvent =
       durationMs: number;
       summary: string;
       error?: string;
+      errorCode?: string;
       executionId?: string;
       source?: string;
       status?:

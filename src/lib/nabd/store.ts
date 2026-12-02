@@ -30,6 +30,7 @@ import {
   type ToolInfo,
   type WorkspaceFile,
 } from "./catalog.ts";
+import { sanitizeApprovalGateForStore, scrubClientSecrets } from "./approval-preview.ts";
 import { NabdStreamError, streamSseEvents, type SseEvent } from "./stream.ts";
 import { budgetChatContext } from "./context.ts";
 import {
@@ -419,7 +420,30 @@ async function consumeSseIntoMessage(
       } else if (ev.type === "agent_plan") {
         cancelPendingRaf();
         updateConv(convId, (c) =>
-          patchMessage(c, msgId, (msg) => ({ ...msg, text: acc || msg.text, agentPlan: ev.plan })),
+          patchMessage(c, msgId, (msg) => {
+            const existingGate = msg.agentPlan?.pendingApproval ?? null;
+            let nextGate = ev.plan.pendingApproval
+              ? sanitizeApprovalGateForStore(ev.plan.pendingApproval)
+              : null;
+            if (ev.plan.status === "awaiting") {
+              if (!nextGate && existingGate) {
+                nextGate = existingGate;
+              } else if (
+                nextGate &&
+                !nextGate.preview &&
+                existingGate?.preview &&
+                existingGate.approvalId &&
+                existingGate.approvalId === nextGate.approvalId
+              ) {
+                nextGate = { ...nextGate, preview: existingGate.preview };
+              }
+            }
+            return {
+              ...msg,
+              text: acc || msg.text,
+              agentPlan: { ...ev.plan, pendingApproval: nextGate },
+            };
+          }),
         );
       } else if (ev.type === "tool_call") {
         updateConv(convId, (c) => ({
@@ -443,15 +467,16 @@ async function consumeSseIntoMessage(
         } else {
           useNabd.setState({ inspectorOpen: false });
         }
+        const safeGate = sanitizeApprovalGateForStore(ev.approval);
         updateConv(convId, (c) => ({
           ...patchMessage(c, msgId, (msg) => ({
             ...msg,
             text: acc || msg.text,
             agentPlan: msg.agentPlan
-              ? { ...msg.agentPlan, status: "awaiting", pendingApproval: ev.approval }
-              : { status: "awaiting", steps: [], pendingApproval: ev.approval },
+              ? { ...msg.agentPlan, status: "awaiting", pendingApproval: safeGate }
+              : { status: "awaiting", steps: [], pendingApproval: safeGate },
           })),
-          terminalLog: `${c.terminalLog ? `${c.terminalLog}\n` : ""}[GATE] ${ev.approval.command} (expires in 5m)`,
+          terminalLog: `${c.terminalLog ? `${c.terminalLog}\n` : ""}[GATE] ${scrubClientSecrets(ev.approval.command)} (expires in 5m)`,
         }));
       } else if (ev.type === "approval_resolved") {
         sawApprovalResolved = true;
@@ -1010,7 +1035,7 @@ export const useNabd = create<NabdState>()(
           return;
         }
 
-        const pendingSnapshot: ApprovalGate = { ...pending };
+        const pendingSnapshot: ApprovalGate = sanitizeApprovalGateForStore(pending);
         const initialAcc = msg.error && !msg.incomplete ? "" : msg.text;
         const ctl = holdBusy();
         updateConv(convId, (current) =>
