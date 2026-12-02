@@ -10,6 +10,7 @@ import {
   SEED_PROJECTS,
   STORAGE_NAME,
   enabledTools,
+  isModelKnown,
   modelById,
   normalizeEndpoint,
   normalizeParallelMcpUrl,
@@ -25,6 +26,7 @@ import {
   type NavKey,
   type Policy,
   type Project,
+  type ProviderCapabilitySnapshot,
   type Settings,
   type ThemeMode,
   type ToolInfo,
@@ -70,6 +72,7 @@ export interface NabdState {
     authConfigured: boolean;
     mode: string;
   };
+  providers: ProviderCapabilitySnapshot;
   refreshAuthStatus: () => Promise<void>;
   signInWithToken: (token: string) => Promise<{ ok: true } | { ok: false; error: string }>;
   signOutSession: () => Promise<void>;
@@ -154,6 +157,16 @@ function baseData() {
       authConfigured: false,
       mode: "unconfigured",
     },
+    providers: {
+      checked: false,
+      unorouter: false,
+      openrouter: false,
+      openai: false,
+      local: false,
+      openrouterTools: "supported",
+      openaiTools: "supported",
+      localTools: "conditional",
+    } as ProviderCapabilitySnapshot,
   };
 }
 
@@ -244,8 +257,10 @@ async function* streamChatEvents(
   attachments: WorkspaceFile[],
   signal: AbortSignal,
   messagesOverride?: ChatMessage[],
+  modeOverride?: Mode,
 ): AsyncGenerator<SseEvent> {
   const state = useNabd.getState();
+  const effectiveMode = modeOverride ?? state.mode;
   const endpoint = state.settings.endpoint.trim();
   if (!endpoint) {
     throw new NabdStreamError(
@@ -257,7 +272,7 @@ async function* streamChatEvents(
   const sourceMessages = messagesOverride ?? conv.messages;
   const { payload, report } = budgetChatContext({
     model: state.selectedModel,
-    mode: state.mode,
+    mode: effectiveMode,
     web: state.webEnabled,
     tools: enabledTools(state.tools).map((tool) => tool.id),
     toolPolicies: Object.fromEntries(state.tools.map((tool) => [tool.id, tool.policy])),
@@ -266,10 +281,10 @@ async function* streamChatEvents(
     temperature: state.settings.temperature,
     // يُرسل مفتاح Firecrawl مع طلبات وضع الوكيل فقط؛ وضع المحادثة لا يستدعي أدوات.
     firecrawlApiKey:
-      state.mode === "agent" ? state.settings.firecrawlApiKey?.trim() || undefined : undefined,
+      effectiveMode === "agent" ? state.settings.firecrawlApiKey?.trim() || undefined : undefined,
     // رابط MCP كذلك — وضع الوكيل فقط؛ القيمة الفارغة تعني تعطيل بحث Parallel.
     parallelMcpUrl:
-      state.mode === "agent"
+      effectiveMode === "agent"
         ? (state.settings.parallelMcpUrl ?? DEFAULT_PARALLEL_MCP_URL).trim() || undefined
         : undefined,
     attachments: attachments.map((file) => file.name),
@@ -643,7 +658,7 @@ async function runStreaming(
   await consumeSseIntoMessage(
     convId,
     msgId,
-    streamChatEvents(conv, attachments, ctl.signal, options?.contextMessages),
+    streamChatEvents(conv, attachments, ctl.signal, options?.contextMessages, mode),
     ctl,
   );
 }
@@ -711,8 +726,9 @@ export const useNabd = create<NabdState>()(
             authRequired: boolean;
             authConfigured: boolean;
             mode: string;
+            providers?: Omit<ProviderCapabilitySnapshot, "checked">;
           };
-          set({
+          set((state) => ({
             authStatus: {
               checked: true,
               authenticated: Boolean(data.authenticated),
@@ -720,7 +736,22 @@ export const useNabd = create<NabdState>()(
               authConfigured: Boolean(data.authConfigured),
               mode: data.mode || "unconfigured",
             },
-          });
+            providers: data.providers
+              ? {
+                  checked: true,
+                  unorouter: Boolean(data.providers.unorouter),
+                  openrouter: Boolean(data.providers.openrouter),
+                  openai: Boolean(data.providers.openai),
+                  local: Boolean(data.providers.local),
+                  openrouterTools: data.providers.openrouterTools ?? "supported",
+                  openaiTools: data.providers.openaiTools ?? "supported",
+                  localTools: data.providers.localTools ?? "conditional",
+                }
+              : {
+                  ...state.providers,
+                  checked: false,
+                },
+          }));
         } catch {
           set((state) => ({ authStatus: { ...state.authStatus, checked: true } }));
         }
@@ -829,8 +860,8 @@ export const useNabd = create<NabdState>()(
         set((state) => ({
           busy: false,
           activeConvId: null,
-          nav: "chat",
-          mode: "chat",
+          nav: state.mode === "agent" ? "agent" : "chat",
+          mode: state.mode,
           sidebarOpen: false,
           composerDraft: "",
           composerEpoch: state.composerEpoch + 1,
@@ -1119,12 +1150,23 @@ export const useNabd = create<NabdState>()(
       merge: (persisted, current) => {
         if (!persisted || typeof persisted !== "object") return current;
         const data = persisted as Partial<NabdState>;
+        const mode: Mode = data.mode === "agent" || data.mode === "chat" ? data.mode : current.mode;
+        const selectedModel =
+          typeof data.selectedModel === "string" && isModelKnown(data.selectedModel)
+            ? data.selectedModel
+            : current.selectedModel;
+        const nav: NavKey =
+          data.nav === "chat" || data.nav === "agent" || data.nav === "projects" || data.nav === "files"
+            ? data.nav
+            : mode === "agent"
+              ? "agent"
+              : "chat";
         return {
           ...current,
           theme: data.theme ?? current.theme,
-          mode: data.mode ?? current.mode,
-          nav: data.nav ?? current.nav,
-          selectedModel: data.selectedModel ?? current.selectedModel,
+          mode,
+          nav,
+          selectedModel,
           webEnabled: data.webEnabled ?? current.webEnabled,
           inspectorOpen: data.inspectorOpen ?? current.inspectorOpen,
           inspectorTab: data.inspectorTab ?? current.inspectorTab,

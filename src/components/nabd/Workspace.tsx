@@ -1,6 +1,7 @@
 import { memo, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import {
   Activity,
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   Check,
@@ -40,11 +41,15 @@ import {
   enabledTools,
   formatBytes,
   formatStamp,
+  getModelEffectiveCapability,
   modelById,
   nowTime,
   readFileSafely,
+  resolveAgentComposerCompatibility,
   resolveConfiguredEndpoint,
   type ChatMessage,
+  type Mode,
+  type ModelInfo,
   type NavKey,
   type PlanStatus,
   type Policy,
@@ -315,10 +320,12 @@ function Topbar() {
   const toggleTheme = useNabd((s) => s.toggleTheme);
   const theme = useNabd((s) => s.theme);
   const authStatus = useNabd((s) => s.authStatus);
+  const providers = useNabd((s) => s.providers);
   const openDialog = useNabd((s) => s.openDialog);
   const [open, setOpen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
   const model = modelById(modelId);
+  const modelCap = getModelEffectiveCapability(model, providers);
   const menuId = useId();
   const moreId = useId();
   const pickerRef = useRef<HTMLDivElement>(null);
@@ -329,6 +336,16 @@ function Topbar() {
       setOpen(false);
       setMoreOpen(false);
     };
+    const openModels = () => {
+      setMoreOpen(false);
+      setOpen(true);
+      requestAnimationFrame(() => {
+        const selectedOpt =
+          pickerRef.current?.querySelector<HTMLButtonElement>('[role="option"][aria-selected="true"]') ??
+          pickerRef.current?.querySelector<HTMLButtonElement>('[role="option"]');
+        selectedOpt?.focus();
+      });
+    };
     const onDown = (e: PointerEvent) => {
       const target = e.target as Node;
       if (pickerRef.current && !pickerRef.current.contains(target)) setOpen(false);
@@ -336,11 +353,51 @@ function Topbar() {
     };
     document.addEventListener("pointerdown", onDown);
     window.addEventListener("nabd-escape", close);
+    window.addEventListener("nabd-open-model-menu", openModels);
     return () => {
       document.removeEventListener("pointerdown", onDown);
       window.removeEventListener("nabd-escape", close);
+      window.removeEventListener("nabd-open-model-menu", openModels);
     };
   }, []);
+
+  const renderModelOption = (item: ModelInfo) => {
+    const itemCap = getModelEffectiveCapability(item, providers);
+    const toneClass =
+      itemCap.toolSupport === "supported"
+        ? "is-tools"
+        : itemCap.toolSupport === "conditional"
+          ? "is-conditional"
+          : "is-chat-only";
+    return (
+      <button
+        key={item.id}
+        type="button"
+        role="option"
+        aria-selected={item.id === model.id}
+        className={item.id === model.id ? "model-option selected" : "model-option"}
+        onClick={() => {
+          setModel(item.id);
+          setOpen(false);
+        }}
+      >
+        <i className={`dot tone-${item.tone}`} aria-hidden="true" />
+        <span className="model-option-copy">
+          <strong dir="auto">{item.name}</strong>
+          <small>{item.desc}</small>
+        </span>
+        <span className="model-option-caps">
+          <span className={`cap-badge ${toneClass}`}>{itemCap.label}</span>
+          {providers.checked && !itemCap.configured ? (
+            <span className="cap-badge is-unconfigured">غير مهيأ</span>
+          ) : null}
+        </span>
+      </button>
+    );
+  };
+
+  const toolModels = MODELS.filter((item) => item.provider !== "unorouter");
+  const chatOnlyModels = MODELS.filter((item) => item.provider === "unorouter");
 
   return (
     <header className="topbar">
@@ -356,6 +413,7 @@ function Topbar() {
         <div className="model-picker" ref={pickerRef}>
           <button
             type="button"
+            id="modelBtn"
             className="model-trigger"
             aria-haspopup="listbox"
             aria-expanded={open}
@@ -377,13 +435,13 @@ function Topbar() {
             <span className="model-name model-name-short" dir="auto">
               {model.shortName}
             </span>
-            <span className="model-tag" dir="ltr">
-              {model.tag}
+            <span className="model-tag" dir="auto">
+              {modelCap.label}
             </span>
             <ChevronDown aria-hidden="true" />
           </button>
           {open ? (
-            <div className="model-menu" id={menuId} role="listbox">
+            <div className="model-menu" id={menuId} role="listbox" aria-label="اختيار النموذج">
               <div className="model-menu-meta mobile-top-only">
                 <span className={endpoint ? "status live" : "status"}>
                   <i />
@@ -408,28 +466,14 @@ function Topbar() {
                   </button>
                 </div>
               ) : null}
-              {MODELS.map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  role="option"
-                  aria-selected={item.id === model.id}
-                  className={item.id === model.id ? "model-option selected" : "model-option"}
-                  onClick={() => {
-                    setModel(item.id);
-                    setOpen(false);
-                  }}
-                >
-                  <i className={`dot tone-${item.tone}`} />
-                  <span>
-                    <strong>{item.name}</strong>
-                    <small>{item.desc}</small>
-                  </span>
-                  <span className="tag" dir="ltr">
-                    {item.tag}
-                  </span>
-                </button>
-              ))}
+              <div className="model-group-label" role="presentation">
+                نماذج تدعم الأدوات والوكيل
+              </div>
+              {toolModels.map(renderModelOption)}
+              <div className="model-group-label" role="presentation">
+                دردشة فقط (عبر UnoRouter)
+              </div>
+              {chatOnlyModels.map(renderModelOption)}
             </div>
           ) : null}
         </div>
@@ -799,6 +843,9 @@ function ChatPane() {
   const conv = useNabd(activeConversation);
   const mode = useNabd((s) => s.mode);
   const setMode = useNabd((s) => s.setMode);
+  const modelId = useNabd((s) => s.selectedModel);
+  const setModel = useNabd((s) => s.setModel);
+  const providers = useNabd((s) => s.providers);
   const busy = useNabd((s) => s.busy);
   const pending = useNabd((s) => s.pendingAttachments);
   const tools = useNabd((s) => s.tools);
@@ -820,6 +867,9 @@ function ChatPane() {
   const scRef = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
   const prevFocusSeqRef = useRef(composerFocusSeq);
+  const modeChatBtnRef = useRef<HTMLButtonElement>(null);
+  const modeAgentBtnRef = useRef<HTMLButtonElement>(null);
+  const compat = resolveAgentComposerCompatibility(modelId, mode, providers);
   const prevMsgStateRef = useRef<{
     convId: string | null;
     msgId: string | null;
@@ -978,7 +1028,7 @@ function ChatPane() {
           const node = e.currentTarget;
           const atBottom = node.scrollHeight - node.scrollTop - node.clientHeight < 80;
           stick.current = atBottom;
-          setAwayFromBottom(!atBottom && Boolean(conv?.messages.length));
+          setAwayFromBottom(!atBottom && node.clientHeight >= 150 && Boolean(conv?.messages.length));
         }}
       >
         {!conv?.messages.length ? (
@@ -1013,6 +1063,47 @@ function ChatPane() {
       </div>
 
       <div className="composer-dock">
+        {mode === "agent" && compat.status !== "ok" ? (
+          <div className={`composer-compat-banner is-${compat.status}`} role="status" aria-live="polite">
+            <div className="composer-compat-copy">
+              <AlertTriangle aria-hidden="true" />
+              <div className="composer-compat-text">
+                <strong>{compat.title}</strong>
+                <small>{compat.detail}</small>
+              </div>
+            </div>
+            <div className="composer-compat-actions">
+              {compat.suggestedModels.map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  className="compat-btn primary-tint"
+                  onClick={() => setModel(opt.id)}
+                >
+                  {opt.label}
+                </button>
+              ))}
+              {compat.status !== "conditional" ? (
+                <button
+                  type="button"
+                  className="compat-btn"
+                  onClick={() => window.dispatchEvent(new CustomEvent("nabd-open-model-menu"))}
+                >
+                  اختيار نموذج
+                </button>
+              ) : null}
+              {compat.status === "incompatible" || compat.status === "unconfigured" ? (
+                <button
+                  type="button"
+                  className="compat-btn"
+                  onClick={() => setMode("chat")}
+                >
+                  التبديل إلى محادثة
+                </button>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
         <div
           className={over ? "composer over" : "composer"}
           onDragEnter={(e) => {
@@ -1190,20 +1281,50 @@ function ChatPane() {
                   </div>
                 ) : null}
               </div>
-              {mode === "agent" || web ? (
+              <div
+                className="composer-mode-switch"
+                role="group"
+                aria-label="وضع التشغيل"
+                onKeyDown={(e) => {
+                  if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+                    e.preventDefault();
+                    const nextMode: Mode = mode === "chat" ? "agent" : "chat";
+                    setMode(nextMode);
+                    requestAnimationFrame(() => {
+                      (nextMode === "chat" ? modeChatBtnRef : modeAgentBtnRef).current?.focus();
+                    });
+                  }
+                }}
+              >
+                <button
+                  ref={modeChatBtnRef}
+                  type="button"
+                  id="modeSwitchChat"
+                  className={mode === "chat" ? "mode-switch-btn active" : "mode-switch-btn"}
+                  aria-pressed={mode === "chat"}
+                  onClick={() => setMode("chat")}
+                >
+                  <MessageSquare aria-hidden="true" />
+                  <span>محادثة</span>
+                </button>
+                <button
+                  ref={modeAgentBtnRef}
+                  type="button"
+                  id="modeSwitchAgent"
+                  className={mode === "agent" ? "mode-switch-btn active agent" : "mode-switch-btn"}
+                  aria-pressed={mode === "agent"}
+                  onClick={() => setMode("agent")}
+                >
+                  <Sparkles aria-hidden="true" />
+                  <span>وكيل</span>
+                </button>
+              </div>
+              {web ? (
                 <div className="composer-active-badges" aria-label="الخيارات المفعّلة">
-                  {mode === "agent" ? (
-                    <span className="composer-badge agent">
-                      <Sparkles aria-hidden="true" />
-                      <span>وكيل</span>
-                    </span>
-                  ) : null}
-                  {web ? (
-                    <span className="composer-badge web">
-                      <Globe aria-hidden="true" />
-                      <span>بحث</span>
-                    </span>
-                  ) : null}
+                  <span className="composer-badge web">
+                    <Globe aria-hidden="true" />
+                    <span>بحث</span>
+                  </span>
                 </div>
               ) : null}
             </div>

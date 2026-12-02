@@ -790,9 +790,16 @@ button,
   white-space: nowrap;
 }
 
+.model-group-label {
+  padding: 0.45rem 0.55rem 0.2rem;
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: var(--c-muted);
+}
+
 .model-option {
   display: flex;
-  gap: 0.6rem;
+  gap: 0.55rem;
   align-items: center;
   width: 100%;
   min-height: 2.75rem;
@@ -800,19 +807,67 @@ button,
   border-radius: 0.7rem;
   background: transparent;
   padding: 0.55rem 0.6rem;
+  text-align: start;
 }
 
 .model-option.selected {
   background: var(--c-teal-soft);
 }
 
+.model-option-copy {
+  flex: 1;
+  min-width: 0;
+}
+
 .model-option strong,
 .model-option small {
   display: block;
+  overflow-wrap: anywhere;
 }
 
 .model-option small {
   color: var(--c-muted);
+  font-size: 0.75rem;
+}
+
+.model-option-caps {
+  display: grid;
+  justify-items: end;
+  gap: 0.2rem;
+  flex: none;
+}
+
+.cap-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.12rem 0.45rem;
+  border-radius: 999px;
+  font-size: 0.7rem;
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+
+.cap-badge.is-tools {
+  background: var(--c-teal-soft);
+  color: var(--c-teal);
+}
+
+.cap-badge.is-conditional {
+  background: rgb(217 119 6 / 0.14);
+  color: var(--c-amber);
+}
+
+.cap-badge.is-chat-only {
+  background: var(--c-bg);
+  color: var(--c-muted);
+  border: 1px solid var(--c-line);
+}
+
+.cap-badge.is-unconfigured {
+  background: transparent;
+  color: var(--c-muted);
+  border: 1px dashed var(--c-line);
 }
 
 .status {
@@ -1543,6 +1598,128 @@ button,
 
 .plus-btn.on {
   border-color: transparent;
+}
+
+.composer-compat-banner {
+  width: min(48rem, 100%);
+  margin: 0 auto 0.45rem;
+  padding: 0.55rem 0.75rem;
+  border-radius: 1rem;
+  border: 1px solid var(--c-line);
+  background: var(--c-surface);
+  display: grid;
+  gap: 0.45rem;
+}
+
+.composer-compat-banner.is-incompatible,
+.composer-compat-banner.is-unconfigured {
+  border-color: var(--c-amber);
+  background: color-mix(in srgb, var(--c-amber) 9%, var(--c-surface));
+}
+
+.composer-compat-copy {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
+  min-width: 0;
+}
+
+.composer-compat-copy svg {
+  width: 1rem;
+  height: 1rem;
+  margin-top: 0.15rem;
+  flex: none;
+  color: var(--c-amber);
+}
+
+.composer-compat-text {
+  display: grid;
+  gap: 0.1rem;
+  min-width: 0;
+}
+
+.composer-compat-text strong {
+  font-size: 0.84rem;
+}
+
+.composer-compat-text small {
+  color: var(--c-muted);
+  font-size: 0.76rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.composer-compat-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.compat-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 2.75rem;
+  min-width: 2.75rem;
+  padding: 0.35rem 0.75rem;
+  border-radius: 999px;
+  border: 1px solid var(--c-line);
+  background: var(--c-bg);
+  color: var(--c-fg);
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+
+.compat-btn.primary-tint {
+  border-color: transparent;
+  background: var(--c-teal);
+  color: var(--c-teal-ink);
+}
+
+.composer-mode-switch {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 999px;
+  border: 1px solid var(--c-line);
+  background: var(--c-bg);
+  gap: 2px;
+  flex: none;
+}
+
+.mode-switch-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.25rem;
+  min-height: 2.75rem;
+  min-width: 2.75rem;
+  padding: 0 0.65rem;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--c-muted);
+  font-size: 0.82rem;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.mode-switch-btn svg {
+  width: 0.9rem;
+  height: 0.9rem;
+  flex: none;
+}
+
+.mode-switch-btn.active {
+  background: var(--c-surface);
+  color: var(--c-fg);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.08);
+}
+
+.mode-switch-btn.active.agent {
+  background: var(--c-teal);
+  color: var(--c-teal-ink);
 }
 
 .composer-active-badges {
@@ -2459,6 +2636,12 @@ textarea.field {
     gap: 0.3rem;
   }
 
+  .mode-switch-btn {
+    padding: 0 0.48rem;
+    font-size: 0.78rem;
+    gap: 0.18rem;
+  }
+
   .composer-active-badges {
     gap: 0.22rem;
   }
@@ -2494,6 +2677,23 @@ textarea.field {
     padding-bottom: max(2.15rem, calc(1.9rem + env(safe-area-inset-bottom, 0px)));
   }
 
+  .composer-compat-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.45rem;
+    margin-bottom: 0.25rem;
+    padding: 0.25rem 0.55rem;
+  }
+
+  .composer-compat-text small {
+    display: none;
+  }
+
+  .composer-compat-actions {
+    flex: none;
+  }
+
   .composer {
     padding: 0.35rem 0.55rem 0.3rem;
   }
@@ -2521,6 +2721,10 @@ textarea.field {
 
   .model-name-short {
     font-size: 0.92rem;
+  }
+
+  .mode-switch-btn svg {
+    display: none;
   }
 
   .brand small {
