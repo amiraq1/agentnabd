@@ -12,6 +12,7 @@ import {
   enabledTools,
   modelById,
   normalizeEndpoint,
+  normalizeParallelMcpUrl,
   nowTime,
   reconcileConversations,
   reconcileTools,
@@ -389,6 +390,12 @@ async function consumeSseIntoMessage(
     raf = 0;
     updateConv(convId, (conv) => patchMessage(conv, msgId, (msg) => ({ ...msg, text: acc })));
   };
+  const cancelPendingRaf = () => {
+    if (raf) {
+      cancelRaf(raf);
+      raf = 0;
+    }
+  };
   try {
     for await (const ev of events) {
       lastProgressAt = Date.now();
@@ -410,8 +417,9 @@ async function consumeSseIntoMessage(
         acc += ev.text;
         if (!raf) raf = scheduleRaf(flush);
       } else if (ev.type === "agent_plan") {
+        cancelPendingRaf();
         updateConv(convId, (c) =>
-          patchMessage(c, msgId, (msg) => ({ ...msg, agentPlan: ev.plan })),
+          patchMessage(c, msgId, (msg) => ({ ...msg, text: acc || msg.text, agentPlan: ev.plan })),
         );
       } else if (ev.type === "tool_call") {
         updateConv(convId, (c) => ({
@@ -429,6 +437,7 @@ async function consumeSseIntoMessage(
           terminalLog: `${c.terminalLog ? `${c.terminalLog}\n` : ""}[TOOL_CALL] ${ev.toolId} ${JSON.stringify(ev.args)}`,
         }));
       } else if (ev.type === "approval_required") {
+        cancelPendingRaf();
         if (isDesktopWide()) {
           useNabd.setState({ inspectorOpen: true, inspectorTab: "trace" });
         } else {
@@ -437,6 +446,7 @@ async function consumeSseIntoMessage(
         updateConv(convId, (c) => ({
           ...patchMessage(c, msgId, (msg) => ({
             ...msg,
+            text: acc || msg.text,
             agentPlan: msg.agentPlan
               ? { ...msg.agentPlan, status: "awaiting", pendingApproval: ev.approval }
               : { status: "awaiting", steps: [], pendingApproval: ev.approval },
@@ -861,6 +871,8 @@ export const useNabd = create<NabdState>()(
         const origin = typeof window !== "undefined" ? window.location.origin : "http://localhost";
         const endpoint = normalizeEndpoint(next.endpoint, origin);
         if (!endpoint.ok) return endpoint;
+        const parallelMcp = normalizeParallelMcpUrl(next.parallelMcpUrl ?? DEFAULT_PARALLEL_MCP_URL);
+        if (!parallelMcp.ok) return parallelMcp;
         const trimmedPrompt = next.systemPrompt.trim();
         if (trimmedPrompt.length > MAX_SYSTEM_PROMPT_CHARS) {
           return {
@@ -876,7 +888,7 @@ export const useNabd = create<NabdState>()(
             systemPrompt: trimmedPrompt,
             endpoint: endpoint.value,
             firecrawlApiKey: (next.firecrawlApiKey ?? "").trim().slice(0, 200),
-            parallelMcpUrl: (next.parallelMcpUrl ?? DEFAULT_PARALLEL_MCP_URL).trim().slice(0, 500),
+            parallelMcpUrl: parallelMcp.value,
           },
           dialog: null,
         });
