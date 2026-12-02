@@ -91,6 +91,8 @@ export function createSignedSessionToken(
   return `${encodedPayload}.${sig}`;
 }
 
+const SESSION_TOKEN_MAX_CHARS = 2048;
+
 /**
  * التحقق من صلاحية توكن الجلسة الموقّع (التوقيع + تاريخ الانتهاء).
  */
@@ -100,6 +102,7 @@ export function verifySignedSessionToken(
   options?: { nowMs?: number; sessionSecret?: string },
 ): SessionPayload | null {
   const trimmed = cookieToken.trim();
+  if (!trimmed || trimmed.length > SESSION_TOKEN_MAX_CHARS) return null;
   const dot = trimmed.indexOf(".");
   if (dot <= 0 || dot === trimmed.length - 1) return null;
   const encodedPayload = trimmed.slice(0, dot);
@@ -123,7 +126,10 @@ export function verifySignedSessionToken(
       typeof decoded.sub !== "string" ||
       !decoded.sub ||
       typeof decoded.iat !== "number" ||
-      typeof decoded.exp !== "number"
+      !Number.isFinite(decoded.iat) ||
+      typeof decoded.exp !== "number" ||
+      !Number.isFinite(decoded.exp) ||
+      decoded.exp <= decoded.iat
     ) {
       return null;
     }

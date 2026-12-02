@@ -1162,6 +1162,7 @@ describe("NABD-001 — Tool Registry, Zod Validation, SSRF & Path Safety", () =>
         attachments: [],
         env: { PARALLEL_MCP_URL: "https://mcp.parallel.ai/mcp" },
         fetchImpl: mcpFetch,
+        dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
       },
     );
 
@@ -1197,6 +1198,7 @@ describe("NABD-001 — Tool Registry, Zod Validation, SSRF & Path Safety", () =>
         attachments: [],
         env: { PARALLEL_MCP_URL: "https://mcp.parallel.ai/mcp", TAVILY_API_KEY: "tv-test" },
         fetchImpl: mixedFetch,
+        dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
       },
     );
 

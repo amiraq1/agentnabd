@@ -127,7 +127,10 @@ function isContinuationState(value: unknown): value is AgentContinuationState {
   return (
     typeof value.requestedModelId === "string" &&
     typeof value.temperature === "number" &&
+    Number.isFinite(value.temperature) &&
     typeof value.loopIndex === "number" &&
+    Number.isInteger(value.loopIndex) &&
+    value.loopIndex >= 0 &&
     typeof value.assistantDraft === "string" &&
     isPlainObject(value.toolPolicies) &&
     Array.isArray(value.attachments) &&
@@ -153,7 +156,15 @@ function parseApprovalTokenPayload(value: unknown): ApprovalTokenPayload | null 
   for (const key of strings) {
     if (typeof value[key] !== "string" || !(value[key] as string)) return null;
   }
-  if (typeof value.createdAt !== "number" || typeof value.exp !== "number") return null;
+  if (
+    typeof value.createdAt !== "number" ||
+    !Number.isFinite(value.createdAt) ||
+    typeof value.exp !== "number" ||
+    !Number.isFinite(value.exp) ||
+    value.exp <= value.createdAt
+  ) {
+    return null;
+  }
   if (!isPlainObject(value.validatedArgs) || !isContinuationState(value.continuation)) return null;
   return value as unknown as ApprovalTokenPayload;
 }
@@ -287,11 +298,30 @@ export function createApprovalStore(
     console.error(
       "[approvals] no shared approval secret configured (NABD_APPROVAL_SECRET / NABD_SESSION_SECRET / NABD_ACCESS_TOKEN): a signed approval will not be accepted by another serverless instance.",
     );
+  } else if (
+    shared &&
+    secret.length < 16 &&
+    (process.env.NODE_ENV === "production" || process.env.VERCEL === "1")
+  ) {
+    console.warn(
+      "[approvals] approval secret is shorter than 16 characters; configure a strong NABD_APPROVAL_SECRET.",
+    );
   }
 
   const records = new Map<string, ApprovalRecord>();
   /** منع إعادة الاستخدام: approvalId → انتهاء صلاحيته (ms). */
   const consumed = new Map<string, number>();
+
+  const pruneConsumed = (now: number) => {
+    for (const [id, exp] of consumed) {
+      if (exp + 60_000 <= now) consumed.delete(id);
+    }
+    while (consumed.size >= ANTI_REPLAY_MAX_ENTRIES) {
+      const oldestKey = consumed.keys().next().value;
+      if (oldestKey === undefined) break;
+      consumed.delete(oldestKey);
+    }
+  };
 
   const prune = (now: number) => {
     for (const [id, rec] of records) {
@@ -302,19 +332,12 @@ export function createApprovalStore(
         records.delete(id);
       }
     }
-    for (const [id, exp] of consumed) {
-      if (exp + 60_000 <= now) consumed.delete(id);
-    }
     while (records.size >= maxRecords) {
       const oldestKey = records.keys().next().value;
       if (oldestKey === undefined) break;
       records.delete(oldestKey);
     }
-    while (consumed.size > ANTI_REPLAY_MAX_ENTRIES) {
-      const oldestKey = consumed.keys().next().value;
-      if (oldestKey === undefined) break;
-      consumed.delete(oldestKey);
-    }
+    pruneConsumed(now);
   };
 
   /** يتحقق من توقيع أنشأه مثيل آخر ويبني سجلاً مكافئاً. */
@@ -456,6 +479,7 @@ export function createApprovalStore(
 
     verifyAndResolve(input) {
       const now = input.nowMs ?? Date.now();
+      pruneConsumed(now);
       const rec = records.get(input.approvalId);
       if (!rec) {
         // لا سجل محلي: مثيل خادم آخر أنشأ الموافقة — يلزم توكن موقّع.
@@ -475,6 +499,31 @@ export function createApprovalStore(
           status: 404,
           message: "طلب الموافقة غير موجود أو انتهت صلاحيته على الخادم.",
         };
+      }
+      if (input.approvalToken) {
+        const decoded = decodeApprovalToken(input.approvalToken, key);
+        if (!decoded.ok) {
+          return {
+            ok: false,
+            status: decoded.reason === "signature" ? 403 : 400,
+            message:
+              decoded.reason === "signature"
+                ? "توقيع الموافقة غير صالح: لا يمكن قبول طلب معدّل أو مزوّر."
+                : "توكن الموافقة غير صالح أو تالف.",
+          };
+        }
+        if (
+          decoded.payload.approvalId !== rec.approvalId ||
+          decoded.payload.requestId !== rec.requestId ||
+          decoded.payload.toolCallId !== rec.toolCallId ||
+          decoded.payload.subjectId !== rec.subjectId
+        ) {
+          return {
+            ok: false,
+            status: 400,
+            message: "بيانات توكن الموافقة لا تطابق السجل المطلوب.",
+          };
+        }
       }
       if (rec.subjectId !== input.subjectId) {
         return {

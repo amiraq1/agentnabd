@@ -10,8 +10,13 @@
  * matching the Parallel connector's transport rules.
  */
 
+import { sanitizeErrorText } from "../chat.server.ts";
+import { readStreamChunkWithSignal } from "../upstream.server.ts";
+
 const SUPPORTED_PROTOCOLS = new Set(["2025-03-26", "2025-06-18", "2025-11-25"]);
 const CLIENT_INFO = { name: "agentnabd", version: "1" };
+export const MCP_MAX_RESPONSE_BYTES = 1024 * 1024;
+const MCP_MAX_CONTENT_CHARS = 64 * 1024;
 
 export class McpClientError extends Error {}
 
@@ -29,47 +34,108 @@ function decodeMessage(payload: string, requestId: number): Record<string, unkno
   } catch {
     throw new McpClientError("خادم MCP أعاد رسالة JSON غير صالحة");
   }
-  if (typeof message !== "object" || message === null || message.jsonrpc !== "2.0") {
+  if (typeof message !== "object" || message === null || Array.isArray(message) || message.jsonrpc !== "2.0") {
     throw new McpClientError("خادم MCP أعاد رسالة JSON-RPC غير صالحة");
   }
   if (message.id !== requestId) return null;
   if (message.error) {
-    throw new McpClientError(`خادم MCP أعاد خطأ: ${message.error.message ?? "unknown error"}`);
+    const msg = sanitizeErrorText(
+      typeof message.error.message === "string" ? message.error.message : "unknown error",
+    );
+    throw new McpClientError(`خادم MCP أعاد خطأ: ${msg}`);
   }
-  if (typeof message.result !== "object" || message.result === null) {
+  if (typeof message.result !== "object" || message.result === null || Array.isArray(message.result)) {
     throw new McpClientError("خادم MCP أعاد نتيجة بلا كائن result");
   }
   return message.result as Record<string, unknown>;
 }
 
-async function readResult(res: Response, requestId: number): Promise<Record<string, unknown>> {
-  const contentType = (res.headers.get("content-type") ?? "").split(";")[0]?.trim();
-  if (contentType === "application/json") {
-    const result = decodeMessage(await res.text(), requestId);
-    if (result === null) throw new McpClientError("خادم MCP أعاد معرف طلب غير مطابق");
-    return result;
+function normalizeSseBuffer(text: string, flush: boolean): string {
+  const withCrLf = text.replace(/\r\n/g, "\n");
+  return flush ? withCrLf.replace(/\r/g, "\n") : withCrLf.replace(/\r(?!$)/g, "\n");
+}
+
+function parseSseDataLines(frame: string, requestId: number): Record<string, unknown> | null {
+  const dataLines: string[] = [];
+  for (const line of frame.split("\n")) {
+    if (!line.startsWith("data:")) continue;
+    const afterColon = line.slice(5);
+    dataLines.push(afterColon.startsWith(" ") ? afterColon.slice(1) : afterColon);
   }
-  // SSE: اجمع أسطر data: حتى رسالة تحمل معرف الطلب.
-  const text = await res.text();
-  let data: string[] = [];
-  const flush = (): Record<string, unknown> | null => {
-    if (data.length === 0) return null;
-    const result = decodeMessage(data.join("\n"), requestId);
-    data = [];
-    return result;
-  };
-  for (const line of text.split("\n")) {
-    const trimmed = line.replace(/\r$/, "");
-    if (trimmed.startsWith("data:")) {
-      data.push(trimmed.slice(5).trimStart());
-    } else if (trimmed === "" && data.length > 0) {
-      const result = flush();
-      if (result !== null) return result;
+  if (dataLines.length === 0) return null;
+  return decodeMessage(dataLines.join("\n"), requestId);
+}
+
+async function readResult(
+  res: Response,
+  requestId: number,
+  signal: AbortSignal,
+): Promise<Record<string, unknown>> {
+  if (!res.body) {
+    throw new McpClientError("خادم MCP أعاد استجابة فارغة");
+  }
+  const contentType = (res.headers.get("content-type") ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let totalBytes = 0;
+
+  try {
+    if (contentType === "application/json") {
+      let jsonBuf = "";
+      while (true) {
+        const { done, value } = await readStreamChunkWithSignal(reader, signal);
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        totalBytes += value.byteLength;
+        if (totalBytes > MCP_MAX_RESPONSE_BYTES) {
+          throw new McpClientError("استجابة خادم MCP تتجاوز الحد المسموح");
+        }
+        jsonBuf += decoder.decode(value, { stream: true });
+      }
+      jsonBuf += decoder.decode();
+      const result = decodeMessage(jsonBuf, requestId);
+      if (result === null) throw new McpClientError("خادم MCP أعاد معرف طلب غير مطابق");
+      return result;
     }
+
+    // SSE: اقرأ تدريجياً وعُد فوراً عند أول رسالة تحمل معرف الطلب دون انتظار إغلاق البث.
+    let sseBuf = "";
+    while (true) {
+      const { done, value } = await readStreamChunkWithSignal(reader, signal);
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > MCP_MAX_RESPONSE_BYTES) {
+        throw new McpClientError("استجابة بث خادم MCP تتجاوز الحد المسموح");
+      }
+      sseBuf += decoder.decode(value, { stream: true });
+      sseBuf = normalizeSseBuffer(sseBuf, false);
+      let sep = sseBuf.indexOf("\n\n");
+      while (sep !== -1) {
+        const frame = sseBuf.slice(0, sep);
+        sseBuf = sseBuf.slice(sep + 2);
+        if (frame.trim()) {
+          const result = parseSseDataLines(frame, requestId);
+          if (result !== null) return result;
+        }
+        sep = sseBuf.indexOf("\n\n");
+      }
+    }
+
+    const tail = normalizeSseBuffer(sseBuf + decoder.decode(), true);
+    if (tail.trim()) {
+      for (const frame of tail.split("\n\n")) {
+        if (!frame.trim()) continue;
+        const result = parseSseDataLines(frame, requestId);
+        if (result !== null) return result;
+      }
+    }
+    throw new McpClientError("انتهى بث خادم MCP قبل وصول النتيجة");
+  } finally {
+    await reader.cancel().catch(() => {
+      /* ignore */
+    });
   }
-  const last = flush();
-  if (last !== null) return last;
-  throw new McpClientError("انتهى بث خادم MCP قبل وصول النتيجة");
 }
 
 export async function callMcpTool(options: {
@@ -106,10 +172,21 @@ export async function callMcpTool(options: {
       redirect: "manual",
     });
     if (res.status >= 300 && res.status < 400) {
+      await res.body?.cancel().catch(() => {
+        /* ignore */
+      });
       throw new McpClientError(`خادم MCP أعاد إعادة توجيه (HTTP ${res.status})؛ تحقّق من الرابط`);
     }
-    if (res.status === 202 && !withId) return null;
+    if (res.status === 202 && !withId) {
+      await res.body?.cancel().catch(() => {
+        /* ignore */
+      });
+      return null;
+    }
     if (!res.ok) {
+      await res.body?.cancel().catch(() => {
+        /* ignore */
+      });
       throw new McpClientError(`خادم MCP أعاد HTTP ${res.status}`);
     }
     const nextSession = res.headers.get("Mcp-Session-Id");
@@ -123,7 +200,7 @@ export async function callMcpTool(options: {
     { protocolVersion: protocol, capabilities: {}, clientInfo: CLIENT_INFO },
     true,
   );
-  const init = await readResult(initRes!, 1);
+  const init = await readResult(initRes!, 1, signal);
   const negotiated = typeof init.protocolVersion === "string" ? init.protocolVersion : "";
   if (!SUPPORTED_PROTOCOLS.has(negotiated)) {
     throw new McpClientError(`خادم MCP تفاوض على بروتوكول غير مدعوم: ${negotiated || "؟"}`);
@@ -134,13 +211,20 @@ export async function callMcpTool(options: {
     throw new McpClientError("خادم MCP لا يعلن قدرة الأدوات");
   }
   // 2. notifications/initialized
-  await post("notifications/initialized", {}, false);
+  const notifRes = await post("notifications/initialized", {}, false);
+  await notifRes?.body?.cancel().catch(() => {
+    /* ignore */
+  });
   // 3. tools/call
   const callRes = await post("tools/call", { name: toolName, arguments: args }, true);
-  const result = await readResult(callRes!, sequence);
+  const result = await readResult(callRes!, sequence, signal);
   const content = result.content as { text?: unknown }[] | undefined;
   const text = Array.isArray(content)
-    ? content.map((c) => (typeof c?.text === "string" ? c.text : "")).join("\n").trim()
+    ? content
+        .map((c) => (typeof c?.text === "string" ? c.text : ""))
+        .join("\n")
+        .trim()
+        .slice(0, MCP_MAX_CONTENT_CHARS)
     : "";
   return { contentText: text, isError: result.isError === true };
 }
