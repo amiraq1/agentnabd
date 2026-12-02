@@ -120,7 +120,13 @@ export interface Settings {
   temperature: number;
   systemPrompt: string;
   endpoint: string;
+  /** Firecrawl API key, entered by the user in Settings; stored only in this browser. */
+  firecrawlApiKey: string;
+  /** Parallel MCP server URL; empty disables MCP search. */
+  parallelMcpUrl: string;
 }
+
+export const DEFAULT_PARALLEL_MCP_URL = "https://mcp.parallel.ai/mcp";
 
 export interface DialogState {
   type: "tools" | "settings" | "project" | "preview" | "command" | "auth" | "templates";

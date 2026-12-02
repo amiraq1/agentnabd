@@ -29,6 +29,10 @@ export interface ContextBudgetInput {
   project?: string | null;
   systemPrompt?: string;
   temperature?: number;
+  /** Firecrawl API key (agent mode only); passes through to the server payload. */
+  firecrawlApiKey?: string;
+  /** Parallel MCP server URL (agent mode only); empty disables MCP search. */
+  parallelMcpUrl?: string;
   attachments?: string[];
   attachmentContext?: ContextAttachment[];
   messages: ContextMessage[];

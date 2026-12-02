@@ -69,6 +69,22 @@ export const ChatPayloadSchema = z
     toolPolicies: z.record(z.string().trim().max(32), ToolPolicySchema).optional(),
     systemPrompt: z.string().max(MAX_SYSTEM_PROMPT_CHARS).optional(),
     temperature: z.number().finite().min(0).max(2).optional(),
+    firecrawlApiKey: z.string().trim().max(200).optional(),
+    parallelMcpUrl: z
+      .string()
+      .trim()
+      .max(500)
+      .refine(
+        (v) => {
+          try {
+            return new URL(v).protocol === "https:";
+          } catch {
+            return false;
+          }
+        },
+        "رابط خادم MCP غير صالح: يلزم HTTPS",
+      )
+      .optional(),
     messages: z.array(ChatMessageSchema).min(1).max(MAX_MESSAGES),
     attachmentContext: z.array(AttachmentContextItemSchema).max(MAX_ATTACHMENTS).optional(),
   })

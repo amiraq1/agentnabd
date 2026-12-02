@@ -30,6 +30,7 @@ import {
 } from "lucide-react";
 import { MarkdownView } from "@/components/nabd/MarkdownView";
 import {
+  DEFAULT_PARALLEL_MCP_URL,
   FOCUSABLE,
   MODELS,
   SUGGESTIONS,
@@ -1697,7 +1698,7 @@ function SettingsDialog() {
       <div className="modal-head">
         <div>
           <h2>الإعدادات والربط</h2>
-          <p>المظهر، حرارة النموذج، ونقطة خادم Go.</p>
+          <p>المظهر، حرارة النموذج، نقطة خادم Go، ومفتاح Firecrawl ورابط Parallel MCP.</p>
         </div>
         <button className="icon-btn" type="button" aria-label="إغلاق" onClick={close}>
           <X />
@@ -1767,6 +1768,46 @@ function SettingsDialog() {
             onChange={(e) => setDraft({ ...draft, endpoint: e.target.value })}
           />
           <span className="field-label">الافتراضي /api/chat. النطاقات الخارجية تتطلب HTTPS، ومهلة الخمول 45 ثانية.</span>
+        </label>
+        <label>
+          <span className="field-label">مفتاح Firecrawl (اختياري)</span>
+          <input
+            className="field ltr"
+            dir="ltr"
+            type="password"
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
+            autoComplete="off"
+            placeholder="fc-…"
+            value={draft.firecrawlApiKey ?? ""}
+            onChange={(e) => setDraft({ ...draft, firecrawlApiKey: e.target.value })}
+          />
+          <span className="field-label">
+            يُحفظ في متصفحك فقط، ويُرسل للخادم مع طلبات وضع الوكيل فقط. عند ضبطه يجلب الوكيل الصفحات عبر
+            Firecrawl بصيغة Markdown (ينفع مع صفحات JavaScript)؛ وبدونه يبقى الجلب المباشر. الخطة المجانية
+            1,000 صفحة شهرياً وبلا بطاقة.
+          </span>
+        </label>
+        <label>
+          <span className="field-label">رابط خادم MCP — Parallel</span>
+          <input
+            className="field ltr"
+            dir="ltr"
+            type="url"
+            inputMode="url"
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
+            autoComplete="off"
+            placeholder="https://mcp.parallel.ai/mcp"
+            value={draft.parallelMcpUrl ?? DEFAULT_PARALLEL_MCP_URL}
+            onChange={(e) => setDraft({ ...draft, parallelMcpUrl: e.target.value })}
+          />
+          <span className="field-label">
+            الافتراضي خادم Parallel العام (بحث بلا مفتاح وبلا حساب). يُرسل للخادم مع طلبات وضع الوكيل فقط
+            ويشغّل بحث أداة الويب عبر MCP؛ امسحه لتعطيل بحث Parallel، أو ضع رابط خادم MCP آخر متوافق.
+          </span>
         </label>
       </div>
       <div className="modal-foot spread">

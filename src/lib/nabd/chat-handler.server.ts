@@ -128,6 +128,24 @@ export async function handleChatPost(
         toolPolicies[id] = "auto";
       }
     }
+    // مفتاح Firecrawl ورابط Parallel MCP يصلان مع الطلب فقط (من إعدادات المتصفح)
+    // ولا يُحفظان على الخادم؛ يُمرَّران لسياق الأدوات عبر env لهذا الطلب حصراً،
+    // فوق أي قيمة في البيئة.
+    const firecrawlKey = validated.data.firecrawlApiKey?.trim();
+    const parallelMcpUrl = validated.data.parallelMcpUrl?.trim();
+    const agentDeps = {
+      env,
+      fetchImpl,
+      timeouts: deps.timeouts,
+      ...deps.agentDeps,
+    };
+    if (firecrawlKey || parallelMcpUrl) {
+      agentDeps.env = {
+        ...(agentDeps.env ?? env),
+        ...(firecrawlKey ? { FIRECRAWL_API_KEY: firecrawlKey } : {}),
+        ...(parallelMcpUrl ? { PARALLEL_MCP_URL: parallelMcpUrl } : {}),
+      };
+    }
     return runAgentLoopStream({
       subjectId: auth.subjectId,
       requestedModelId,
@@ -136,12 +154,7 @@ export async function handleChatPost(
       attachments: validated.data.attachmentContext ?? [],
       initialMessages: messages,
       clientSignal: request.signal,
-      deps: {
-        env,
-        fetchImpl,
-        timeouts: deps.timeouts,
-        ...deps.agentDeps,
-      },
+      deps: agentDeps,
     });
   }
 

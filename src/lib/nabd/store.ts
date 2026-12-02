@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import { createJSONStorage, persist, type StateStorage } from "zustand/middleware";
 import {
+  DEFAULT_PARALLEL_MCP_URL,
   DEFAULT_TOOLS,
   LEGACY_STORAGE_KEY,
   MAX_PERSISTED_FILE_CHARS,
@@ -111,6 +112,8 @@ const DEFAULT_SETTINGS: Settings = {
   temperature: 0.4,
   systemPrompt: "أجب بالعربية بدقة هندسية ووضوح، واستعمل الجداول والأمثلة عند الحاجة.",
   endpoint: "/api/chat",
+  firecrawlApiKey: "",
+  parallelMcpUrl: DEFAULT_PARALLEL_MCP_URL,
 };
 
 function freshConversations(): Conversation[] {
@@ -259,6 +262,14 @@ async function* streamChatEvents(
     project: project?.name ?? null,
     systemPrompt: project?.prompt || state.settings.systemPrompt,
     temperature: state.settings.temperature,
+    // يُرسل مفتاح Firecrawl مع طلبات وضع الوكيل فقط؛ وضع المحادثة لا يستدعي أدوات.
+    firecrawlApiKey:
+      state.mode === "agent" ? state.settings.firecrawlApiKey?.trim() || undefined : undefined,
+    // رابط MCP كذلك — وضع الوكيل فقط؛ القيمة الفارغة تعني تعطيل بحث Parallel.
+    parallelMcpUrl:
+      state.mode === "agent"
+        ? (state.settings.parallelMcpUrl ?? DEFAULT_PARALLEL_MCP_URL).trim() || undefined
+        : undefined,
     attachments: attachments.map((file) => file.name),
     attachmentContext: attachments.map((file) => ({
       name: file.name,
@@ -864,6 +875,8 @@ export const useNabd = create<NabdState>()(
             temperature: Math.min(2, Math.max(0, Number(next.temperature) || 0)),
             systemPrompt: trimmedPrompt,
             endpoint: endpoint.value,
+            firecrawlApiKey: (next.firecrawlApiKey ?? "").trim().slice(0, 200),
+            parallelMcpUrl: (next.parallelMcpUrl ?? DEFAULT_PARALLEL_MCP_URL).trim().slice(0, 500),
           },
           dialog: null,
         });

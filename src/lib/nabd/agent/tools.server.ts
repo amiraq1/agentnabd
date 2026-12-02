@@ -7,6 +7,7 @@ import { Readable } from "node:stream";
 import { z } from "zod";
 import type { Policy, ToolImplementationStatus, ToolInfo } from "../catalog.ts";
 import { sanitizeErrorText } from "../chat.server.ts";
+import { callMcpTool } from "./mcp-client.server.ts";
 
 export type ToolPermissionLevel = "read" | "network" | "write" | "exec" | "external";
 
@@ -316,6 +317,131 @@ const NoopUnavailableSchema = z.object({
   input: z.string().optional(),
 });
 
+function isHttpsUrl(raw: string): boolean {
+  try {
+    return new URL(raw).protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+// ─── Firecrawl ───────────────────────────────────────────────────────────────
+
+type FirecrawlOutcome =
+  | { status: "scraped"; result: ToolResult }
+  | { status: "auth_failed"; result: ToolResult }
+  | { status: "fallback" };
+
+/**
+ * جلب صفحة عبر Firecrawl بصيغة Markdown (ينفع مع صفحات JavaScript والمحمية
+ * من البوتات). يُستدعى بعد التحقق من الرابط فقط؛ أي فشل غير فشل المصادقة
+ * يرجع fallback فيستخدم الجلب المباشر المثبَّت.
+ */
+async function fetchUrlViaFirecrawl(
+  fetchImpl: ToolExecutionContext["fetchImpl"],
+  url: string,
+  apiKey: string,
+  signal: AbortSignal,
+): Promise<FirecrawlOutcome> {
+  let res: Response;
+  try {
+    res = await fetchImpl("https://api.firecrawl.dev/v2/scrape", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({ url, formats: ["markdown"] }),
+      signal,
+    });
+  } catch {
+    return { status: "fallback" };
+  }
+  if (res.status === 401 || res.status === 403) {
+    return {
+      status: "auth_failed",
+      result: {
+        ok: false,
+        summary: "مفتاح Firecrawl مرفوض",
+        error: "رفضت Firecrawl مفتاح API (401/403). تحقّق من المفتاح في الإعدادات.",
+      },
+    };
+  }
+  if (!res.ok) return { status: "fallback" };
+  let json: unknown;
+  try {
+    json = await res.json();
+  } catch {
+    return { status: "fallback" };
+  }
+  const markdown = (json as { data?: { markdown?: unknown } })?.data?.markdown;
+  if (typeof markdown !== "string" || !markdown.trim()) return { status: "fallback" };
+  const content = markdown.trim().slice(0, 8_000);
+  return {
+    status: "scraped",
+    result: {
+      ok: true,
+      summary: `تم جلب ${new URL(url).hostname} عبر Firecrawl (${content.length} حرف)`,
+      data: { url, content },
+    },
+  };
+}
+
+/**
+ * بحث الويب عبر خادم MCP (Parallel افتراضياً): استدعاء أداة web_search
+ * وإعادة تعيين نتائجها لشكل نتائج Tavily نفسه (title/url/snippet).
+ * يُعيد ok:false مع نتيجة خطأ عربية عند أي فشل؛ المتصل يقرر السقوط لـ Tavily.
+ */
+async function searchViaParallelMcp(
+  ctx: ToolExecutionContext,
+  mcpUrl: string,
+  query: string,
+): Promise<{ ok: boolean; result: ToolResult }> {
+  const fail = (error: string): { ok: boolean; result: ToolResult } => ({
+    ok: false,
+    result: { ok: false, summary: "تعذّر البحث عبر Parallel", error },
+  });
+  let called: { contentText: string; isError: boolean };
+  try {
+    called = await callMcpTool({
+      endpoint: mcpUrl,
+      toolName: "web_search",
+      args: { objective: query, search_queries: [query] },
+      fetchImpl: ctx.fetchImpl,
+      signal: ctx.signal,
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "خطأ غير معروف";
+    return fail(`فشل بحث Parallel MCP: ${message}`);
+  }
+  if (called.isError || !called.contentText) {
+    return fail("أعاد خادم Parallel نتيجة خطأ أو فارغة");
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(called.contentText);
+  } catch {
+    return fail("أعاد خادم Parallel نتيجة بلا JSON صالح");
+  }
+  const rawResults = (parsed as { results?: unknown }).results;
+  const list = Array.isArray(rawResults) ? rawResults : [];
+  const mapped = list.slice(0, 5).map((r) => {
+    const item = (r ?? {}) as { title?: unknown; url?: unknown; excerpts?: unknown };
+    const excerpts = Array.isArray(item.excerpts)
+      ? item.excerpts.filter((e): e is string => typeof e === "string").join(" ")
+      : "";
+    return {
+      title: typeof item.title === "string" ? item.title : "",
+      url: typeof item.url === "string" ? item.url : "",
+      snippet: excerpts.slice(0, 400),
+    };
+  });
+  return {
+    ok: true,
+    result: { ok: true, summary: `أُرجعت ${mapped.length} نتائج بحث (Parallel)`, data: mapped },
+  };
+}
+
 export function createToolRegistry(): Record<string, ToolDefinition<any, ToolResult>> {
   return {
     files: {
@@ -427,9 +553,9 @@ export function createToolRegistry(): Record<string, ToolDefinition<any, ToolRes
     web: {
       id: "web",
       name: "الويب والتوثيق العام",
-      description: "جلب محتوى روابط HTTPS العامة مع حماية SSRF، أو البحث عند ضبط TAVILY_API_KEY",
+      description: "جلب محتوى روابط HTTPS العامة مع حماية SSRF (عبر Firecrawl بصيغة Markdown عند ضبط مفتاحه)، أو البحث عبر خادم Parallel MCP عند ضبط رابطه، وإلا عبر Tavily",
       implementationStatus: "partially_implemented",
-      availabilityNote: "متاحة جزئياً: جلب روابط HTTPS العامة الآمنة؛ البحث يتطلب TAVILY_API_KEY",
+      availabilityNote: "متاحة جزئياً: جلب روابط HTTPS العامة الآمنة (Firecrawl عند ضبط مفتاحه، وإلا الجلب المباشر)؛ البحث عبر Parallel MCP عند ضبط رابطه، وإلا يتطلب TAVILY_API_KEY",
       permissionLevel: "network",
       defaultPolicy: "ask",
       timeoutMs: 10_000,
@@ -450,16 +576,25 @@ export function createToolRegistry(): Record<string, ToolDefinition<any, ToolRes
           throw new DOMException("Aborted", "AbortError");
         }
         if (args.action === "search") {
+          if (!args.query) {
+            return { ok: false, summary: "مطلوب استعلام بحث", error: "query مطلوب" };
+          }
+          // Parallel MCP أولاً عند ضبط رابطه (بلا مفتاح في الخطة المجانية)؛
+          // وعند فشله يسقط لـ Tavily إن كان مهيأً.
+          const mcpUrl = ctx.env.PARALLEL_MCP_URL?.trim();
+          if (mcpUrl && isHttpsUrl(mcpUrl)) {
+            const parallel = await searchViaParallelMcp(ctx, mcpUrl, args.query);
+            if (parallel.ok) return parallel.result;
+            if (!ctx.env.TAVILY_API_KEY?.trim()) return parallel.result;
+            // وإلا يسقط لـ Tavily أدناه.
+          }
           const apiKey = ctx.env.TAVILY_API_KEY?.trim();
           if (!apiKey) {
             return {
               ok: false,
               summary: "محرك البحث غير مهيأ",
-              error: "محرك البحث غير مهيأ على الخادم (TAVILY_API_KEY غير مضبوط). استخدم fetch_url مع رابط HTTPS محدد.",
+              error: "محرك البحث غير مهيأ: اضبط رابط خادم MCP في الإعدادات أو TAVILY_API_KEY على الخادم. استخدم fetch_url مع رابط HTTPS محدد.",
             };
-          }
-          if (!args.query) {
-            return { ok: false, summary: "مطلوب استعلام بحث", error: "query مطلوب" };
           }
           const res = await ctx.fetchImpl("https://api.tavily.com/search", {
             method: "POST",
@@ -500,6 +635,22 @@ export function createToolRegistry(): Record<string, ToolDefinition<any, ToolRes
         }
         if (ctx.signal.aborted) {
           throw new DOMException("Aborted", "AbortError");
+        }
+
+        // Firecrawl أولاً عند ضبط مفتاحه (إعدادات المتصفح أو بيئة الخادم):
+        // Markdown جاهز حتى لصفحات JavaScript؛ الفشل غير فشل المصادقة
+        // يسقط للجلب المباشر المثبَّت أدناه.
+        const firecrawlKey = ctx.env.FIRECRAWL_API_KEY?.trim();
+        if (firecrawlKey) {
+          const viaFirecrawl = await fetchUrlViaFirecrawl(
+            ctx.fetchImpl,
+            check.url.href,
+            firecrawlKey,
+            ctx.signal,
+          );
+          if (viaFirecrawl.status === "scraped" || viaFirecrawl.status === "auth_failed") {
+            return viaFirecrawl.result;
+          }
         }
 
         // C4: الاتصال بالعنوان المُتحقَّق منه فقط — لا إعادة تحليل DNS بين الفحص والجلب.

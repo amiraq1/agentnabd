@@ -1066,6 +1066,147 @@ describe("NABD-001 — Tool Registry, Zod Validation, SSRF & Path Safety", () =>
     assert.equal(seen.aborted, false);
     if (result.ok) assert.match(result.summary, /example\.com/);
   });
+
+  it("uses Firecrawl scrape (Markdown) for fetch_url when FIRECRAWL_API_KEY is set", async () => {
+    const registry = createToolRegistry();
+    let pinnedCalls = 0;
+    const pinned: PinnedRequest = async () => {
+      pinnedCalls += 1;
+      return new Response("should not be called", { status: 200 });
+    };
+    const firecrawlFetch = (async () =>
+      new Response(JSON.stringify({ success: true, data: { markdown: "# Docs\n\nHello from Firecrawl" } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })) as typeof fetch;
+
+    const result = await registry.web!.execute!(
+      { action: "fetch_url", url: "https://example.com/docs" },
+      {
+        requestId: "r1",
+        subjectId: "u1",
+        signal: new AbortController().signal,
+        attachments: [],
+        env: { FIRECRAWL_API_KEY: "fc-test-key" },
+        fetchImpl: firecrawlFetch,
+        dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
+        pinnedRequestImpl: pinned,
+      },
+    );
+
+    assert.equal(result.ok, true);
+    assert.equal(pinnedCalls, 0, "Firecrawl must replace the pinned fetch when a key is set");
+    if (result.ok) {
+      assert.match(result.summary, /Firecrawl/);
+      assert.equal((result.data as { content: string }).content, "# Docs\n\nHello from Firecrawl");
+    }
+  });
+
+  it("reports a rejected Firecrawl key instead of silently falling back", async () => {
+    const registry = createToolRegistry();
+    const deniedFetch = (async () =>
+      new Response(JSON.stringify({ success: false, error: "Unauthorized" }), {
+        status: 401,
+        headers: { "content-type": "application/json" },
+      })) as typeof fetch;
+
+    const result = await registry.web!.execute!(
+      { action: "fetch_url", url: "https://example.com/docs" },
+      {
+        requestId: "r1",
+        subjectId: "u1",
+        signal: new AbortController().signal,
+        attachments: [],
+        env: { FIRECRAWL_API_KEY: "fc-bad-key" },
+        fetchImpl: deniedFetch,
+        dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
+      },
+    );
+
+    assert.equal(result.ok, false);
+    if (!result.ok) assert.match(result.summary, /Firecrawl/);
+  });
+
+  it("searches the web via Parallel MCP when PARALLEL_MCP_URL is set", async () => {
+    const registry = createToolRegistry();
+    const seen: string[] = [];
+    const mcpFetch = (async (_url: unknown, init?: { headers?: Record<string, string>; body?: string }) => {
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      seen.push(String(body.method ?? "?"));
+      if (body.method === "initialize") {
+        return new Response(
+          `event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "Parallel MCP", version: "" } } })}\n\n`,
+          { status: 200, headers: { "content-type": "text/event-stream", "Mcp-Session-Id": "s-9" } },
+        );
+      }
+      if (body.method === "notifications/initialized") return new Response(null, { status: 202 });
+      const results = {
+        search_id: "search_1",
+        results: [
+          { url: "https://example.com/a", title: "A", excerpts: ["first excerpt"] },
+          { url: "https://example.com/b", title: "B", excerpts: ["second excerpt"] },
+        ],
+      };
+      return new Response(
+        `event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { content: [{ text: JSON.stringify(results) }], isError: false } })}\n\n`,
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      );
+    }) as typeof fetch;
+
+    const result = await registry.web!.execute!(
+      { action: "search", query: "Firecrawl" },
+      {
+        requestId: "r1",
+        subjectId: "u1",
+        signal: new AbortController().signal,
+        attachments: [],
+        env: { PARALLEL_MCP_URL: "https://mcp.parallel.ai/mcp" },
+        fetchImpl: mcpFetch,
+      },
+    );
+
+    assert.equal(result.ok, true);
+    assert.deepEqual(seen, ["initialize", "notifications/initialized", "tools/call"]);
+    if (result.ok) {
+      assert.match(result.summary, /Parallel/);
+      const data = result.data as { title: string; url: string; snippet: string }[];
+      assert.equal(data.length, 2);
+      assert.equal(data[0]?.url, "https://example.com/a");
+      assert.equal(data[0]?.snippet, "first excerpt");
+    }
+  });
+
+  it("falls back to Tavily when Parallel MCP fails and a Tavily key is set", async () => {
+    const registry = createToolRegistry();
+    const mixedFetch = (async (url: unknown) => {
+      if (String(url).includes("api.tavily.com")) {
+        return new Response(
+          JSON.stringify({ results: [{ title: "T", url: "https://example.com/t", content: "tavily snippet" }] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("mcp down", { status: 500 });
+    }) as typeof fetch;
+
+    const result = await registry.web!.execute!(
+      { action: "search", query: "Firecrawl" },
+      {
+        requestId: "r1",
+        subjectId: "u1",
+        signal: new AbortController().signal,
+        attachments: [],
+        env: { PARALLEL_MCP_URL: "https://mcp.parallel.ai/mcp", TAVILY_API_KEY: "tv-test" },
+        fetchImpl: mixedFetch,
+      },
+    );
+
+    assert.equal(result.ok, true);
+    if (result.ok) {
+      const data = result.data as { title: string; url: string; snippet: string }[];
+      assert.equal(data[0]?.url, "https://example.com/t");
+      assert.equal(data[0]?.snippet, "tavily snippet");
+    }
+  });
 });
 
 describe("NABD-001 — Server-Side Agent Loop, Approval Gates & Loop Limits", () => {
