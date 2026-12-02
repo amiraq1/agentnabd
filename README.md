@@ -45,8 +45,19 @@ npm run build                         # vite build ثم db:migrate
 | `DATABASE_URL` | لا | Postgres/Neon؛ بدونه PGLite داخل العملية (غير مناسب للنشر) |
 | `UNOROUTER_API_KEY` / `UNOROUTER_BASE_URL` | لا | مزوّد المحادثة السحابي |
 | `LOCAL_LLM_BASE_URL` / `LOCAL_LLM_MODEL` / `LOCAL_LLM_API_KEY` | لا | نموذج محلي معزول تماماً عن السحابة |
-| `TAVILY_API_KEY` / `GITHUB_TOKEN` | لا | أدوات البحث وGitHub |
+| `TAVILY_API_KEY` / `GITHUB_TOKEN` | لا | أدوات البحث وGitHub (`GITHUB_TOKEN` إلزامي للكتابة بصلاحية Contents/PR فقط) |
+| `NABD_GITHUB_WRITE_ALLOWLIST` | لا | قائمة `owner/repo[,owner/repo]` المسموح بالكتابة إليها (أي صيغة خاطئة ترفض كل الكتابات) |
 | `NABD_TRUST_PROXY` / `NABD_ALLOWED_ORIGINS` | لا | الثقة بترويسات البروكسي والأصول المسموحة |
+
+## أداة GitHub والكتابة الآمنة
+
+تدعم أداة `github` القراءة (`repo_info`، `list_issues`، `read_file`) والكتابة عبر REST API فقط دون `git` محلي وفق التدفق الآمن:
+
+1. **إنشاء فرع ميزة (`create_branch`)** ثم **إنشاء/تحديث ملف (`upsert_file`)** على ذلك الفرع ثم **فتح طلب سحب (`create_pull_request`)** (الافتراضي `draft: true`).
+2. **الموافقة إلزامية دائماً:** كل عمليات الكتابة تمر عبر بوابة الموافقة الموقّعة (`ask`) حتى عند ضبط سياسة الأداة على `auto` (وتُرفض فوراً إذا كانت السياسة `off`).
+3. **الفروع والمسارات المحمية:** يُمنع استهداف `main`/`master` أو `default_branch` الفعلي أو مسارات `.github/workflows/**` أو تضمين أسرار/توكنات.
+4. **الحدود:** محتوى الملف ≤ `256 KiB` UTF-8، رسالة الاعتماد `1–500` حرفاً، عنوان PR ≤ `256` حرفاً، وصف PR ≤ `16 KiB`.
+5. **قائمة السماح (`NABD_GITHUB_WRITE_ALLOWLIST`):** عند تركها فارغة تعتمد الحماية على نطاق التوكن وبوابة الموافقة؛ وعند ضبطها يجب أن تكون `owner/repo[,owner/repo]` بدقة دون wildcards.
 
 ## ملاحظات معمارية
 
