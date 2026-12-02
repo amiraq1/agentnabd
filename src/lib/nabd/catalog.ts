@@ -73,6 +73,8 @@ export interface ApprovalGate {
   argsHash?: string;
   expiresAt?: number;
   validatedArgs?: Record<string, unknown>;
+  /** معاينة منظّمة ومحدودة الحجم للعمليات ذات الأثر الجانبي. */
+  preview?: Record<string, unknown>;
   /** توقيع الخادم الذي يسمح باستئناف الموافقة على أي مثيل (HMAC-SHA256). */
   approvalToken?: string;
 }
@@ -227,10 +229,11 @@ export const DEFAULT_TOOLS: ToolInfo[] = [
   {
     id: "github",
     name: "تكامل GitHub",
-    desc: "قراءة بيانات المستودعات والمشكلات والملفات العامة (قراءة فقط)",
+    desc: "قراءة المستودعات والمشكلات والملفات، وإنشاء فرع وتعديل ملف وفتح PR بموافقة إلزامية",
     policy: "ask",
     implementationStatus: "partially_implemented",
-    availabilityNote: "متاحة جزئياً: قراءة عامة فقط عبر GitHub API (بدون تعديل أو دمج)",
+    availabilityNote:
+      "متاحة جزئياً: قراءة، وإنشاء فرع/تعديل ملف/فتح PR بموافقة المستخدم دائماً (بدون حذف أو دمج أو كتابة على main)",
   },
   {
     id: "terminal",

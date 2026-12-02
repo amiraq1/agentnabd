@@ -19,6 +19,7 @@ export const ApprovalGateSchema = z.object({
   argsHash: z.string().optional(),
   expiresAt: z.number().optional(),
   validatedArgs: z.record(z.string(), z.unknown()).optional(),
+  preview: z.record(z.string(), z.unknown()).optional(),
   approvalToken: z.string().optional(),
 });
 
@@ -93,6 +94,7 @@ export const SseEventSchema = z.discriminatedUnion("type", [
     durationMs: z.number(),
     summary: z.string(),
     error: z.string().optional(),
+    errorCode: z.string().optional(),
     executionId: z.string().optional(),
     source: z.string().optional(),
     status: z
@@ -215,6 +217,7 @@ export type SseEvent =
       durationMs: number;
       summary: string;
       error?: string;
+      errorCode?: string;
       executionId?: string;
       source?: string;
       status?:

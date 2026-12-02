@@ -63,7 +63,7 @@ export type VerifyApprovalResult =
 /** بادئة صيغة التوكن الموقّع — تغييرها يبطل كل التوكنات القديمة عمداً. */
 const APPROVAL_TOKEN_VERSION = "v1";
 const APPROVAL_TOKEN_MAX_CHARS = 400_000;
-const APPROVAL_TOKEN_MAX_INFLATED_BYTES = 512 * 1024;
+const APPROVAL_TOKEN_MAX_INFLATED_BYTES = 768 * 1024;
 const ANTI_REPLAY_MAX_ENTRIES = 5_000;
 
 function canonicalize(value: unknown): unknown {
