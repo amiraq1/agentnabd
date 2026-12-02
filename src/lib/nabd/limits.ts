@@ -31,4 +31,13 @@ export const TOTAL_REQUEST_DEADLINE_MS = 300_000;
 
 /** حدود محرك الوكيل (NABD-001). */
 export const MAX_AGENT_LOOPS = 5;
+export const MAX_AGENT_TOOL_CALLS = 12;
+export const MAX_AGENT_CONCURRENCY = 3;
+export const DEFAULT_TOOL_TIMEOUT_MS = 10_000;
+export const MAX_TOOL_TIMEOUT_MS = 25_000;
+export const MAX_TOOL_RESULT_BYTES = 8_192;
+export const MAX_TOTAL_TOOL_OUTPUT_BYTES = 32_768;
+export const MAX_TOOL_RETRIES_PER_CALL = 2;
+export const MAX_AGENT_TOTAL_RETRIES = 4;
+export const MAX_TOOL_REPAIR_ATTEMPTS = 2;
 export const APPROVAL_TTL_MS = 5 * 60_000;

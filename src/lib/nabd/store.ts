@@ -462,6 +462,11 @@ async function consumeSseIntoMessage(
           })),
           terminalLog: `${c.terminalLog ? `${c.terminalLog}\n` : ""}[GATE_RESOLVED] approved=${String(ev.approved)}`,
         }));
+      } else if (ev.type === "tool_progress") {
+        updateConv(convId, (c) => ({
+          ...c,
+          terminalLog: `${c.terminalLog ? `${c.terminalLog}\n` : ""}[TOOL_PROGRESS] ${ev.toolId}: ${ev.message}`,
+        }));
       } else if (ev.type === "tool_result") {
         updateConv(convId, (c) => ({
           ...c,

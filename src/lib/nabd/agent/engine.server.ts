@@ -7,7 +7,6 @@ import {
 } from "../chat.server.ts";
 import { CLOUD_FALLBACKS, CLOUD_MODEL_MAP } from "../chat-handler.server.ts";
 import {
-  MAX_AGENT_LOOPS,
   MAX_OUTPUT_TOKENS,
   STREAM_IDLE_TIMEOUT_MS,
   TOTAL_REQUEST_DEADLINE_MS,
@@ -25,9 +24,26 @@ import {
 } from "../upstream.server.ts";
 import {
   defaultApprovalStore,
+  hashToolArgs,
   type ApprovalRecord,
   type ApprovalStore,
 } from "./approvals.server.ts";
+import {
+  buildExecutionLedger,
+  buildToolResultEnvelope,
+  computeRetryDelayMs,
+  hasCrossCallDependency,
+  mapToolStatusToStepStatus,
+  projectEnvelopeForModel,
+  resolveAgentBudgets,
+  shrinkOldToolOutputsInMessages,
+  transitionExecutionState,
+  type AgentBudgetsConfig,
+  type ExecutionRecord,
+  type ToolExecutionState,
+  type ToolResultEnvelope,
+  type ToolResultStatus,
+} from "./pipeline.server.ts";
 import {
   createToolRegistry,
   toOpenAiToolSpecs,
@@ -38,6 +54,15 @@ import {
 } from "./tools.server.ts";
 
 const MAX_UPSTREAM_BUFFER_BYTES = 2 * 1024 * 1024;
+const KEEP_ALIVE_INTERVAL_MS = 10_000;
+
+export interface AgentRunMetrics {
+  requestId: string;
+  toolDefinitionBytes: number;
+  totalToolCalls: number;
+  totalResultBytes: number;
+  executions: ExecutionRecord[];
+}
 
 export interface AgentEngineDeps {
   env?: NodeJS.ProcessEnv;
@@ -46,6 +71,14 @@ export interface AgentEngineDeps {
   approvalStore?: ApprovalStore;
   timeouts?: UpstreamTimeouts;
   maxLoops?: number;
+  budgets?: AgentBudgetsConfig;
+  clock?: {
+    now(): number;
+    sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
+  };
+  rng?: () => number;
+  idGenerator?: () => string;
+  metricsLogger?: (metrics: AgentRunMetrics) => void;
   workspaceRoot?: string;
   dnsLookup?: (hostname: string) => Promise<{ address: string; family: number }[]>;
   /** جالب HTTPS مثبَّت على IP مُتحقَّق منه (يُستبدل في الاختبارات). */
@@ -331,7 +364,7 @@ async function executeLlmTurn(options: {
       lastStatus = connectTimedOut ? 504 : 503;
       lastError = connectTimedOut
         ? `انتهت مهلة الاتصال بالنموذج (${Math.round(connectTimeoutMs / 1000)} ثانية).`
-        : sanitizeErrorText(err instanceof Error ? err.message : String(err));
+        : sanitizeErrorText(err instanceof Error ? err.message : String(err), 280, options.env);
       fallbackReason = lastError;
       continue;
     }
@@ -610,7 +643,7 @@ async function executeLlmTurn(options: {
           ? `انقطع البث بسبب خمول المزوّد لأكثر من ${Math.round(idleTimeoutMs / 1000)} ثانية.`
           : totalExpired
             ? "انتهى الوقت الإجمالي المسموح للطلب قبل اكتمال الاستجابة."
-            : sanitizeErrorText(err instanceof Error ? err.message : String(err));
+            : sanitizeErrorText(err instanceof Error ? err.message : String(err), 280, options.env);
       attemptError = {
         status: ttfbTimedOut || idleTimedOut || totalExpired ? 504 : 502,
         message: errMsg,
@@ -692,6 +725,97 @@ async function executeLlmTurn(options: {
   };
 }
 
+function redactValueSecrets(value: unknown, env: NodeJS.ProcessEnv): unknown {
+  if (typeof value === "string") {
+    return sanitizeErrorText(value, Math.max(value.length, 400), env);
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => redactValueSecrets(item, env));
+  }
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = redactValueSecrets(v, env);
+    }
+    return out;
+  }
+  return value;
+}
+
+function defaultEngineSleep(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) {
+    return Promise.reject(new DOMException("Aborted", "AbortError"));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException("Aborted", "AbortError"));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function resolveStrictToolPolicy(
+  tool: ToolDefinition<any, ToolResult> | undefined,
+  policies: Record<string, unknown>,
+  toolId: string,
+):
+  | { ok: true; policy: "auto" | "ask" }
+  | { ok: false; status: "unavailable" | "denied"; reason: string } {
+  if (!tool || !tool.execute || tool.implementationStatus === "not_implemented") {
+    return {
+      ok: false,
+      status: "unavailable",
+      reason: `الأداة "${toolId}" غير منفّذة أو غير متاحة على الخادم.`,
+    };
+  }
+  const hasOverride = Object.prototype.hasOwnProperty.call(policies, tool.id);
+  const candidate = hasOverride ? policies[tool.id] : tool.defaultPolicy;
+  if (candidate === "off") {
+    return {
+      ok: false,
+      status: "denied",
+      reason: `الأداة "${tool.name}" معطلة وفق صلاحيات الجلسة.`,
+    };
+  }
+  if (candidate !== "auto" && candidate !== "ask") {
+    // Fail-closed (I4): missing or invalid policy never falls back to execution.
+    return {
+      ok: false,
+      status: "denied",
+      reason: `سياسة الأداة "${tool.name}" غير صالحة (fail-closed).`,
+    };
+  }
+  return { ok: true, policy: candidate };
+}
+
+function classifyToolOutcomeStatus(execRes: ToolResult): ToolResultStatus {
+  if (execRes.ok) {
+    if (execRes.statusHint === "empty") return "empty";
+    if (execRes.statusHint === "partial") return "partial";
+    return "success";
+  }
+  return "failed";
+}
+
+interface ResumedPostGateResult {
+  toolCallId: string;
+  toolId: string;
+  ok: boolean;
+  durationMs: number;
+  summary: string;
+  error?: string;
+  toolMessageContent: string;
+  executionId?: string;
+  source?: string;
+  status?: ToolResultStatus;
+  truncation?: { truncated: boolean; originalBytes: number; keptBytes: number };
+}
+
 /**
  * تشغيل حلقة الوكيل على الخادم مع أدوات محكومة بـ Zod وبوابات موافقة خادمية حقيقية.
  */
@@ -712,15 +836,9 @@ export async function runAgentLoopStream(options: {
     messages: LlmMessage[];
     remainingToolCalls: { id: string; name: string; arguments: string }[];
     priorToolMessages: { tool_call_id: string; content: string }[];
-    executedFirstCallResult?: {
-      toolCallId: string;
-      toolId: string;
-      ok: boolean;
-      durationMs: number;
-      summary: string;
-      error?: string;
-      toolMessageContent: string;
-    };
+    deniedCallHashes?: string[];
+    executedFirstCallResult?: ResumedPostGateResult;
+    postGateToolResults?: ResumedPostGateResult[];
     approvalResolutionEvent?: {
       approvalId: string;
       toolCallId: string;
@@ -734,10 +852,21 @@ export async function runAgentLoopStream(options: {
   const fetchImpl = deps.fetchImpl ?? fetch;
   const registry = deps.registry ?? createToolRegistry();
   const approvalStore = deps.approvalStore ?? defaultApprovalStore;
-  const maxLoops = deps.maxLoops ?? MAX_AGENT_LOOPS;
-  const requestId = options.requestId ?? randomUUID();
-  const totalDeadlineBudgetMs = deps.timeouts?.totalDeadlineMs ?? TOTAL_REQUEST_DEADLINE_MS;
-  const requestStartedAt = Date.now();
+  const budgets = resolveAgentBudgets(
+    deps.budgets,
+    deps.maxLoops,
+    deps.timeouts?.totalDeadlineMs,
+  );
+  const maxLoops = budgets.maxTurns;
+  const clock = {
+    now: deps.clock?.now ?? Date.now,
+    sleep: deps.clock?.sleep ?? defaultEngineSleep,
+  };
+  const rng = deps.rng ?? Math.random;
+  const idGenerator = deps.idGenerator ?? randomUUID;
+  const requestId = options.requestId ?? idGenerator();
+  const totalDeadlineBudgetMs = budgets.runDeadlineMs;
+  const requestStartedAt = clock.now();
 
   // صقل خطة البداية الحقيقية
   const planSteps: PlanStep[] = options.resumeState?.planSteps
@@ -759,10 +888,15 @@ export async function runAgentLoopStream(options: {
       );
 
   const toolSpecs = toOpenAiToolSpecs(options.toolPolicies, registry);
+  const toolDefinitionBytes = Buffer.byteLength(JSON.stringify(toolSpecs), "utf8");
   const encoder = new TextEncoder();
   const streamCtl = new AbortController();
-  const onParentAbort = () => streamCtl.abort(options.clientSignal.reason);
+  const onParentAbort = () => {
+    approvalStore.invalidateRun(requestId);
+    streamCtl.abort(options.clientSignal.reason);
+  };
   if (options.clientSignal.aborted) {
+    approvalStore.invalidateRun(requestId);
     streamCtl.abort(options.clientSignal.reason);
   } else {
     options.clientSignal.addEventListener("abort", onParentAbort, { once: true });
@@ -770,24 +904,70 @@ export async function runAgentLoopStream(options: {
   let streamClosed = false;
   let terminalEmitted = false;
 
+  // Run-scoped state (never cached across runs or users)
+  const readOnlyCache = new Map<string, ToolResultEnvelope>();
+  const failedCallCounts = new Map<string, number>();
+  const repairAttemptsByTool = new Map<string, number>();
+  const deniedCallHashes = new Set<string>(options.resumeState?.deniedCallHashes ?? []);
+  const executionRecords: ExecutionRecord[] = [];
+  let toolCallsAttempted = 0;
+  let totalRetriesUsed = 0;
+  let totalResultBytes = 0;
+
+  const emitMetrics = () => {
+    const payload: AgentRunMetrics = {
+      requestId,
+      toolDefinitionBytes,
+      totalToolCalls: executionRecords.length,
+      totalResultBytes,
+      executions: executionRecords.map((r) => ({ ...r })),
+    };
+    deps.metricsLogger?.(payload);
+    if (!deps.metricsLogger && env.NABD_LOG_METRICS === "true") {
+      console.info(
+        JSON.stringify({
+          event: "nabd_agent_metrics",
+          requestId,
+          toolDefinitionBytes,
+          totalToolCalls: payload.totalToolCalls,
+          totalResultBytes,
+        }),
+      );
+    }
+  };
+
+  const buildRunSummary = () => ({
+    totalCalls: executionRecords.length,
+    succeeded: executionRecords.filter((e) => e.state === "SUCCEEDED").length,
+    failed: executionRecords.filter((e) => e.state === "FAILED").length,
+    denied: executionRecords.filter((e) => e.state === "DENIED").length,
+    timedOut: executionRecords.filter((e) => e.state === "TIMED_OUT").length,
+  });
+
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
+      const emitRaw = (raw: string) => {
+        if (streamClosed) return;
+        try {
+          controller.enqueue(encoder.encode(raw));
+        } catch {
+          streamClosed = true;
+        }
+      };
+
       const emit = (ev: Parameters<typeof formatSseEvent>[0]) => {
         if (streamClosed) return;
         if (ev.type === "done" || ev.type === "error") {
           if (terminalEmitted) return;
           terminalEmitted = true;
         }
-        try {
-          controller.enqueue(encoder.encode(formatSseEvent(ev)));
-        } catch {
-          streamClosed = true;
-        }
+        emitRaw(formatSseEvent(ev));
       };
 
       const closeStream = () => {
         if (streamClosed) return;
         streamClosed = true;
+        emitMetrics();
         try {
           controller.close();
         } catch {
@@ -823,136 +1003,256 @@ export async function runAgentLoopStream(options: {
         pendingToolCalls: { id: string; name: string; arguments: string }[],
         priorToolMessages: { tool_call_id: string; content: string }[],
       ): Promise<
-        | { status: "executed"; toolMessage: { tool_call_id: string; content: string } }
+        | { status: "executed"; toolMessage: { tool_call_id: string; content: string }; budgetExhausted?: boolean }
         | { status: "awaiting_approval" }
       > => {
+        const startedAt = clock.now();
+        const executionId = `ex_${idGenerator().slice(0, 12)}`;
         const tool = registry[call.name];
-        if (!tool || !tool.execute || tool.implementationStatus === "not_implemented") {
-          const msg = `الأداة "${call.name}" غير منفّذة أو غير متاحة على الخادم.`;
-          planSteps.push({
-            title: `رفض أداة غير متاحة: ${call.name}`,
-            tool: call.name,
-            status: "denied",
-            duration: "0ms",
-            detail: msg,
+        const source = tool?.source ?? "native";
+        const permissionLevel = tool?.permissionLevel;
+        let state: ToolExecutionState = "PENDING";
+        let argsHash = "unvalidated";
+
+        const finishEnvelope = (input: {
+          nextState: ToolExecutionState;
+          status: ToolResultStatus;
+          summary: string;
+          data?: unknown;
+          error?: {
+            code: string;
+            origin: "validation" | "policy" | "transport" | "tool" | "timeout";
+            retryable: boolean;
+            message: string;
+          };
+          stepTitle: string;
+          sideEffecting?: boolean;
+          cached?: boolean;
+          emitPlanUpdate?: boolean;
+          recordStep?: boolean;
+        }) => {
+          state = transitionExecutionState(state, input.nextState);
+          const endedAt = clock.now();
+          const envelope = buildToolResultEnvelope({
+            executionId,
+            toolCallId: call.id,
+            toolId: call.name,
+            source,
+            status: input.status,
+            summary: input.summary,
+            data: input.data,
+            error: input.error,
+            startedAt,
+            endedAt,
+            maxResultBytes: budgets.maxResultBytes,
+            sideEffecting: input.sideEffecting,
+            cached: input.cached,
+            env,
           });
+          totalResultBytes += envelope.truncation.keptBytes;
+
+          executionRecords.push({
+            executionId,
+            toolCallId: call.id,
+            toolId: call.name,
+            source,
+            argsHash,
+            state,
+            status: envelope.status,
+            startedAt,
+            endedAt,
+            durationMs: envelope.timing.durationMs,
+            summary: envelope.summary,
+            ...(envelope.error ? { errorCode: envelope.error.code } : {}),
+          });
+
+          if (input.recordStep !== false) {
+            planSteps.push({
+              title: input.stepTitle,
+              tool: call.name,
+              status: mapToolStatusToStepStatus(envelope.status),
+              duration: `${envelope.timing.durationMs}ms`,
+              detail: envelope.error?.message ?? envelope.summary,
+            });
+          }
+
           emit({
             type: "tool_result",
             toolCallId: call.id,
             toolId: call.name,
-            ok: false,
-            durationMs: 0,
-            summary: msg,
-            error: msg,
+            ok: envelope.ok,
+            durationMs: envelope.timing.durationMs,
+            summary: envelope.summary,
+            ...(envelope.error ? { error: envelope.error.message } : {}),
+            executionId,
+            source,
+            status: envelope.status,
+            truncation: envelope.truncation,
           });
-          emit({
-            type: "agent_plan",
-            plan: { status: "running", steps: [...planSteps], pendingApproval: null },
-          });
+
+          if (input.emitPlanUpdate !== false) {
+            emit({
+              type: "agent_plan",
+              plan: { status: "running", steps: [...planSteps], pendingApproval: null },
+            });
+          }
+
           return {
-            status: "executed",
+            status: "executed" as const,
             toolMessage: {
               tool_call_id: call.id,
-              content: JSON.stringify({ ok: false, error: msg }),
+              content: formatToolMessageContent(
+                call.name,
+                projectEnvelopeForModel(envelope) as unknown as ToolResult,
+                permissionLevel,
+              ),
             },
           };
+        };
+
+        if (streamCtl.signal.aborted) {
+          return finishEnvelope({
+            nextState: "CANCELLED",
+            status: "cancelled",
+            summary: "أُلغي تنفيذ الأداة بطلب من العميل",
+            error: {
+              code: "cancelled",
+              origin: "transport",
+              retryable: false,
+              message: "تم إلغاء الطلب قبل بدء التنفيذ.",
+            },
+            stepTitle: `إلغاء ${call.name}`,
+          });
         }
 
-        // تحقق من صحة JSON والمعاملات بـ Zod
+        // Enforce I6 max tool calls budget before executing while preserving I7 per tool_call_id.
+        if (toolCallsAttempted >= budgets.maxToolCalls) {
+          const msg = `تجاوزت الجلسة الحد الأقصى لاستدعاءات الأدوات (${budgets.maxToolCalls}).`;
+          const res = finishEnvelope({
+            nextState: "FAILED",
+            status: "unavailable",
+            summary: msg,
+            error: { code: "tool_budget_exhausted", origin: "policy", retryable: false, message: msg },
+            stepTitle: `بلوغ حد الأدوات: ${call.name}`,
+          });
+          return { ...res, budgetExhausted: true };
+        }
+        toolCallsAttempted += 1;
+
+        state = transitionExecutionState(state, "VALIDATING");
+
+        // Enforce strict policy + implementation status (I4 fail-closed)
+        const policyCheck = resolveStrictToolPolicy(tool, options.toolPolicies, call.name);
+        if (!policyCheck.ok) {
+          return finishEnvelope({
+            nextState: policyCheck.status === "denied" ? "DENIED" : "FAILED",
+            status: policyCheck.status,
+            summary: policyCheck.reason,
+            error: {
+              code: policyCheck.status,
+              origin: "policy",
+              retryable: false,
+              message: policyCheck.reason,
+            },
+            stepTitle:
+              policyCheck.status === "denied"
+                ? `تعطيل أداة: ${call.name}`
+                : `رفض أداة غير متاحة: ${call.name}`,
+          });
+        }
+
+        const safeTool = tool!;
+        // تحقق من صحة JSON والمعاملات بـ Zod + cap validation repairs per tool
         let rawArgs: unknown;
         try {
           rawArgs = call.arguments ? JSON.parse(call.arguments) : {};
         } catch {
-          const errMsg = "معاملات الأداة ليست JSON صالحاً.";
-          emit({
-            type: "tool_result",
-            toolCallId: call.id,
-            toolId: tool.id,
-            ok: false,
-            durationMs: 0,
+          const attempts = (repairAttemptsByTool.get(safeTool.id) ?? 0) + 1;
+          repairAttemptsByTool.set(safeTool.id, attempts);
+          const exhaustedRepairs = attempts > budgets.maxRepairAttemptsPerTool;
+          const errMsg = exhaustedRepairs
+            ? `تجاوزت محاولات إصلاح معاملات "${safeTool.id}" الحد المسموح (${budgets.maxRepairAttemptsPerTool}). توقف عن إعادة الاستدعاء بمعاملات تالفة.`
+            : "معاملات الأداة ليست JSON صالحاً؛ أعد صياغة المعاملات بصيغة JSON صالحة.";
+          return finishEnvelope({
+            nextState: exhaustedRepairs ? "DENIED" : "FAILED",
+            status: exhaustedRepairs ? "denied" : "failed",
             summary: errMsg,
-            error: errMsg,
-          });
-          return {
-            status: "executed",
-            toolMessage: {
-              tool_call_id: call.id,
-              content: JSON.stringify({ ok: false, error: errMsg }),
+            error: {
+              code: exhaustedRepairs ? "repair_limit_exceeded" : "invalid_json_args",
+              origin: "validation",
+              retryable: false,
+              message: errMsg,
             },
-          };
+            stepTitle: `معاملات غير صالحة: ${safeTool.name}`,
+            emitPlanUpdate: false,
+            recordStep: false,
+          });
         }
 
-        const zodRes = tool.inputSchema.safeParse(rawArgs);
+        const zodRes = safeTool.inputSchema.safeParse(rawArgs);
         if (!zodRes.success) {
-          const errMsg = `فشل التحقق من معاملات الأداة (${tool.id}): ${zodRes.error.issues.map((x) => x.message).join("؛ ")}`;
-          planSteps.push({
-            title: `فشل تحقق معاملات ${tool.name}`,
-            tool: tool.id,
-            status: "denied",
-            duration: "0ms",
-            detail: errMsg,
-          });
-          emit({
-            type: "tool_result",
-            toolCallId: call.id,
-            toolId: tool.id,
-            ok: false,
-            durationMs: 0,
+          const attempts = (repairAttemptsByTool.get(safeTool.id) ?? 0) + 1;
+          repairAttemptsByTool.set(safeTool.id, attempts);
+          const exhaustedRepairs = attempts > budgets.maxRepairAttemptsPerTool;
+          const issuesText = zodRes.error.issues
+            .slice(0, 4)
+            .map((x) => `${x.path.join(".") || "input"}: ${x.message}`)
+            .join("؛ ");
+          const errMsg = exhaustedRepairs
+            ? `تجاوزت محاولات تصحيح معاملات "${safeTool.id}" الحد المسموح (${budgets.maxRepairAttemptsPerTool}): ${issuesText}`
+            : `فشل التحقق من معاملات الأداة (${safeTool.id}): ${issuesText}`;
+          return finishEnvelope({
+            nextState: exhaustedRepairs ? "DENIED" : "FAILED",
+            status: exhaustedRepairs ? "denied" : "failed",
             summary: errMsg,
-            error: errMsg,
-          });
-          emit({
-            type: "agent_plan",
-            plan: { status: "running", steps: [...planSteps], pendingApproval: null },
-          });
-          return {
-            status: "executed",
-            toolMessage: {
-              tool_call_id: call.id,
-              content: JSON.stringify({ ok: false, error: errMsg }),
+            error: {
+              code: exhaustedRepairs ? "repair_limit_exceeded" : "schema_validation_failed",
+              origin: "validation",
+              retryable: false,
+              message: errMsg,
             },
-          };
+            stepTitle: `فشل تحقق معاملات ${safeTool.name}`,
+          });
         }
 
         const validatedArgs = zodRes.data as Record<string, unknown>;
-        const policy = options.toolPolicies[tool.id] ?? tool.defaultPolicy;
-
-        if (policy === "off") {
-          const errMsg = `الأداة "${tool.name}" معطلة وفق صلاحيات الجلسة.`;
-          emit({
-            type: "tool_result",
-            toolCallId: call.id,
-            toolId: tool.id,
-            ok: false,
-            durationMs: 0,
-            summary: errMsg,
-            error: errMsg,
+        argsHash = hashToolArgs(validatedArgs);
+        const deniedKey = `${safeTool.id}:${argsHash}`;
+        if (deniedCallHashes.has(deniedKey)) {
+          const msg = `تم رفض استدعاء "${safeTool.name}" بهذه المعاملات سابقاً في هذه الجلسة؛ لا تعد اقتراحه.`;
+          return finishEnvelope({
+            nextState: "DENIED",
+            status: "denied",
+            summary: msg,
+            error: { code: "previously_denied", origin: "policy", retryable: false, message: msg },
+            stepTitle: `منع إعادة اقتراح مرفوض: ${safeTool.name}`,
           });
-          return {
-            status: "executed",
-            toolMessage: {
-              tool_call_id: call.id,
-              content: JSON.stringify({ ok: false, error: errMsg }),
-            },
-          };
         }
 
-        if (policy === "ask") {
-          const reason = `سياسة الأداة "${tool.name}" مضبوطة على «يتطلب موافقة» قبل التنفيذ الفعلي على الخادم.`;
+        const safeArgsForEvents = redactValueSecrets(validatedArgs, env) as Record<string, unknown>;
+
+        if (policyCheck.policy === "ask") {
+          state = transitionExecutionState(state, "AWAITING_APPROVAL");
+          const reason = sanitizeErrorText(
+            `سياسة الأداة "${safeTool.name}" مضبوطة على «يتطلب موافقة» قبل التنفيذ الفعلي على الخادم.`,
+            240,
+            env,
+          );
           const stepIndex = planSteps.length;
+          const safeArgsSummary = sanitizeErrorText(JSON.stringify(safeArgsForEvents), 240, env);
           planSteps.push({
-            title: `بانتظار الموافقة: ${tool.name}`,
-            tool: tool.id,
+            title: `بانتظار الموافقة: ${safeTool.name}`,
+            tool: safeTool.id,
             status: "awaiting",
             duration: "",
-            detail: JSON.stringify(validatedArgs),
+            detail: safeArgsSummary,
           });
           const record: ApprovalRecord = approvalStore.create({
             requestId,
             toolCallId: call.id,
             subjectId: options.subjectId,
-            toolId: tool.id,
-            toolName: tool.name,
+            toolId: safeTool.id,
+            toolName: safeTool.name,
             validatedArgs,
             reason,
             continuation: {
@@ -966,19 +1266,20 @@ export async function runAgentLoopStream(options: {
               planSteps: [...planSteps],
               loopIndex,
               assistantDraft: "",
+              deniedCallHashes: [...deniedCallHashes],
             },
           });
 
           const approvalPayload = {
-            tool: tool.id,
+            tool: safeTool.id,
             reason,
-            command: `${tool.id}(${JSON.stringify(validatedArgs)})`,
+            command: `${safeTool.id}(${safeArgsSummary})`,
             approvalId: record.approvalId,
             requestId: record.requestId,
             toolCallId: record.toolCallId,
             argsHash: record.argsHash,
             expiresAt: record.expiresAt,
-            validatedArgs: record.validatedArgs,
+            validatedArgs: safeArgsForEvents,
             // توقيع HMAC يحمل كامل حالة الاستئناف: أي مثيل خادم يقبله دون ذاكرة مشتركة.
             approvalToken: record.approvalToken,
           };
@@ -986,10 +1287,12 @@ export async function runAgentLoopStream(options: {
           emit({
             type: "tool_call",
             toolCallId: call.id,
-            toolId: tool.id,
-            toolName: tool.name,
-            args: validatedArgs,
+            toolId: safeTool.id,
+            toolName: safeTool.name,
+            args: safeArgsForEvents,
             stepIndex,
+            executionId,
+            source,
           });
           emit({
             type: "approval_required",
@@ -997,89 +1300,297 @@ export async function runAgentLoopStream(options: {
           });
           emit({
             type: "agent_plan",
-            plan: {
-              status: "awaiting",
-              steps: [...planSteps],
-              pendingApproval: approvalPayload,
-            },
+            plan: { status: "awaiting", steps: [...planSteps], pendingApproval: approvalPayload },
           });
           emit({ type: "done", status: "awaiting_approval" });
           return { status: "awaiting_approval" };
         }
 
-        // سياسة "auto": تنفيذ فعلي مع مهلة Tool Timeout + AbortSignal
+        // Run-scoped duplicate read-only suppression & repeated failure circuit breaker
+        const dedupKey = `${options.subjectId}:${requestId}:${safeTool.id}:${argsHash}`;
+        if (safeTool.readOnly === true && readOnlyCache.has(dedupKey)) {
+          const cachedEnv = readOnlyCache.get(dedupKey)!;
+          state = transitionExecutionState(state, "RUNNING");
+          emit({
+            type: "tool_call",
+            toolCallId: call.id,
+            toolId: safeTool.id,
+            toolName: safeTool.name,
+            args: safeArgsForEvents,
+            stepIndex: planSteps.length,
+            executionId,
+            source,
+          });
+          return finishEnvelope({
+            nextState: "SUCCEEDED",
+            status: cachedEnv.status,
+            summary: `${cachedEnv.summary} (cached)`,
+            data: cachedEnv.data,
+            stepTitle: `إعادة نتيجة محفوظة: ${safeTool.name}`,
+            cached: true,
+          });
+        }
+
+        if ((failedCallCounts.get(dedupKey) ?? 0) >= 2) {
+          const repeatMsg = `فشل هذا الاستدعاء نفسه (${safeTool.id}) بشكل متكرر؛ أوقف التكرار وجرّب نهجاً مختلفاً أو أبلغ المستخدم.`;
+          return finishEnvelope({
+            nextState: "FAILED",
+            status: "failed",
+            summary: repeatMsg,
+            error: {
+              code: "repeated_call_failure",
+              origin: "tool",
+              retryable: false,
+              message: repeatMsg,
+            },
+            stepTitle: `إيقاف تكرار فاشل: ${safeTool.name}`,
+          });
+        }
+
+        // سياسة "auto": تنفيذ فعلي مع مهلة Tool Timeout + Retries + KeepAlive + AbortSignal
+        state = transitionExecutionState(state, "RUNNING");
         const stepIdx = planSteps.length;
         planSteps.push({
-          title: `تنفيذ ${tool.name}`,
-          tool: tool.id,
+          title: `تنفيذ ${safeTool.name}`,
+          tool: safeTool.id,
           status: "running",
           duration: "",
-          detail: JSON.stringify(validatedArgs),
+          detail: sanitizeErrorText(JSON.stringify(safeArgsForEvents), 240, env),
         });
         emit({
           type: "tool_call",
           toolCallId: call.id,
-          toolId: tool.id,
-          toolName: tool.name,
-          args: validatedArgs,
+          toolId: safeTool.id,
+          toolName: safeTool.name,
+          args: safeArgsForEvents,
           stepIndex: stepIdx,
+          executionId,
+          source,
         });
         emit({
           type: "agent_plan",
           plan: { status: "running", steps: [...planSteps], pendingApproval: null },
         });
 
-        const t0 = Date.now();
-        const baseToolTimeoutMs = tool.timeoutMs > 0 ? tool.timeoutMs : 5_000;
-        const remainingForToolMs = Math.max(1, totalDeadlineBudgetMs - (Date.now() - requestStartedAt));
-        const toolSignal = AbortSignal.any([
-          options.clientSignal,
-          AbortSignal.timeout(Math.min(baseToolTimeoutMs, remainingForToolMs)),
-        ]);
+        const baseToolTimeoutMs =
+          safeTool.timeoutMs > 0
+            ? Math.min(safeTool.timeoutMs, budgets.maxToolTimeoutMs)
+            : budgets.defaultToolTimeoutMs;
+        const canRetryReadOnly = safeTool.readOnly === true && safeTool.idempotent === true;
+        const sideEffecting = !(safeTool.readOnly === true);
 
-        let execRes: ToolResult;
+        const keepAliveTimer = setInterval(() => {
+          emitRaw(": keepalive\n\n");
+        }, KEEP_ALIVE_INTERVAL_MS);
+        (keepAliveTimer as unknown as { unref?: () => void }).unref?.();
+
+        let execRes: ToolResult = {
+          ok: false,
+          summary: "فشل تنفيذ الأداة",
+          error: "Tool did not produce output",
+        };
+        let timedOut = false;
+        let schemaInvalid = false;
+
         try {
-          const rawOut = await tool.execute(validatedArgs, {
-            requestId,
-            subjectId: options.subjectId,
-            signal: toolSignal,
-            attachments: options.attachments,
-            env,
-            fetchImpl,
-            workspaceRoot: deps.workspaceRoot,
-            dnsLookup: deps.dnsLookup,
-            pinnedRequestImpl: deps.pinnedRequestImpl,
-          });
-          const checkedOut = tool.resultSchema.safeParse(rawOut);
-          execRes = checkedOut.success
-            ? checkedOut.data
-            : { ok: false, summary: "مخرج الأداة لم يطابق المخطط", error: "Invalid tool output schema" };
-        } catch (err) {
-          const cancelled = options.clientSignal.aborted;
-          execRes = {
-            ok: false,
-            summary: cancelled ? "أُلغي تنفيذ الأداة" : "تعذّر تنفيذ الأداة أو انتهت المهلة",
-            error: sanitizeErrorText(err instanceof Error ? err.message : String(err)),
-          };
+          for (let attempt = 0; attempt <= budgets.maxRetriesPerCall; attempt += 1) {
+            const remainingRunMs = Math.max(1, totalDeadlineBudgetMs - (clock.now() - requestStartedAt));
+            const timeoutCtl = new AbortController();
+            const timer = setTimeout(
+              () => timeoutCtl.abort(new Error("tool_timeout")),
+              Math.min(baseToolTimeoutMs, remainingRunMs),
+            );
+            const toolSignal = AbortSignal.any([streamCtl.signal, timeoutCtl.signal]);
+            timedOut = false;
+            schemaInvalid = false;
+
+            try {
+              const rawOut = await safeTool.execute!(validatedArgs, {
+                requestId,
+                subjectId: options.subjectId,
+                signal: toolSignal,
+                attachments: options.attachments,
+                env,
+                fetchImpl,
+                workspaceRoot: deps.workspaceRoot,
+                dnsLookup: deps.dnsLookup,
+                pinnedRequestImpl: deps.pinnedRequestImpl,
+                onProgress: (info) => {
+                  emit({
+                    type: "tool_progress",
+                    executionId,
+                    toolCallId: call.id,
+                    toolId: safeTool.id,
+                    message: sanitizeErrorText(info.message, 160, env),
+                    ...(info.progress !== undefined ? { progress: info.progress } : {}),
+                    ...(info.total !== undefined ? { total: info.total } : {}),
+                  });
+                },
+              });
+              const checkedOut = safeTool.resultSchema.safeParse(rawOut);
+              if (!checkedOut.success) {
+                schemaInvalid = true;
+                execRes = {
+                  ok: false,
+                  summary: "مخرج الأداة لم يطابق المخطط",
+                  error: "Invalid tool output schema",
+                  retryable: false,
+                };
+              } else {
+                execRes = checkedOut.data;
+              }
+            } catch (err) {
+              if (streamCtl.signal.aborted) {
+                execRes = {
+                  ok: false,
+                  summary: "أُلغي تنفيذ الأداة",
+                  error: "Aborted by client",
+                  retryable: false,
+                };
+                break;
+              }
+              const wasTimeout =
+                timeoutCtl.signal.aborted ||
+                (err instanceof DOMException && err.name === "TimeoutError");
+              timedOut = wasTimeout;
+              execRes = {
+                ok: false,
+                summary: wasTimeout
+                  ? sideEffecting
+                    ? "انتهت مهلة أداة ذات أثر جانبي (النتيجة غير مؤكدة)"
+                    : "انتهت مهلة تنفيذ الأداة"
+                  : "تعذّر تنفيذ الأداة",
+                error: sanitizeErrorText(err instanceof Error ? err.message : String(err), 280, env),
+                retryable: wasTimeout ? canRetryReadOnly : true,
+              };
+            } finally {
+              clearTimeout(timer);
+            }
+
+            if (streamCtl.signal.aborted) break;
+            if (execRes.ok) break;
+
+            const transient = execRes.retryable === true && !schemaInvalid;
+            if (
+              canRetryReadOnly &&
+              transient &&
+              attempt < budgets.maxRetriesPerCall &&
+              totalRetriesUsed < budgets.maxTotalRetries
+            ) {
+              const remMs = totalDeadlineBudgetMs - (clock.now() - requestStartedAt);
+              const delayMs = computeRetryDelayMs(attempt, rng, execRes.retryAfterMs, remMs);
+              if (delayMs !== null) {
+                totalRetriesUsed += 1;
+                await clock.sleep(delayMs, streamCtl.signal).catch(() => {});
+                if (streamCtl.signal.aborted) break;
+                continue;
+              }
+            }
+            break;
+          }
+        } finally {
+          clearInterval(keepAliveTimer);
         }
 
-        const durationMs = Date.now() - t0;
+        const endedAt = clock.now();
+        const durationMs = Math.max(0, endedAt - startedAt);
+        const aborted = streamCtl.signal.aborted;
+        const envelopeStatus: ToolResultStatus = aborted
+          ? "cancelled"
+          : timedOut
+            ? "timed_out"
+            : schemaInvalid
+              ? "invalid_output"
+              : classifyToolOutcomeStatus(execRes);
+        const nextTerminalState: ToolExecutionState = aborted
+          ? "CANCELLED"
+          : timedOut
+            ? "TIMED_OUT"
+            : execRes.ok
+              ? "SUCCEEDED"
+              : "FAILED";
+
+        state = transitionExecutionState(state, nextTerminalState);
+
+        const envelope = buildToolResultEnvelope({
+          executionId,
+          toolCallId: call.id,
+          toolId: safeTool.id,
+          source,
+          status: envelopeStatus,
+          summary: execRes.summary,
+          data: execRes.data,
+          ...(!execRes.ok
+            ? {
+                error: {
+                  code: aborted
+                    ? "cancelled"
+                    : timedOut
+                      ? "timed_out"
+                      : schemaInvalid
+                        ? "invalid_output"
+                        : "execution_failed",
+                  origin: aborted
+                    ? "transport"
+                    : timedOut
+                      ? "timeout"
+                      : schemaInvalid
+                        ? "validation"
+                        : "tool",
+                  retryable: execRes.retryable === true,
+                  message: execRes.error ?? execRes.summary,
+                },
+              }
+            : {}),
+          startedAt,
+          endedAt,
+          maxResultBytes: budgets.maxResultBytes,
+          sideEffecting,
+          env,
+        });
+        totalResultBytes += envelope.truncation.keptBytes;
+
+        if (execRes.ok && safeTool.readOnly === true && envelope.status !== "invalid_output") {
+          readOnlyCache.set(dedupKey, envelope);
+        } else if (!execRes.ok && !aborted) {
+          failedCallCounts.set(dedupKey, (failedCallCounts.get(dedupKey) ?? 0) + 1);
+        }
+
+        executionRecords.push({
+          executionId,
+          toolCallId: call.id,
+          toolId: safeTool.id,
+          source,
+          argsHash,
+          state,
+          status: envelope.status,
+          startedAt,
+          endedAt,
+          durationMs,
+          summary: envelope.summary,
+          ...(envelope.error ? { errorCode: envelope.error.code } : {}),
+        });
+
         planSteps[stepIdx] = {
           title: planSteps[stepIdx]!.title,
-          tool: tool.id,
-          status: execRes.ok ? "done" : options.clientSignal.aborted ? "stopped" : "denied",
+          tool: safeTool.id,
+          status: mapToolStatusToStepStatus(envelope.status),
           duration: `${durationMs}ms`,
-          detail: execRes.error ?? execRes.summary,
+          detail: envelope.error?.message ?? envelope.summary,
         };
 
         emit({
           type: "tool_result",
           toolCallId: call.id,
-          toolId: tool.id,
-          ok: execRes.ok,
+          toolId: safeTool.id,
+          ok: envelope.ok,
           durationMs,
-          summary: execRes.summary,
-          ...(execRes.error ? { error: execRes.error } : {}),
+          summary: envelope.summary,
+          ...(envelope.error ? { error: envelope.error.message } : {}),
+          executionId,
+          source,
+          status: envelope.status,
+          truncation: envelope.truncation,
         });
         emit({
           type: "agent_plan",
@@ -1090,7 +1601,11 @@ export async function runAgentLoopStream(options: {
           status: "executed",
           toolMessage: {
             tool_call_id: call.id,
-            content: formatToolMessageContent(tool.id, execRes, tool.permissionLevel),
+            content: formatToolMessageContent(
+              safeTool.id,
+              projectEnvelopeForModel(envelope) as unknown as ToolResult,
+              permissionLevel,
+            ),
           },
         };
       };
@@ -1121,6 +1636,10 @@ export async function runAgentLoopStream(options: {
               durationMs: r.durationMs,
               summary: r.summary,
               ...(r.error ? { error: r.error } : {}),
+              ...(r.executionId ? { executionId: r.executionId } : {}),
+              ...(r.source ? { source: r.source } : {}),
+              ...(r.status ? { status: r.status } : {}),
+              ...(r.truncation ? { truncation: r.truncation } : {}),
             });
             toolMessages.push({
               tool_call_id: r.toolCallId,
@@ -1128,8 +1647,32 @@ export async function runAgentLoopStream(options: {
             });
           }
 
+          // Emit any post-gate skipped calls AFTER executedFirstCallResult (preserves exact I7 call order!).
+          for (const skipped of options.resumeState.postGateToolResults ?? []) {
+            emit({
+              type: "tool_result",
+              toolCallId: skipped.toolCallId,
+              toolId: skipped.toolId,
+              ok: skipped.ok,
+              durationMs: skipped.durationMs,
+              summary: skipped.summary,
+              ...(skipped.error ? { error: skipped.error } : {}),
+              ...(skipped.executionId ? { executionId: skipped.executionId } : {}),
+              ...(skipped.source ? { source: skipped.source } : {}),
+              ...(skipped.status ? { status: skipped.status } : {}),
+            });
+            toolMessages.push({
+              tool_call_id: skipped.toolCallId,
+              content: skipped.toolMessageContent,
+            });
+          }
+
           const remaining = options.resumeState.remainingToolCalls;
-          if (options.resumeState.executedFirstCallResult && remaining.length === 0 && startLoop + 1 < maxLoops) {
+          if (
+            options.resumeState.executedFirstCallResult &&
+            remaining.length === 0 &&
+            startLoop + 1 < maxLoops
+          ) {
             emit({
               type: "agent_plan",
               plan: { status: "running", steps: [...planSteps], pendingApproval: null },
@@ -1199,14 +1742,14 @@ export async function runAgentLoopStream(options: {
           const remainingBudgetMs =
             loop === startLoop
               ? totalDeadlineBudgetMs
-              : totalDeadlineBudgetMs - (Date.now() - requestStartedAt);
+              : totalDeadlineBudgetMs - (clock.now() - requestStartedAt);
           if (remainingBudgetMs <= 0) {
             ensureMessageStart();
             planSteps.push({
               title: "انتهاء المهلة الإجمالية للطلب",
               tool: "router",
               status: "stopped",
-              duration: `${Date.now() - requestStartedAt}ms`,
+              duration: `${clock.now() - requestStartedAt}ms`,
               detail: "انتهى الوقت الإجمالي المسموح للطلب قبل استكمال خطوات الوكيل.",
             });
             emit({
@@ -1224,10 +1767,24 @@ export async function runAgentLoopStream(options: {
             return;
           }
 
-          const turnT0 = Date.now();
+          shrinkOldToolOutputsInMessages(messages, budgets.maxTotalToolOutputBytes);
+
+          // Multi-step execution ledger (P2): non-privileged factual execution summary for final grounding (never role:"system").
+          const turnMessages =
+            executionRecords.length >= 2 && loop > startLoop
+              ? [
+                  ...messages,
+                  {
+                    role: "user" as const,
+                    content: buildExecutionLedger(executionRecords),
+                  },
+                ]
+              : messages;
+
+          const turnT0 = clock.now();
           const turn = await executeLlmTurn({
             requestedModelId: options.requestedModelId,
-            messages,
+            messages: turnMessages,
             temperature: options.temperature,
             tools: toolSpecs,
             clientSignal: streamCtl.signal,
@@ -1248,7 +1805,7 @@ export async function runAgentLoopStream(options: {
               planSteps[0] = {
                 ...planSteps[0]!,
                 status: "denied",
-                duration: `${Date.now() - turnT0}ms`,
+                duration: `${clock.now() - turnT0}ms`,
                 detail: turn.message,
               };
             } else {
@@ -1256,7 +1813,7 @@ export async function runAgentLoopStream(options: {
                 title: "استكمال التحليل عبر النموذج",
                 tool: "router",
                 status: "denied",
-                duration: `${Date.now() - turnT0}ms`,
+                duration: `${clock.now() - turnT0}ms`,
                 detail: turn.message,
               });
             }
@@ -1279,7 +1836,7 @@ export async function runAgentLoopStream(options: {
             planSteps[0] = {
               ...planSteps[0],
               status: "done",
-              duration: `${Date.now() - turnT0}ms`,
+              duration: `${clock.now() - turnT0}ms`,
               detail: `النموذج الفعلي: ${turn.model}`,
             };
           }
@@ -1294,6 +1851,7 @@ export async function runAgentLoopStream(options: {
               type: "done",
               status: "completed",
               finishReason: turn.finishReason ?? "stop",
+              executionSummary: buildRunSummary(),
             });
             closeStream();
             return;
@@ -1311,19 +1869,74 @@ export async function runAgentLoopStream(options: {
           });
 
           const toolMessages: { tool_call_id: string; content: string }[] = [];
-          for (let j = 0; j < turn.toolCalls.length; j += 1) {
-            const call = turn.toolCalls[j]!;
-            const res = await executeSingleToolCall(
-              call,
-              loop,
-              turn.toolCalls.slice(j),
-              toolMessages,
-            );
-            if (res.status === "awaiting_approval") {
-              closeStream();
-              return;
+          let budgetExhaustedInTurn = false;
+
+          // Parallel execution is strictly gated behind feature flag (defaults OFF) + local readOnly + auto policy + independence.
+          const canBatchParallel = (() => {
+            if (!budgets.enableParallelReadOnlyTools || turn.toolCalls.length <= 1) return false;
+            if (toolCallsAttempted + turn.toolCalls.length > budgets.maxToolCalls) return false;
+            if (hasCrossCallDependency(turn.toolCalls)) return false;
+            const batchHashes = new Set<string>();
+            for (const c of turn.toolCalls) {
+              const t = registry[c.name];
+              const pol = resolveStrictToolPolicy(t, options.toolPolicies, c.name);
+              if (!pol.ok || pol.policy !== "auto" || t?.readOnly !== true) return false;
+              let raw: unknown;
+              try {
+                raw = c.arguments ? JSON.parse(c.arguments) : {};
+              } catch {
+                return false;
+              }
+              const parsed = t.inputSchema.safeParse(raw);
+              if (!parsed.success) return false;
+              const hash = hashToolArgs(parsed.data as Record<string, unknown>);
+              const key = `${t.id}:${hash}`;
+              // Duplicate or previously denied calls stay sequential so dedup/denial handles them deterministically.
+              if (batchHashes.has(key) || deniedCallHashes.has(key)) return false;
+              batchHashes.add(key);
             }
-            toolMessages.push(res.toolMessage);
+            return true;
+          })();
+
+          if (canBatchParallel) {
+            const orderedResults: { tool_call_id: string; content: string }[] = new Array(
+              turn.toolCalls.length,
+            );
+            for (let start = 0; start < turn.toolCalls.length; start += budgets.maxConcurrency) {
+              const slice = turn.toolCalls.slice(start, start + budgets.maxConcurrency);
+              const chunkOut = await Promise.all(
+                slice.map((call, offset) =>
+                  executeSingleToolCall(call, loop, [call], []).then((r) => ({
+                    idx: start + offset,
+                    r,
+                  })),
+                ),
+              );
+              for (const item of chunkOut) {
+                if (item.r.status === "executed") {
+                  orderedResults[item.idx] = item.r.toolMessage;
+                }
+              }
+            }
+            for (const tm of orderedResults) {
+              if (tm) toolMessages.push(tm);
+            }
+          } else {
+            for (let j = 0; j < turn.toolCalls.length; j += 1) {
+              const call = turn.toolCalls[j]!;
+              const res = await executeSingleToolCall(
+                call,
+                loop,
+                turn.toolCalls.slice(j),
+                toolMessages,
+              );
+              if (res.status === "awaiting_approval") {
+                closeStream();
+                return;
+              }
+              if (res.budgetExhausted) budgetExhaustedInTurn = true;
+              toolMessages.push(res.toolMessage);
+            }
           }
 
           for (const tm of toolMessages) {
@@ -1334,13 +1947,17 @@ export async function runAgentLoopStream(options: {
             });
           }
 
-          if (loop + 1 >= maxLoops) {
+          if (budgetExhaustedInTurn || loop + 1 >= maxLoops) {
             planSteps.push({
-              title: "بلوغ الحد الأقصى لدورات الوكيل",
+              title: budgetExhaustedInTurn
+                ? "بلوغ الحد الأقصى لاستدعاءات الأدوات"
+                : "بلوغ الحد الأقصى لدورات الوكيل",
               tool: "router",
               status: "stopped",
               duration: "0ms",
-              detail: `الحد الأقصى: ${maxLoops} دورات`,
+              detail: budgetExhaustedInTurn
+                ? `الحد الأقصى: ${budgets.maxToolCalls} استدعاءات`
+                : `الحد الأقصى: ${maxLoops} دورات`,
             });
             emit({
               type: "agent_plan",
@@ -1349,7 +1966,9 @@ export async function runAgentLoopStream(options: {
             emit({
               type: "error",
               code: "agent_loop_limit",
-              message: `توقف الوكيل بعد بلوغ الحد الأقصى المسموح (${maxLoops} دورات).`,
+              message: budgetExhaustedInTurn
+                ? `توقف الوكيل بعد بلوغ الحد الأقصى لاستدعاءات الأدوات (${budgets.maxToolCalls}).`
+                : `توقف الوكيل بعد بلوغ الحد الأقصى المسموح (${maxLoops} دورات).`,
               partial: true,
             });
             closeStream();
@@ -1361,7 +1980,7 @@ export async function runAgentLoopStream(options: {
           emit({
             type: "error",
             code: "agent_internal_error",
-            message: sanitizeErrorText(err instanceof Error ? err.message : String(err)),
+            message: sanitizeErrorText(err instanceof Error ? err.message : String(err), 280, env),
             partial: true,
           });
         }
@@ -1372,6 +1991,7 @@ export async function runAgentLoopStream(options: {
     },
     cancel() {
       streamClosed = true;
+      approvalStore.invalidateRun(requestId);
       streamCtl.abort(new Error("client_cancelled"));
       options.clientSignal.removeEventListener("abort", onParentAbort);
     },
@@ -1407,6 +2027,13 @@ export async function resumeAgentApproval(options: {
   const fetchImpl = deps.fetchImpl ?? fetch;
   const registry = deps.registry ?? createToolRegistry();
   const approvalStore = deps.approvalStore ?? defaultApprovalStore;
+  const budgets = resolveAgentBudgets(
+    deps.budgets,
+    deps.maxLoops,
+    deps.timeouts?.totalDeadlineMs,
+  );
+  const idGenerator = deps.idGenerator ?? randomUUID;
+  const clockNow = deps.clock?.now ?? Date.now;
 
   const verify = approvalStore.verifyAndResolve({
     approvalId: options.approvalId,
@@ -1436,8 +2063,11 @@ export async function resumeAgentApproval(options: {
 
   const firstCall = cont.pendingToolCalls[0];
   const remainingCalls = cont.pendingToolCalls.slice(1);
+  const deniedHashes = [...(cont.deniedCallHashes ?? [])];
 
   if (decision === "deny") {
+    const deniedKey = `${record.toolId}:${record.argsHash}`;
+    if (!deniedHashes.includes(deniedKey)) deniedHashes.push(deniedKey);
     if (awaitingIdx !== -1) {
       planSteps[awaitingIdx] = {
         ...planSteps[awaitingIdx]!,
@@ -1446,7 +2076,67 @@ export async function resumeAgentApproval(options: {
         detail: "رفض المستخدم تنفيذ الأداة",
       };
     }
-    const deniedMsg = "رفض المستخدم الموافقة على تنفيذ الأداة. لا تنفّذ العملية وقدّم تحليلاً نظرياً أو بدائل آمنة.";
+    const deniedMsg =
+      "رفض المستخدم الموافقة على تنفيذ الأداة. لا تنفّذ العملية ولا تعد اقتراح هذا الاستدعاء؛ قدّم بديلاً آمناً.";
+    const deniedExecId = `ex_${idGenerator().slice(0, 12)}`;
+    const now = clockNow();
+    const deniedEnv = buildToolResultEnvelope({
+      executionId: deniedExecId,
+      toolCallId: firstCall?.id ?? record.toolCallId,
+      toolId: record.toolId,
+      source: registry[record.toolId]?.source ?? "native",
+      status: "denied",
+      summary: "رُفضت الموافقة بأمان",
+      error: {
+        code: "user_denied",
+        origin: "policy",
+        retryable: false,
+        message: deniedMsg,
+      },
+      startedAt: now,
+      endedAt: now,
+      maxResultBytes: budgets.maxResultBytes,
+      env,
+    });
+
+    const postGateToolResults: ResumedPostGateResult[] = remainingCalls.map((c) => {
+      const skippedEnv = buildToolResultEnvelope({
+        executionId: `ex_${idGenerator().slice(0, 12)}`,
+        toolCallId: c.id,
+        toolId: c.name,
+        source: registry[c.name]?.source ?? "native",
+        status: "denied",
+        summary: "تم تخطي الأداة بعد رفض الأداة السابقة",
+        error: {
+          code: "skipped_after_denial",
+          origin: "policy",
+          retryable: false,
+          message: "تم تخطي الأداة بعد رفض المستخدم للأداة السابقة.",
+        },
+        startedAt: now,
+        endedAt: now,
+        maxResultBytes: budgets.maxResultBytes,
+        env,
+      });
+      return {
+        toolCallId: c.id,
+        toolId: c.name,
+        ok: false,
+        durationMs: 0,
+        summary: skippedEnv.summary,
+        error: skippedEnv.error?.message,
+        executionId: skippedEnv.executionId,
+        source: skippedEnv.source,
+        status: "denied",
+        truncation: skippedEnv.truncation,
+        toolMessageContent: formatToolMessageContent(
+          c.name,
+          projectEnvelopeForModel(skippedEnv) as unknown as ToolResult,
+          registry[c.name]?.permissionLevel,
+        ),
+      };
+    });
+
     const res = await runAgentLoopStream({
       requestId: record.requestId,
       subjectId: record.subjectId,
@@ -1462,17 +2152,8 @@ export async function resumeAgentApproval(options: {
         planSteps,
         messages: cont.upstreamMessages.map((m) => ({ ...m })),
         remainingToolCalls: [],
-        priorToolMessages: [
-          ...cont.priorToolMessages,
-          ...remainingCalls.map((c) => ({
-            tool_call_id: c.id,
-            content: JSON.stringify({
-              ok: false,
-              skipped: true,
-              error: "تم تخطي الأداة بعد رفض المستخدم للأداة السابقة.",
-            }),
-          })),
-        ],
+        priorToolMessages: cont.priorToolMessages,
+        deniedCallHashes: deniedHashes,
         executedFirstCallResult: firstCall
           ? {
               toolCallId: firstCall.id,
@@ -1481,9 +2162,18 @@ export async function resumeAgentApproval(options: {
               durationMs: 0,
               summary: "رُفضت الموافقة بأمان",
               error: "رفض المستخدم التنفيذ",
-              toolMessageContent: JSON.stringify({ ok: false, denied: true, error: deniedMsg }),
+              executionId: deniedEnv.executionId,
+              source: deniedEnv.source,
+              status: "denied",
+              truncation: deniedEnv.truncation,
+              toolMessageContent: formatToolMessageContent(
+                record.toolId,
+                { ...(projectEnvelopeForModel(deniedEnv) as Record<string, unknown>), denied: true } as unknown as ToolResult,
+                registry[record.toolId]?.permissionLevel,
+              ),
             }
           : undefined,
+        postGateToolResults,
         approvalResolutionEvent: {
           approvalId: record.approvalId,
           toolCallId: record.toolCallId,
@@ -1495,25 +2185,52 @@ export async function resumeAgentApproval(options: {
     return { ok: true, response: res };
   }
 
-  // decision === "approve": نفّذ الأداة بالمعاملات المصدّقة المحفوظة على الخادم فقط!
+  // decision === "approve": أعد التحقق من السياسة والمخطط (I2 & I4) ثم نفّذ بالمعاملات المصدّقة فقط!
   const tool = registry[record.toolId];
-  if (!tool || !tool.execute) {
+  const policyCheck = resolveStrictToolPolicy(tool, cont.toolPolicies, record.toolId);
+  if (!policyCheck.ok || !tool || !tool.execute) {
     return {
       ok: false,
       status: 409,
-      message: `الأداة "${record.toolId}" لم تعد متاحة للتنفيذ على الخادم.`,
+      message: policyCheck.ok
+        ? `الأداة "${record.toolId}" لم تعد متاحة للتنفيذ على الخادم.`
+        : policyCheck.reason,
     };
   }
 
-  const t0 = Date.now();
-  const toolSignal = AbortSignal.any([
-    options.clientSignal,
-    AbortSignal.timeout(tool.timeoutMs > 0 ? tool.timeoutMs : 5_000),
-  ]);
+  const revalidated = tool.inputSchema.safeParse(record.validatedArgs);
+  if (!revalidated.success) {
+    return {
+      ok: false,
+      status: 400,
+      message: `فشل إعادة التحقق من معاملات الأداة عند الموافقة (${record.toolId}).`,
+    };
+  }
+  const validatedArgs = revalidated.data as Record<string, unknown>;
+  if (hashToolArgs(validatedArgs) !== record.argsHash) {
+    return {
+      ok: false,
+      status: 409,
+      message: "تم رصد تغيّر غير مصرح به في معاملات الأداة بعد الموافقة.",
+    };
+  }
+
+  const startedAt = clockNow();
+  const executionId = `ex_${idGenerator().slice(0, 12)}`;
+  const effectiveTimeoutMs =
+    tool.timeoutMs > 0
+      ? Math.min(tool.timeoutMs, budgets.maxToolTimeoutMs)
+      : budgets.defaultToolTimeoutMs;
+  const timeoutCtl = new AbortController();
+  const timer = setTimeout(() => timeoutCtl.abort(new Error("tool_timeout")), effectiveTimeoutMs);
+  const toolSignal = AbortSignal.any([options.clientSignal, timeoutCtl.signal]);
+  const sideEffecting = !(tool.readOnly === true);
 
   let execRes: ToolResult;
+  let timedOut = false;
+  let schemaInvalid = false;
   try {
-    const rawOut = await tool.execute(record.validatedArgs, {
+    const rawOut = await tool.execute(validatedArgs, {
       requestId: record.requestId,
       subjectId: record.subjectId,
       signal: toolSignal,
@@ -1525,24 +2242,73 @@ export async function resumeAgentApproval(options: {
       pinnedRequestImpl: deps.pinnedRequestImpl,
     });
     const checkedOut = tool.resultSchema.safeParse(rawOut);
-    execRes = checkedOut.success
-      ? checkedOut.data
-      : { ok: false, summary: "مخرج الأداة لم يطابق المخطط", error: "Invalid tool output schema" };
+    if (!checkedOut.success) {
+      schemaInvalid = true;
+      execRes = {
+        ok: false,
+        summary: "مخرج الأداة لم يطابق المخطط",
+        error: "Invalid tool output schema",
+      };
+    } else {
+      execRes = checkedOut.data;
+    }
   } catch (err) {
+    timedOut = !options.clientSignal.aborted && timeoutCtl.signal.aborted;
     execRes = {
       ok: false,
-      summary: options.clientSignal.aborted ? "أُلغي التنفيذ" : "تعذّر تنفيذ الأداة",
-      error: sanitizeErrorText(err instanceof Error ? err.message : String(err)),
+      summary: options.clientSignal.aborted
+        ? "أُلغي التنفيذ"
+        : timedOut
+          ? sideEffecting
+            ? "انتهت مهلة أداة ذات أثر جانبي (النتيجة غير مؤكدة)"
+            : "انتهت مهلة تنفيذ الأداة"
+          : "تعذّر تنفيذ الأداة",
+      error: sanitizeErrorText(err instanceof Error ? err.message : String(err), 280, env),
     };
+  } finally {
+    clearTimeout(timer);
   }
 
-  const durationMs = Date.now() - t0;
+  const endedAt = clockNow();
+  const durationMs = Math.max(0, endedAt - startedAt);
+  const resStatus: ToolResultStatus = options.clientSignal.aborted
+    ? "cancelled"
+    : timedOut
+      ? "timed_out"
+      : schemaInvalid
+        ? "invalid_output"
+        : classifyToolOutcomeStatus(execRes);
+  const envelope = buildToolResultEnvelope({
+    executionId,
+    toolCallId: firstCall?.id ?? record.toolCallId,
+    toolId: record.toolId,
+    source: tool.source ?? "native",
+    status: resStatus,
+    summary: execRes.summary,
+    data: execRes.data,
+    ...(!execRes.ok
+      ? {
+          error: {
+            code: timedOut ? "timed_out" : schemaInvalid ? "invalid_output" : "execution_failed",
+            origin: timedOut ? "timeout" : schemaInvalid ? "validation" : "tool",
+            retryable: false,
+            message: execRes.error ?? execRes.summary,
+          },
+        }
+      : {}),
+    startedAt,
+    endedAt,
+    maxResultBytes: budgets.maxResultBytes,
+    sideEffecting,
+    env,
+  });
+
   if (awaitingIdx !== -1) {
     planSteps[awaitingIdx] = {
       ...planSteps[awaitingIdx]!,
-      status: execRes.ok ? "done" : options.clientSignal.aborted ? "stopped" : "denied",
+      status: options.clientSignal.aborted ? "stopped" : mapToolStatusToStepStatus(envelope.status),
       duration: `${durationMs}ms`,
-      detail: execRes.error ?? execRes.summary,
+      detail: envelope.error?.message ?? envelope.summary,
     };
   }
 
@@ -1562,15 +2328,24 @@ export async function resumeAgentApproval(options: {
       messages: cont.upstreamMessages.map((m) => ({ ...m })),
       remainingToolCalls: remainingCalls,
       priorToolMessages: cont.priorToolMessages,
+      deniedCallHashes: deniedHashes,
       executedFirstCallResult: firstCall
         ? {
             toolCallId: firstCall.id,
             toolId: record.toolId,
-            ok: execRes.ok,
+            ok: envelope.ok,
             durationMs,
-            summary: execRes.summary,
-            ...(execRes.error ? { error: execRes.error } : {}),
-            toolMessageContent: formatToolMessageContent(record.toolId, execRes, tool.permissionLevel),
+            summary: envelope.summary,
+            ...(envelope.error ? { error: envelope.error.message } : {}),
+            executionId: envelope.executionId,
+            source: envelope.source,
+            status: envelope.status,
+            truncation: envelope.truncation,
+            toolMessageContent: formatToolMessageContent(
+              record.toolId,
+              projectEnvelopeForModel(envelope) as unknown as ToolResult,
+              tool.permissionLevel,
+            ),
           }
         : undefined,
       approvalResolutionEvent: {

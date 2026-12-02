@@ -62,6 +62,17 @@ export const SseEventSchema = z.discriminatedUnion("type", [
     toolName: z.string(),
     args: z.record(z.string(), z.unknown()),
     stepIndex: z.number().optional(),
+    executionId: z.string().optional(),
+    source: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal("tool_progress"),
+    executionId: z.string().optional(),
+    toolCallId: z.string(),
+    toolId: z.string(),
+    message: z.string(),
+    progress: z.number().optional(),
+    total: z.number().optional(),
   }),
   z.object({
     type: z.literal("approval_required"),
@@ -82,6 +93,28 @@ export const SseEventSchema = z.discriminatedUnion("type", [
     durationMs: z.number(),
     summary: z.string(),
     error: z.string().optional(),
+    executionId: z.string().optional(),
+    source: z.string().optional(),
+    status: z
+      .enum([
+        "success",
+        "partial",
+        "empty",
+        "invalid_output",
+        "denied",
+        "timed_out",
+        "unavailable",
+        "failed",
+        "cancelled",
+      ])
+      .optional(),
+    truncation: z
+      .object({
+        truncated: z.boolean(),
+        originalBytes: z.number(),
+        keptBytes: z.number(),
+      })
+      .optional(),
   }),
   z.object({
     type: z.literal("error"),
@@ -94,6 +127,15 @@ export const SseEventSchema = z.discriminatedUnion("type", [
     type: z.literal("done"),
     status: z.enum(["completed", "awaiting_approval", "stopped"]).optional(),
     finishReason: z.string().optional(),
+    executionSummary: z
+      .object({
+        totalCalls: z.number(),
+        succeeded: z.number(),
+        failed: z.number(),
+        denied: z.number(),
+        timedOut: z.number(),
+      })
+      .optional(),
   }),
 ]);
 
@@ -102,6 +144,7 @@ export const KNOWN_SSE_EVENT_TYPES = new Set([
   "delta",
   "agent_plan",
   "tool_call",
+  "tool_progress",
   "approval_required",
   "approval_resolved",
   "tool_result",
@@ -135,6 +178,17 @@ export type SseEvent =
       toolName: string;
       args: Record<string, unknown>;
       stepIndex?: number;
+      executionId?: string;
+      source?: string;
+    }
+  | {
+      type: "tool_progress";
+      executionId?: string;
+      toolCallId: string;
+      toolId: string;
+      message: string;
+      progress?: number;
+      total?: number;
     }
   | {
       type: "approval_required";
@@ -161,6 +215,23 @@ export type SseEvent =
       durationMs: number;
       summary: string;
       error?: string;
+      executionId?: string;
+      source?: string;
+      status?:
+        | "success"
+        | "partial"
+        | "empty"
+        | "invalid_output"
+        | "denied"
+        | "timed_out"
+        | "unavailable"
+        | "failed"
+        | "cancelled";
+      truncation?: {
+        truncated: boolean;
+        originalBytes: number;
+        keptBytes: number;
+      };
     }
   | {
       type: "error";
@@ -173,6 +244,13 @@ export type SseEvent =
       type: "done";
       status?: "completed" | "awaiting_approval" | "stopped";
       finishReason?: string;
+      executionSummary?: {
+        totalCalls: number;
+        succeeded: number;
+        failed: number;
+        denied: number;
+        timedOut: number;
+      };
     };
 
 export function formatSseEvent(event: SseEvent): string {
