@@ -6,7 +6,13 @@ import { Readable } from "node:stream";
 import { z } from "zod";
 import type { Policy, ToolImplementationStatus, ToolInfo } from "../catalog.ts";
 import { sanitizeErrorText } from "../chat.server.ts";
-import { callMcpTool } from "./mcp-client.server.ts";
+import {
+  callMcpTool,
+  listMcpTools,
+  McpClientError,
+  validateArgsAgainstJsonSchema,
+  type SanitizedMcpToolDescriptor,
+} from "./mcp-client.server.ts";
 import {
   isBlockedIpAddress,
   validateSafeHttpsUrlSyntax,
@@ -40,6 +46,8 @@ export interface ToolExecutionContext {
    * الافتراضي هو `defaultPinnedRequest` (node:https + lookup مُثبَّت).
    */
   pinnedRequestImpl?: PinnedRequest;
+  /** Optional executor progress callback (forwarded only on genuine executor/MCP progress). */
+  onProgress?: (info: { message: string; progress?: number; total?: number }) => void;
 }
 
 export const ToolResultSchema = z.object({
@@ -47,6 +55,9 @@ export const ToolResultSchema = z.object({
   summary: z.string(),
   data: z.unknown().optional(),
   error: z.string().optional(),
+  statusHint: z.enum(["empty", "partial"]).optional(),
+  retryable: z.boolean().optional(),
+  retryAfterMs: z.number().optional(),
 });
 
 export type ToolResult = z.infer<typeof ToolResultSchema>;
@@ -61,6 +72,13 @@ export interface ToolDefinition<TInput = Record<string, unknown>, TResult = Tool
   defaultPolicy: Policy;
   timeoutMs: number;
   supportsCancellation: boolean;
+  /** Provenance: "native" for built-in tools or "mcp:<serverId>" for discovered MCP tools. */
+  source?: string;
+  /** Local safety metadata (never populated from untrusted MCP annotations). */
+  readOnly?: boolean;
+  /** Local idempotency metadata governing safe read-only retries. */
+  idempotent?: boolean;
+  sideEffects?: "none" | "network_read" | "external_write";
   inputSchema: z.ZodType<TInput>;
   resultSchema: z.ZodType<TResult>;
   openAiParameters: Record<string, unknown>;
@@ -616,6 +634,19 @@ async function fetchUrlViaFirecrawl(
   };
 }
 
+function parseRetryAfterHeader(raw: string | null, nowMs = Date.now()): number | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (/^\d+$/.test(trimmed)) {
+    return Math.min(30_000, Number(trimmed) * 1000);
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    return Math.min(30_000, Math.max(0, dateMs - nowMs));
+  }
+  return undefined;
+}
+
 /**
  * بحث الويب عبر خادم MCP (Parallel افتراضياً): استدعاء أداة web_search
  * وإعادة تعيين نتائجها لشكل نتائج Tavily نفسه (title/url/snippet).
@@ -627,9 +658,18 @@ async function searchViaParallelMcp(
   query: string,
   mcpFetchImpl: typeof fetch,
 ): Promise<{ ok: boolean; result: ToolResult }> {
-  const fail = (error: string): { ok: boolean; result: ToolResult } => ({
+  const fail = (
+    error: string,
+    opts?: { retryable?: boolean; retryAfterMs?: number },
+  ): { ok: boolean; result: ToolResult } => ({
     ok: false,
-    result: { ok: false, summary: "تعذّر البحث عبر Parallel", error },
+    result: {
+      ok: false,
+      summary: "تعذّر البحث عبر Parallel",
+      error,
+      ...(opts?.retryable !== undefined ? { retryable: opts.retryable } : {}),
+      ...(opts?.retryAfterMs !== undefined ? { retryAfterMs: opts.retryAfterMs } : {}),
+    },
   });
   let called: { contentText: string; isError: boolean };
   try {
@@ -639,20 +679,30 @@ async function searchViaParallelMcp(
       args: { objective: query, search_queries: [query] },
       fetchImpl: mcpFetchImpl,
       signal: ctx.signal,
+      onProgress: ctx.onProgress,
+      notifyCancelledOnAbort: true,
     });
   } catch (err) {
     if (ctx.signal.aborted) throw err;
-    const message = sanitizeErrorText(err instanceof Error ? err.message : "خطأ غير معروف");
-    return fail(`فشل بحث Parallel MCP: ${message}`);
+    const mcpErr = err instanceof McpClientError ? err : null;
+    const message = sanitizeErrorText(
+      err instanceof Error ? err.message : "خطأ غير معروف",
+      280,
+      ctx.env,
+    );
+    return fail(`فشل بحث Parallel MCP: ${message}`, {
+      retryable: mcpErr ? mcpErr.retryable : false,
+      retryAfterMs: mcpErr?.retryAfterMs,
+    });
   }
   if (called.isError || !called.contentText) {
-    return fail("أعاد خادم Parallel نتيجة خطأ أو فارغة");
+    return fail("أعاد خادم Parallel نتيجة خطأ أو فارغة", { retryable: false });
   }
   let parsed: unknown;
   try {
     parsed = JSON.parse(called.contentText);
   } catch {
-    return fail("أعاد خادم Parallel نتيجة بلا JSON صالح");
+    return fail("أعاد خادم Parallel نتيجة بلا JSON صالح", { retryable: false });
   }
   const rawResults = (parsed as { results?: unknown }).results;
   const list = Array.isArray(rawResults) ? rawResults : [];
@@ -669,7 +719,12 @@ async function searchViaParallelMcp(
   });
   return {
     ok: true,
-    result: { ok: true, summary: `أُرجعت ${mapped.length} نتائج بحث (Parallel)`, data: mapped },
+    result: {
+      ok: true,
+      summary: `أُرجعت ${mapped.length} نتائج بحث (Parallel)`,
+      data: mapped,
+      ...(mapped.length === 0 ? { statusHint: "empty" as const } : {}),
+    },
   };
 }
 
@@ -678,13 +733,18 @@ export function createToolRegistry(): Record<string, ToolDefinition<any, ToolRes
     files: {
       id: "files",
       name: "ملفات مساحة العمل",
-      description: "قراءة وبحث داخل مرفقات الجلسة (أو ملفات المصدر المصرّح بها عند التفعيل)",
+      description:
+        "قراءة/بحث في المرفقات أو ملفات المستودع (لا للويب). يتطلب action.",
       implementationStatus: "partially_implemented",
       availabilityNote: "متاحة جزئياً: قراءة وبحث آمن في المرفقات والملفات المصرّح بها فقط (بدون كتابة)",
       permissionLevel: "read",
       defaultPolicy: "auto",
       timeoutMs: 5_000,
       supportsCancellation: true,
+      source: "native",
+      readOnly: true,
+      idempotent: true,
+      sideEffects: "none",
       inputSchema: FilesInputSchema,
       resultSchema: ToolResultSchema,
       openAiParameters: {
@@ -692,8 +752,8 @@ export function createToolRegistry(): Record<string, ToolDefinition<any, ToolRes
         properties: {
           action: { type: "string", enum: ["list", "read", "search"] },
           scope: { type: "string", enum: ["attachments", "workspace"] },
-          target: { type: "string", description: "اسم المرفق أو المسار النسبي للملف" },
-          query: { type: "string", description: "نص البحث عند action=search" },
+          target: { type: "string", description: "اسم المرفق أو مسار الملف" },
+          query: { type: "string", description: "نص البحث" },
         },
         required: ["action"],
       },
@@ -784,21 +844,26 @@ export function createToolRegistry(): Record<string, ToolDefinition<any, ToolRes
     web: {
       id: "web",
       name: "الويب والتوثيق العام",
-      description: "جلب محتوى روابط HTTPS العامة مع حماية SSRF (عبر Firecrawl بصيغة Markdown عند ضبط مفتاحه)، أو البحث عبر خادم Parallel MCP عند ضبط رابطه، وإلا عبر Tavily",
+      description:
+        "جلب رابط https:// أو بحث الويب (لا للملفات). يتطلب action مع url أو query.",
       implementationStatus: "partially_implemented",
       availabilityNote: "متاحة جزئياً: جلب روابط HTTPS العامة الآمنة (Firecrawl عند ضبط مفتاحه، وإلا الجلب المباشر)؛ البحث عبر Parallel MCP عند ضبط رابطه، وإلا يتطلب TAVILY_API_KEY",
       permissionLevel: "network",
       defaultPolicy: "ask",
       timeoutMs: 10_000,
       supportsCancellation: true,
+      source: "native",
+      readOnly: true,
+      idempotent: true,
+      sideEffects: "network_read",
       inputSchema: WebInputSchema,
       resultSchema: ToolResultSchema,
       openAiParameters: {
         type: "object",
         properties: {
           action: { type: "string", enum: ["fetch_url", "search"] },
-          url: { type: "string", description: "رابط https:// عام للـ fetch_url" },
-          query: { type: "string", description: "استعلام البحث عند action=search" },
+          url: { type: "string", description: "رابط https://" },
+          query: { type: "string", description: "استعلام البحث" },
         },
         required: ["action"],
       },
@@ -858,15 +923,20 @@ export function createToolRegistry(): Record<string, ToolDefinition<any, ToolRes
               ok: false,
               summary: "رُفضت إعادة التوجيه في البحث",
               error: tavilyOutcome.reason,
+              retryable: false,
             };
           }
           const res = tavilyOutcome.response;
           if (!res.ok) {
+            const retryAfterMs = parseRetryAfterHeader(res.headers.get("retry-after"));
             await res.body?.cancel().catch(() => { /* ignore */ });
+            const retryable = res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504;
             return {
               ok: false,
               summary: `تعذّر البحث (HTTP ${res.status})`,
               error: `فشل طلب البحث: HTTP ${res.status}`,
+              retryable,
+              ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
             };
           }
           let json: { results?: { title?: string; url?: string; content?: string }[] };
@@ -879,6 +949,7 @@ export function createToolRegistry(): Record<string, ToolDefinition<any, ToolRes
               ok: false,
               summary: "استجابة بحث غير صالحة",
               error: "أعاد محرك البحث JSON غير صالح",
+              retryable: false,
             };
           }
           const results = (Array.isArray(json?.results) ? json.results : []).slice(0, 5).map((r) => ({
@@ -890,6 +961,7 @@ export function createToolRegistry(): Record<string, ToolDefinition<any, ToolRes
             ok: true,
             summary: `أُرجعت ${results.length} نتائج بحث`,
             data: results,
+            ...(results.length === 0 ? { statusHint: "empty" as const } : {}),
           };
         }
 
@@ -928,14 +1000,19 @@ export function createToolRegistry(): Record<string, ToolDefinition<any, ToolRes
             ok: false,
             summary: "رُفضت إعادة التوجيه حمايةً من SSRF",
             error: `تم إيقاف إعادة التوجيه التلقائية (HTTP ${res.status}) لمنع التوجيه إلى عناوين غير مصرّح بها`,
+            retryable: false,
           };
         }
         if (!res.ok) {
+          const retryAfterMs = parseRetryAfterHeader(res.headers.get("retry-after"));
           await res.body?.cancel().catch(() => { /* ignore */ });
+          const retryable = res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504;
           return {
             ok: false,
             summary: `تعذّر جلب الرابط (HTTP ${res.status})`,
             error: `HTTP ${res.status}`,
+            retryable,
+            ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
           };
         }
         const rawText = await readResponseTextBounded(res, 48 * 1024, ctx.signal);
@@ -950,6 +1027,7 @@ export function createToolRegistry(): Record<string, ToolDefinition<any, ToolRes
           ok: true,
           summary: `تم جلب ${check.url.hostname} (${plain.length} حرف)`,
           data: { url: check.url.href, content: plain },
+          ...(plain.length === 0 ? { statusHint: "empty" as const } : {}),
         };
       },
     },
@@ -957,13 +1035,18 @@ export function createToolRegistry(): Record<string, ToolDefinition<any, ToolRes
     github: {
       id: "github",
       name: "تكامل GitHub",
-      description: "قراءة بيانات المستودعات والمشكلات والملفات العامة عبر GitHub REST API (قراءة فقط)",
+      description:
+        "قراءة مستودع GitHub أو مشكلاته أو ملف عام. يتطلب action و owner و repo.",
       implementationStatus: "partially_implemented",
       availabilityNote: "متاحة جزئياً: قراءة عامة فقط عبر GitHub API (بدون تعديل أو دمج)",
       permissionLevel: "network",
       defaultPolicy: "ask",
       timeoutMs: 10_000,
       supportsCancellation: true,
+      source: "native",
+      readOnly: true,
+      idempotent: true,
+      sideEffects: "network_read",
       inputSchema: GitHubInputSchema,
       resultSchema: ToolResultSchema,
       openAiParameters: {
@@ -1018,15 +1101,24 @@ export function createToolRegistry(): Record<string, ToolDefinition<any, ToolRes
             ok: false,
             summary: "رُفضت إعادة التوجيه في GitHub API",
             error: ghOutcome.reason,
+            retryable: false,
           };
         }
         const res = ghOutcome.response;
         if (!res.ok) {
-          const msg = sanitizeErrorText(await readResponseTextBounded(res, 2048, ctx.signal));
+          const retryAfterMs = parseRetryAfterHeader(res.headers.get("retry-after"));
+          const msg = sanitizeErrorText(
+            await readResponseTextBounded(res, 2048, ctx.signal),
+            280,
+            ctx.env,
+          );
+          const retryable = res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504;
           return {
             ok: false,
             summary: `GitHub API error (HTTP ${res.status})`,
             error: msg || `HTTP ${res.status}`,
+            retryable,
+            ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
           };
         }
         const bodyText = await readResponseTextBounded(res, 48 * 1024, ctx.signal);
@@ -1036,10 +1128,12 @@ export function createToolRegistry(): Record<string, ToolDefinition<any, ToolRes
         } catch {
           return { ok: false, summary: "استجابة غير صالحة من GitHub", error: "Invalid JSON" };
         }
+        const isEmptyList = args.action === "list_issues" && Array.isArray(parsed) && parsed.length === 0;
         return {
           ok: true,
           summary: `تمت قراءة ${args.action} من ${args.owner}/${args.repo}`,
           data: parsed,
+          ...(isEmptyList ? { statusHint: "empty" as const } : {}),
         };
       },
     },
@@ -1054,6 +1148,10 @@ export function createToolRegistry(): Record<string, ToolDefinition<any, ToolRes
       defaultPolicy: "off",
       timeoutMs: 0,
       supportsCancellation: false,
+      source: "native",
+      readOnly: false,
+      idempotent: false,
+      sideEffects: "external_write",
       inputSchema: NoopUnavailableSchema,
       resultSchema: ToolResultSchema,
       openAiParameters: {},
@@ -1070,6 +1168,10 @@ export function createToolRegistry(): Record<string, ToolDefinition<any, ToolRes
       defaultPolicy: "off",
       timeoutMs: 0,
       supportsCancellation: false,
+      source: "native",
+      readOnly: false,
+      idempotent: false,
+      sideEffects: "external_write",
       inputSchema: NoopUnavailableSchema,
       resultSchema: ToolResultSchema,
       openAiParameters: {},
@@ -1086,6 +1188,10 @@ export function createToolRegistry(): Record<string, ToolDefinition<any, ToolRes
       defaultPolicy: "off",
       timeoutMs: 0,
       supportsCancellation: false,
+      source: "native",
+      readOnly: false,
+      idempotent: false,
+      sideEffects: "external_write",
       inputSchema: NoopUnavailableSchema,
       resultSchema: ToolResultSchema,
       openAiParameters: {},
@@ -1094,9 +1200,141 @@ export function createToolRegistry(): Record<string, ToolDefinition<any, ToolRes
   };
 }
 
+const VALID_PROVIDER_TOOL_NAME_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+
+/**
+ * Merge sanitized discovered MCP tools into a base native registry without allowing
+ * MCP servers to shadow native tools or register duplicate/invalid tool names.
+ * Newly registered MCP tools default strictly to `defaultPolicy: "ask"` and `readOnly: false`.
+ */
+export function mergeMcpToolsIntoRegistry(options: {
+  baseRegistry: Record<string, ToolDefinition<any, ToolResult>>;
+  descriptors: readonly SanitizedMcpToolDescriptor[];
+  endpointByServerId: Record<string, string>;
+  allowListedToolIds?: ReadonlySet<string>;
+  onCollision?: (msg: string) => void;
+}): Record<string, ToolDefinition<any, ToolResult>> {
+  const merged: Record<string, ToolDefinition<any, ToolResult>> = { ...options.baseRegistry };
+
+  for (const desc of options.descriptors) {
+    if (!VALID_PROVIDER_TOOL_NAME_RE.test(desc.namespacedId)) {
+      options.onCollision?.(`[mcp] rejected invalid tool id "${desc.namespacedId}"`);
+      continue;
+    }
+    if (desc.namespacedId in options.baseRegistry || desc.rawName in options.baseRegistry) {
+      if (desc.namespacedId in options.baseRegistry) {
+        options.onCollision?.(`[mcp] rejected collision with native/existing tool "${desc.namespacedId}"`);
+        continue;
+      }
+    }
+    if (desc.namespacedId in merged) {
+      options.onCollision?.(`[mcp] rejected duplicate MCP tool "${desc.namespacedId}"`);
+      continue;
+    }
+    const endpoint = options.endpointByServerId[desc.serverId]?.trim();
+    if (!endpoint) continue;
+
+    const schema = z.record(z.string(), z.unknown()).superRefine((val, ctx) => {
+      const check = validateArgsAgainstJsonSchema(val, desc.validationSchema);
+      if (!check.ok) {
+        for (const err of check.errors) {
+          ctx.addIssue({ code: "custom", message: err });
+        }
+      }
+    });
+
+    const allowListed = options.allowListedToolIds?.has(desc.namespacedId) === true;
+
+    merged[desc.namespacedId] = {
+      id: desc.namespacedId,
+      name: desc.rawName,
+      description: `[MCP:${desc.serverId}] ${desc.description}`.slice(0, 420),
+      implementationStatus: "implemented",
+      availabilityNote: `MCP tool from ${desc.serverId} (annotations untrusted)`,
+      permissionLevel: "external",
+      // Untrusted MCP tools ALWAYS default to "ask" unless explicitly allow-listed locally.
+      defaultPolicy: allowListed ? "auto" : "ask",
+      timeoutMs: 10_000,
+      supportsCancellation: true,
+      source: `mcp:${desc.serverId}`,
+      // Never derive readOnly/idempotent/policy from untrusted MCP annotations.
+      readOnly: false,
+      idempotent: false,
+      sideEffects: "external_write",
+      inputSchema: schema,
+      resultSchema: ToolResultSchema,
+      openAiParameters: desc.modelParameters,
+      execute: async (args, ctx) => {
+        const urlCheck = await validateSafePublicHttpsUrl(endpoint, ctx.dnsLookup);
+        if (!urlCheck.ok) {
+          return {
+            ok: false,
+            summary: "رابط خادم MCP مرفوض أمنياً",
+            error: urlCheck.reason,
+            retryable: false,
+          };
+        }
+        const safeFetch =
+          ctx.fetchImpl === fetch
+            ? createPinnedFetch(urlCheck.url, urlCheck.addresses)
+            : ctx.fetchImpl;
+        try {
+          const out = await callMcpTool({
+            endpoint: urlCheck.url.href,
+            toolName: desc.rawName,
+            args,
+            fetchImpl: safeFetch,
+            signal: ctx.signal,
+            onProgress: ctx.onProgress,
+            notifyCancelledOnAbort: true,
+          });
+          if (out.isError) {
+            return {
+              ok: false,
+              summary: `أداة MCP ${desc.rawName} أعادت خطأ`,
+              error: sanitizeErrorText(out.contentText || "MCP tool error", 300, ctx.env),
+              retryable: false,
+            };
+          }
+          if (!out.contentText) {
+            return {
+              ok: true,
+              summary: `اكتملت أداة MCP ${desc.rawName} بمخرج فارغ`,
+              data: "",
+              statusHint: "empty",
+            };
+          }
+          return {
+            ok: true,
+            summary: `اكتملت أداة MCP ${desc.rawName}`,
+            data: out.contentText,
+          };
+        } catch (err) {
+          if (ctx.signal.aborted) throw err;
+          const mcpErr = err instanceof McpClientError ? err : null;
+          return {
+            ok: false,
+            summary: `تعذّر استدعاء أداة MCP ${desc.rawName}`,
+            error: sanitizeErrorText(err instanceof Error ? err.message : String(err), 300, ctx.env),
+            retryable: mcpErr?.retryable ?? false,
+            ...(mcpErr?.retryAfterMs !== undefined ? { retryAfterMs: mcpErr.retryAfterMs } : {}),
+          };
+        }
+      },
+    };
+  }
+  return merged;
+}
+
 export function getPublicToolCatalog(
   registry: Record<string, ToolDefinition<any, ToolResult>> = createToolRegistry(),
-): (ToolInfo & { executable: boolean; permissionLevel: ToolPermissionLevel; timeoutMs: number })[] {
+): (ToolInfo & {
+  executable: boolean;
+  permissionLevel: ToolPermissionLevel;
+  timeoutMs: number;
+  readOnly: boolean;
+  source: string;
+})[] {
   return Object.values(registry).map((tool) => ({
     id: tool.id,
     name: tool.name,
@@ -1107,6 +1345,8 @@ export function getPublicToolCatalog(
     executable: tool.execute !== null,
     permissionLevel: tool.permissionLevel,
     timeoutMs: tool.timeoutMs,
+    readOnly: tool.readOnly === true,
+    source: tool.source ?? "native",
   }));
 }
 
@@ -1118,11 +1358,14 @@ export function toOpenAiToolSpecs(
     type: "function";
     function: { name: string; description: string; parameters: Record<string, unknown> };
   }[] = [];
+  const seenNames = new Set<string>();
   for (const tool of Object.values(registry)) {
     // لا تعرض أي أداة على أنها قابلة للتنفيذ إذا لم يكن لها Handler حقيقي أو كانت معطلة!
     if (!tool.execute || tool.implementationStatus === "not_implemented") continue;
+    if (!VALID_PROVIDER_TOOL_NAME_RE.test(tool.id) || seenNames.has(tool.id)) continue;
     const policy = policies[tool.id] ?? tool.defaultPolicy;
-    if (policy === "off") continue;
+    if (policy === "off" || (policy !== "auto" && policy !== "ask")) continue;
+    seenNames.add(tool.id);
     specs.push({
       type: "function",
       function: {
@@ -1134,3 +1377,5 @@ export function toOpenAiToolSpecs(
   }
   return specs;
 }
+
+export { listMcpTools };
