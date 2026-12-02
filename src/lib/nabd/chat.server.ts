@@ -21,6 +21,12 @@ import {
   RATE_LIMIT_WINDOW_MS,
 } from "./limits.ts";
 
+import {
+  SECRET_ENV_KEYS,
+  resolveLocalLlmConfig,
+  type LocalLlmConfig,
+} from "./providers.server.ts";
+
 export {
   MAX_ATTACHMENTS,
   MAX_ATTACHMENT_CHARS,
@@ -35,9 +41,12 @@ export {
   RATE_LIMIT_MAX_KEYS,
   RATE_LIMIT_MAX_REQUESTS,
   RATE_LIMIT_WINDOW_MS,
+  SECRET_ENV_KEYS,
   authorizeApiRequest,
   getSessionStatus,
   isAuthorizedAccess,
+  resolveLocalLlmConfig,
+  type LocalLlmConfig,
 };
 
 /** Base system instruction kept exclusively under server control. */
@@ -383,65 +392,9 @@ export async function readBoundedJson(
 
   const raw = combined.toString("utf8");
   try {
-    return { ok: true, data: JSON.parse(raw) };
+  return { ok: true, data: JSON.parse(raw) };
   } catch {
     return { ok: false, reason: "invalid_json" };
-  }
-}
-
-export interface LocalLlmConfig {
-  configured: boolean;
-  baseUrl: string | null;
-  model: string;
-  apiKey: string | null;
-  error?: string;
-}
-
-/**
- * قراءة وتوثيق إعداد النموذج المحلي ديناميكياً من متغيرات البيئة (NABD-002).
- * يقبل http و https فقط ويرفض أي بروتوكول آخر.
- */
-export function resolveLocalLlmConfig(env: NodeJS.ProcessEnv = process.env): LocalLlmConfig {
-  const rawUrl = env.LOCAL_LLM_BASE_URL?.trim();
-  const model = env.LOCAL_LLM_MODEL?.trim() || "llama3";
-  const apiKey = env.LOCAL_LLM_API_KEY?.trim() || null;
-
-  if (!rawUrl) {
-    return {
-      configured: false,
-      baseUrl: null,
-      model,
-      apiKey,
-      error: "النموذج المحلي غير مهيأ — عيّن LOCAL_LLM_BASE_URL في متغيرات البيئة.",
-    };
-  }
-
-  try {
-    const parsed = new URL(rawUrl);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      return {
-        configured: false,
-        baseUrl: null,
-        model,
-        apiKey,
-        error: "إعداد LOCAL_LLM_BASE_URL غير صالح: يجب أن يستخدم http أو https.",
-      };
-    }
-    const cleanPath = parsed.pathname.replace(/\/+$/, "");
-    return {
-      configured: true,
-      baseUrl: `${parsed.origin}${cleanPath}`,
-      model,
-      apiKey,
-    };
-  } catch {
-    return {
-      configured: false,
-      baseUrl: null,
-      model,
-      apiKey,
-      error: "إعداد LOCAL_LLM_BASE_URL غير صالح كعنوان URL.",
-    };
   }
 }
 
@@ -455,20 +408,6 @@ const SENSITIVE_QUERY_KEYS = new Set([
   "auth",
   "password",
 ]);
-
-const SECRET_ENV_KEYS = [
-  "UNOROUTER_API_KEY",
-  "LOCAL_LLM_API_KEY",
-  "TAVILY_API_KEY",
-  "FIRECRAWL_API_KEY",
-  "GITHUB_TOKEN",
-  "NABD_ACCESS_TOKEN",
-  "NABD_SESSION_SECRET",
-  "NABD_APPROVAL_SECRET",
-  "GROK_PREVIEW_CLIENT_SECRET",
-  "BETTER_AUTH_SECRET",
-  "DATABASE_URL",
-] as const;
 
 const MIN_SECRET_REDACTION_LENGTH = 8;
 const SENSITIVE_ENV_KEY_RE =

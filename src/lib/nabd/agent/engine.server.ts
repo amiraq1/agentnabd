@@ -1,13 +1,13 @@
 import { randomUUID } from "node:crypto";
-import type { PlanStep, Policy } from "../catalog.ts";
+import { modelById, type PlanStep, type Policy } from "../catalog.ts";
 import {
-  resolveLocalLlmConfig,
   sanitizeErrorText,
   type UpstreamMessage,
 } from "../chat.server.ts";
-import { CLOUD_FALLBACKS, CLOUD_MODEL_MAP } from "../chat-handler.server.ts";
 import {
-  MAX_OUTPUT_TOKENS,
+  resolveProviderUpstreamTargets,
+} from "../providers.server.ts";
+import {
   STREAM_IDLE_TIMEOUT_MS,
   TOTAL_REQUEST_DEADLINE_MS,
   UPSTREAM_CONNECT_TIMEOUT_MS,
@@ -185,80 +185,15 @@ function resolveUpstreamTargets(input: {
         body: Record<string, unknown>;
       }[];
     }
-  | { ok: false; status: number; message: string } {
-  const { requestedModelId, messages, temperature, tools, env } = input;
-  if (requestedModelId === "local") {
-    const localCfg = resolveLocalLlmConfig(env);
-    if (!localCfg.configured || !localCfg.baseUrl) {
-      return {
-        ok: false,
-        status: 503,
-        message: localCfg.error ?? "النموذج المحلي غير مهيأ — لن تُرسل البيانات للسحابة.",
-      };
-    }
-    const headers: Record<string, string> = {
-      "content-type": "application/json",
-      accept: "text/event-stream",
-    };
-    if (localCfg.apiKey) headers.authorization = `Bearer ${localCfg.apiKey}`;
-    return {
-      ok: true,
-      allowFallback: false,
-      targets: [
-        {
-          url: `${localCfg.baseUrl}/chat/completions`,
-          provider: "local",
-          model: localCfg.model,
-          requestedModel: "local",
-          headers,
-          body: {
-            model: localCfg.model,
-            messages,
-            temperature,
-            max_tokens: MAX_OUTPUT_TOKENS,
-            stream: true,
-            ...(tools.length > 0 ? { tools, tool_choice: "auto" } : {}),
-          },
-        },
-      ],
-    };
-  }
-
-  const apiKey = env.UNOROUTER_API_KEY?.trim();
-  if (!apiKey) {
-    return {
-      ok: false,
-      status: 503,
-      message: "تعذّر الاتصال بالنموذج السحابي: خدمة المحادثة غير مهيأة حالياً.",
-    };
-  }
-  const upstreamBase =
-    env.UNOROUTER_BASE_URL?.replace(/\/$/, "") || "https://api.unorouter.com/v1";
-  const preferred = CLOUD_MODEL_MAP[requestedModelId] ?? CLOUD_MODEL_MAP.auto!;
-  const chain = [...new Set([preferred, ...CLOUD_FALLBACKS])];
-  return {
-    ok: true,
-    allowFallback: true,
-    targets: chain.map((model) => ({
-      url: `${upstreamBase}/chat/completions`,
-      provider: "unorouter",
-      model,
-      requestedModel: requestedModelId,
-      headers: {
-        "content-type": "application/json",
-        authorization: `Bearer ${apiKey}`,
-        accept: "text/event-stream",
-      },
-      body: {
-        model,
-        messages,
-        temperature,
-        max_tokens: MAX_OUTPUT_TOKENS,
-        stream: true,
-        ...(tools.length > 0 ? { tools, tool_choice: "auto" } : {}),
-      },
-    })),
-  };
+  | { ok: false; status: number; code?: string; message: string } {
+  return resolveProviderUpstreamTargets({
+    requestedModelId: input.requestedModelId,
+    mode: "agent",
+    messages: input.messages,
+    temperature: input.temperature,
+    tools: input.tools,
+    env: input.env,
+  });
 }
 
 interface LlmTurnResult {
@@ -293,10 +228,19 @@ async function executeLlmTurn(options: {
     fallbackFrom?: string;
     fallbackReason?: string;
   }) => void;
-}): Promise<LlmTurnResult | { ok: false; status: number; message: string; partial: boolean; aborted?: boolean }> {
+}): Promise<
+  | LlmTurnResult
+  | { ok: false; status: number; code?: string; message: string; partial: boolean; aborted?: boolean }
+> {
   const resolved = resolveUpstreamTargets(options);
   if (!resolved.ok) {
-    return { ok: false, status: resolved.status, message: resolved.message, partial: false };
+    return {
+      ok: false,
+      status: resolved.status,
+      code: resolved.code,
+      message: resolved.message,
+      partial: false,
+    };
   }
 
   const connectTimeoutMs = options.timeouts?.connectTimeoutMs ?? UPSTREAM_CONNECT_TIMEOUT_MS;
@@ -393,7 +337,17 @@ async function executeLlmTurn(options: {
         break;
       }
       lastStatus = status;
-      lastError = bodyMsg ? `خطأ من المزوّد (${status}): ${bodyMsg}` : `HTTP ${status}`;
+      const safeBody = bodyMsg ? sanitizeErrorText(bodyMsg, 240, options.env) : "";
+      const toolsRejected =
+        (status === 400 || status === 404 || status === 422) &&
+        /(does not support tools|tool.?use is not supported|tools? .*not supported|function calling.*not supported|unknown parameter.*tools)/i.test(
+          bodyMsg,
+        );
+      lastError = toolsRejected
+        ? `رفض المزوّد أو النموذج معاملات الأدوات (tools): تأكد من أن النموذج المعيّن يدعم استدعاء الأدوات أو بدّل إلى وضع المحادثة.${safeBody ? ` (${safeBody})` : ""}`
+        : safeBody
+          ? `خطأ من المزوّد (${status}): ${safeBody}`
+          : `HTTP ${status}`;
       fallbackReason = lastError;
 
       if (isNonRetryableStatus(status) || !resolved.allowFallback || !isRetryableStatus(status)) {
@@ -401,6 +355,7 @@ async function executeLlmTurn(options: {
         return {
           ok: false,
           status: status === 400 || status === 422 ? 400 : status >= 500 ? 503 : 502,
+          code: toolsRejected ? "unsupported_model_tools" : undefined,
           message: lastError,
           partial: false,
         };
@@ -1005,7 +960,7 @@ export async function runAgentLoopStream(options: {
         emit({
           type: "message_start",
           requestId,
-          provider: meta?.provider ?? (options.requestedModelId === "local" ? "local" : "unorouter"),
+          provider: meta?.provider ?? modelById(options.requestedModelId).provider,
           model: meta?.model ?? options.requestedModelId,
           requestedModel: options.requestedModelId,
           fallback: meta?.fallback ?? false,
@@ -1998,7 +1953,7 @@ export async function runAgentLoopStream(options: {
             });
             emit({
               type: "error",
-              code: "upstream_error",
+              code: turn.code ?? "upstream_error",
               status: turn.status,
               message: turn.message,
               partial: turn.partial,
