@@ -94,7 +94,11 @@ export function formatToolMessageContent(
     return serialized;
   }
   const safeToolAttr = toolId.replace(/[^a-zA-Z0-9._-]/g, "_");
-  const safePayload = serialized.replaceAll("<", "\\u003c").replaceAll(">", "\\u003e");
+  // Escape only <untrusted_tool_output / </untrusted_tool_output boundary tags so code/JSX/XML stays intact.
+  const safePayload = serialized.replace(
+    /<(?=\s*\/?\s*untrusted_tool_output(?:\b|[\s>/]))/gi,
+    "\\u003c",
+  );
   return `<untrusted_tool_output tool="${safeToolAttr}">\n${safePayload}\n</untrusted_tool_output>`;
 }
 

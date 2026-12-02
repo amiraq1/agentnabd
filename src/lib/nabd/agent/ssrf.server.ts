@@ -1,8 +1,19 @@
 import { lookup } from "node:dns/promises";
 import net from "node:net";
 
+export interface ResolvedIpRecord {
+  address: string;
+  family: number;
+}
+
 export type SafeUrlResult =
-  | { ok: true; url: URL; address: string; family: number }
+  | {
+      ok: true;
+      url: URL;
+      address: string;
+      family: number;
+      addresses: ResolvedIpRecord[];
+    }
   | { ok: false; reason: string };
 
 export type SafeUrlSyntaxResult =
@@ -207,11 +218,13 @@ export async function validateSafePublicHttpsUrl(
 
   const { url, normalizedHost } = syntax;
   if (net.isIP(normalizedHost)) {
+    const family = net.isIPv6(normalizedHost) ? 6 : 4;
     return {
       ok: true,
       url,
       address: normalizedHost,
-      family: net.isIPv6(normalizedHost) ? 6 : 4,
+      family,
+      addresses: [{ address: normalizedHost, family }],
     };
   }
 
@@ -220,13 +233,39 @@ export async function validateSafePublicHttpsUrl(
     if (!records.length) {
       return { ok: false, reason: "تعذّر تحليل DNS للنطاق المطلوب" };
     }
+    const validated: ResolvedIpRecord[] = [];
+    const seen = new Set<string>();
     for (const rec of records) {
-      if (isBlockedIpAddress(rec.address)) {
+      const cleanAddr = rec.address.trim().replace(/^\[|\]$/g, "");
+      if (isBlockedIpAddress(cleanAddr)) {
         return { ok: false, reason: "النطاق يشير إلى عنوان IP داخلي أو محجوز (SSRF)" };
       }
+      const detectedFamily = net.isIP(cleanAddr);
+      if (detectedFamily !== 4 && detectedFamily !== 6) {
+        return { ok: false, reason: "النطاق يشير إلى عنوان IP غير صالح" };
+      }
+      const key = cleanAddr.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        validated.push({ address: cleanAddr, family: detectedFamily });
+      }
     }
-    const pinned = records[0]!;
-    return { ok: true, url, address: pinned.address, family: pinned.family };
+    if (validated.length === 0) {
+      return { ok: false, reason: "تعذّر تحليل DNS للنطاق المطلوب" };
+    }
+    // Order IPv4 (A) records ahead of IPv6 (AAAA) so IPv4-only serverless egress
+    // connects cleanly without timing out on unreachable IPv6 addresses.
+    const ordered = validated.sort((a, b) =>
+      a.family === b.family ? 0 : a.family === 4 ? -1 : 1,
+    );
+    const pinned = ordered[0]!;
+    return {
+      ok: true,
+      url,
+      address: pinned.address,
+      family: pinned.family,
+      addresses: ordered,
+    };
   } catch {
     return { ok: false, reason: "تعذّر فحص DNS للنطاق المطلوب" };
   }
