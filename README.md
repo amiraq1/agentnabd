@@ -43,11 +43,19 @@ npm run build                         # vite build ثم db:migrate
 | `NABD_APPROVAL_SECRET` | **نعم عملياً** | توقيع موافقات الوكيل بـ HMAC لتُقبل على أي مثيل Serverless |
 | `NABD_SESSION_SECRET` | لا | سرّ منفصل لتوقيع كوكي الجلسة |
 | `DATABASE_URL` | لا | Postgres/Neon؛ بدونه PGLite داخل العملية (غير مناسب للنشر) |
-| `UNOROUTER_API_KEY` / `UNOROUTER_BASE_URL` | لا | مزوّد المحادثة السحابي |
-| `LOCAL_LLM_BASE_URL` / `LOCAL_LLM_MODEL` / `LOCAL_LLM_API_KEY` | لا | نموذج محلي معزول تماماً عن السحابة |
+| `OPENROUTER_API_KEY` / `OPENROUTER_MODEL` | لا | اتصال مباشر بـ OpenRouter لوضع الوكيل والمحادثة (الافتراضي الداعم للأدوات: `openai/gpt-4o-mini`؛ راجع `OPENROUTER_SUPPORTS_TOOLS`) |
+| `OPENAI_API_KEY` / `OPENAI_MODEL` | لا | اتصال مباشر بـ OpenAI لوضع الوكيل والمحادثة (الافتراضي الداعم للأدوات: `gpt-4o-mini`؛ راجع `OPENAI_SUPPORTS_TOOLS`) |
+| `UNOROUTER_API_KEY` / `UNOROUTER_BASE_URL` | لا | مزوّد المحادثة فقط (`دردشة فقط` — يُرفض في وضع الوكيل لفقدان تمرير الأدوات) |
+| `LOCAL_LLM_BASE_URL` / `LOCAL_LLM_MODEL` / `LOCAL_LLM_API_KEY` | لا | نموذج محلي معزول تماماً عن السحابة (`LOCAL_LLM_SUPPORTS_TOOLS=true\|false` لضبط الأدوات حسب الخادم) |
 | `TAVILY_API_KEY` / `GITHUB_TOKEN` | لا | أدوات البحث وGitHub (`GITHUB_TOKEN` إلزامي للكتابة بصلاحية Contents/PR فقط) |
 | `NABD_GITHUB_WRITE_ALLOWLIST` | لا | قائمة `owner/repo[,owner/repo]` المسموح بالكتابة إليها (أي صيغة خاطئة ترفض كل الكتابات) |
 | `NABD_TRUST_PROXY` / `NABD_ALLOWED_ORIGINS` | لا | الثقة بترويسات البروكسي والأصول المسموحة |
+
+## نماذج الوكيل ومزوّدو الأدوات
+
+- **الاتصال المباشر الموصى به في وضع الوكيل:** اختر `OpenRouter المباشر` (`OPENROUTER_API_KEY`، الافتراضي `openai/gpt-4o-mini`) أو `OpenAI المباشر` (`OPENAI_API_KEY`، الافتراضي `gpt-4o-mini`) حتى تصل تعريفات `tools` وتستجيب استدعاءات `tool_calls` مباشرة دون تغليف وسيط.
+- **مسار UnoRouter للمحادثة فقط:** نماذج UnoRouter (`auto`, `anthropic`, `google`, `openai`, `openrouter`) موسومة `دردشة فقط` وتُرفض صراحة (`HTTP 400`) في وضع الوكيل (fail-closed) بدل إرسال طلب بلا أدوات.
+- **النموذج المحلي والتخصيص:** عند تعيين `LOCAL_LLM_BASE_URL` أو تغيير `OPENROUTER_MODEL` / `OPENAI_MODEL` إلى نموذج مخصّص، يتوقف دعم الأدوات على النموذج والخادم الفعليين؛ يمكن ضبط `*_SUPPORTS_TOOLS=true|false` لتأكيد القدرة أو تعطيل وضع الوكيل صراحة.
 
 ## أداة GitHub والكتابة الآمنة
 

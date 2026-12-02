@@ -369,14 +369,17 @@ describe("Server Stream Cancellation, Timeouts & EOF — Chat & Agent", () => {
 
       const res1 = await runAgentLoopStream({
         subjectId: "u1",
-        requestedModelId: "auto",
+        requestedModelId: "openrouter-direct",
         temperature: 0.4,
         toolPolicies: {},
         attachments: [],
         initialMessages: [{ role: "user", content: "hi" }],
         clientSignal: new AbortController().signal,
         deps: {
-          env: { UNOROUTER_API_KEY: "sk-test" },
+          env: {
+            OPENROUTER_API_KEY: "sk-test",
+            OPENROUTER_FALLBACK_MODELS: "anthropic/claude-3.5-sonnet",
+          },
           fetchImpl: fetchTtfbFallback,
           timeouts: { connectTimeoutMs: 1_000, ttfbTimeoutMs: 100, idleTimeoutMs: 1_000, totalDeadlineMs: 5_000 },
         },
@@ -403,14 +406,17 @@ describe("Server Stream Cancellation, Timeouts & EOF — Chat & Agent", () => {
       };
       const res2 = await runAgentLoopStream({
         subjectId: "u1",
-        requestedModelId: "auto",
+        requestedModelId: "openrouter-direct",
         temperature: 0.4,
         toolPolicies: {},
         attachments: [],
         initialMessages: [{ role: "user", content: "hi" }],
         clientSignal: new AbortController().signal,
         deps: {
-          env: { UNOROUTER_API_KEY: "sk-test" },
+          env: {
+            OPENROUTER_API_KEY: "sk-test",
+            OPENROUTER_FALLBACK_MODELS: "anthropic/claude-3.5-sonnet",
+          },
           fetchImpl: fetchIdleMidStream,
           timeouts: { connectTimeoutMs: 1_000, ttfbTimeoutMs: 100, idleTimeoutMs: 150, totalDeadlineMs: 5_000 },
         },
@@ -521,14 +527,17 @@ describe("Server Stream Cancellation, Timeouts & EOF — Chat & Agent", () => {
 
       const res = await runAgentLoopStream({
         subjectId: "u1",
-        requestedModelId: "auto",
+        requestedModelId: "openrouter-direct",
         temperature: 0.4,
         toolPolicies: {},
         attachments: [],
         initialMessages: [{ role: "user", content: "total deadline connect" }],
         clientSignal: new AbortController().signal,
         deps: {
-          env: { UNOROUTER_API_KEY: "sk-test" },
+          env: {
+            OPENROUTER_API_KEY: "sk-test",
+            OPENROUTER_FALLBACK_MODELS: "anthropic/claude-3.5-sonnet",
+          },
           fetchImpl: fakeFetch,
           timeouts: { connectTimeoutMs: 500, ttfbTimeoutMs: 500, idleTimeoutMs: 1_000, totalDeadlineMs: 100 },
         },
@@ -566,14 +575,17 @@ describe("Server Stream Cancellation, Timeouts & EOF — Chat & Agent", () => {
 
       const res = await runAgentLoopStream({
         subjectId: "u1",
-        requestedModelId: "auto",
+        requestedModelId: "openrouter-direct",
         temperature: 0.4,
         toolPolicies: {},
         attachments: [],
         initialMessages: [{ role: "user", content: "total deadline reader" }],
         clientSignal: new AbortController().signal,
         deps: {
-          env: { UNOROUTER_API_KEY: "sk-test" },
+          env: {
+            OPENROUTER_API_KEY: "sk-test",
+            OPENROUTER_FALLBACK_MODELS: "anthropic/claude-3.5-sonnet",
+          },
           fetchImpl: fakeFetch,
           timeouts: { connectTimeoutMs: 1_000, ttfbTimeoutMs: 500, idleTimeoutMs: 1_000, totalDeadlineMs: 100 },
         },
