@@ -28,6 +28,7 @@ import {
   Wrench,
   X,
 } from "lucide-react";
+import { ApprovalPreview } from "@/components/nabd/ApprovalPreview";
 import { MarkdownView } from "@/components/nabd/MarkdownView";
 import {
   DEFAULT_PARALLEL_MCP_URL,
@@ -674,6 +675,12 @@ function AgentCard({ convId, msg }: { convId: string; msg: ChatMessage }) {
             <p className="detail" dir="ltr">
               hash: {plan.pendingApproval.argsHash.slice(0, 16)}…
             </p>
+          ) : null}
+          {plan.pendingApproval.preview ? (
+            <ApprovalPreview
+              key={plan.pendingApproval.approvalId ?? plan.pendingApproval.command}
+              preview={plan.pendingApproval.preview}
+            />
           ) : null}
           <div className="gate-actions">
             <button className="primary" type="button" disabled={busy} onClick={() => void resolve(convId, msg.id, true)}>

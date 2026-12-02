@@ -63,6 +63,30 @@ export interface PlanStep {
   detail: string;
 }
 
+export interface ApprovalGatePreview {
+  action?: string;
+  repo?: string;
+  branch?: string;
+  fromBranch?: string;
+  path?: string;
+  mode?: string;
+  sha?: string;
+  message?: string;
+  contentBytes?: number;
+  contentSha256?: string;
+  contentPreview?: string;
+  truncated?: boolean;
+  title?: string;
+  head?: string;
+  base?: string;
+  headToBase?: string;
+  draft?: boolean;
+  bodyPreview?: string;
+  bodyTruncated?: boolean;
+  allowlist?: string;
+  [key: string]: unknown;
+}
+
 export interface ApprovalGate {
   tool: string;
   reason: string;
@@ -74,7 +98,7 @@ export interface ApprovalGate {
   expiresAt?: number;
   validatedArgs?: Record<string, unknown>;
   /** معاينة منظّمة ومحدودة الحجم للعمليات ذات الأثر الجانبي. */
-  preview?: Record<string, unknown>;
+  preview?: ApprovalGatePreview;
   /** توقيع الخادم الذي يسمح باستئناف الموافقة على أي مثيل (HMAC-SHA256). */
   approvalToken?: string;
 }
