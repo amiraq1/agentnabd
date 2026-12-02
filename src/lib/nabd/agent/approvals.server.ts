@@ -31,6 +31,8 @@ export interface AgentContinuationState {
   planSteps: PlanStep[];
   loopIndex: number;
   assistantDraft: string;
+  /** Canonical call hashes explicitly denied by the user in this run (no re-proposing). */
+  deniedCallHashes?: string[];
 }
 
 export interface ApprovalRecord {
@@ -96,6 +98,7 @@ interface ApprovalTokenPayload {
   reason: string;
   createdAt: number;
   exp: number;
+  nonce?: string;
   continuation: AgentContinuationState;
 }
 
@@ -137,7 +140,10 @@ function isContinuationState(value: unknown): value is AgentContinuationState {
     Array.isArray(value.upstreamMessages) &&
     Array.isArray(value.pendingToolCalls) &&
     Array.isArray(value.priorToolMessages) &&
-    Array.isArray(value.planSteps)
+    Array.isArray(value.planSteps) &&
+    (value.deniedCallHashes === undefined ||
+      (Array.isArray(value.deniedCallHashes) &&
+        value.deniedCallHashes.every((item) => typeof item === "string")))
   );
 }
 
@@ -161,7 +167,8 @@ function parseApprovalTokenPayload(value: unknown): ApprovalTokenPayload | null 
     !Number.isFinite(value.createdAt) ||
     typeof value.exp !== "number" ||
     !Number.isFinite(value.exp) ||
-    value.exp <= value.createdAt
+    value.exp <= value.createdAt ||
+    (value.nonce !== undefined && (typeof value.nonce !== "string" || !value.nonce))
   ) {
     return null;
   }
@@ -259,6 +266,8 @@ export interface ApprovalStore {
     nowMs?: number;
   }): VerifyApprovalResult;
   get(approvalId: string): ApprovalRecord | undefined;
+  /** Invalidate all pending approvals belonging to a cancelled/disconnected run. */
+  invalidateRun(requestId: string): number;
   clear(): void;
   /** هل السرّ مشترك بين المثيلات (بيئة مضبوطة) أم عشوائي لهذه العملية فقط؟ */
   readonly crossInstance: boolean;
@@ -440,6 +449,7 @@ export function createApprovalStore(
       const expiresAt = now + ttl;
       const reason = input.reason;
       const continuation = structuredClone(input.continuation);
+      const nonce = randomBytes(12).toString("base64url");
       const approvalToken = encodeApprovalToken(
         {
           approvalId,
@@ -453,6 +463,7 @@ export function createApprovalStore(
           reason,
           createdAt: now,
           exp: expiresAt,
+          nonce,
           continuation,
         },
         key,
@@ -575,6 +586,18 @@ export function createApprovalStore(
 
     get(approvalId) {
       return records.get(approvalId);
+    },
+
+    invalidateRun(requestId) {
+      let count = 0;
+      for (const rec of records.values()) {
+        if (rec.requestId === requestId && rec.status === "pending") {
+          rec.status = "denied";
+          consumed.set(rec.approvalId, rec.expiresAt);
+          count += 1;
+        }
+      }
+      return count;
     },
 
     clear() {

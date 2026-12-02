@@ -456,9 +456,52 @@ const SENSITIVE_QUERY_KEYS = new Set([
   "password",
 ]);
 
+const SECRET_ENV_KEYS = [
+  "UNOROUTER_API_KEY",
+  "LOCAL_LLM_API_KEY",
+  "TAVILY_API_KEY",
+  "FIRECRAWL_API_KEY",
+  "GITHUB_TOKEN",
+  "NABD_ACCESS_TOKEN",
+  "NABD_SESSION_SECRET",
+  "NABD_APPROVAL_SECRET",
+  "DATABASE_URL",
+] as const;
+
+export function collectKnownSecrets(
+  extraSecrets?: NodeJS.ProcessEnv | readonly string[],
+): string[] {
+  const secrets = new Set<string>();
+  const addSecret = (raw: string | undefined) => {
+    const trimmed = raw?.trim();
+    if (trimmed && trimmed.length >= 6) secrets.add(trimmed);
+  };
+  for (const key of SECRET_ENV_KEYS) {
+    addSecret(process.env[key]);
+  }
+  if (Array.isArray(extraSecrets)) {
+    for (const s of extraSecrets) addSecret(s);
+  } else if (extraSecrets && typeof extraSecrets === "object") {
+    for (const key of SECRET_ENV_KEYS) {
+      addSecret((extraSecrets as NodeJS.ProcessEnv)[key]);
+    }
+  }
+  return [...secrets].sort((a, b) => b.length - a.length);
+}
+
 /** إخفاء أي مفاتيح أو توكنات محتملة من نصوص الأخطاء قبل إرسالها للعميل أو تسجيلها. */
-export function sanitizeErrorText(text: string, maxLen = 280): string {
-  const cleaned = text
+export function sanitizeErrorText(
+  text: string,
+  maxLen = 280,
+  extraSecrets?: NodeJS.ProcessEnv | readonly string[],
+): string {
+  let redacted = text;
+  for (const secret of collectKnownSecrets(extraSecrets)) {
+    if (redacted.includes(secret)) {
+      redacted = redacted.replaceAll(secret, "[REDACTED]");
+    }
+  }
+  const cleaned = redacted
     .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, "Bearer [REDACTED]")
     .replace(/\b(sk|unorouter|tvly|fc)-[A-Za-z0-9._-]{8,}/gi, "$1-[REDACTED]")
     .replace(/\b(ghp|gho|ghs|ghu|ghr)_[A-Za-z0-9_]{8,}/gi, "$1_[REDACTED]")
