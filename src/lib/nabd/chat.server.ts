@@ -465,8 +465,33 @@ const SECRET_ENV_KEYS = [
   "NABD_ACCESS_TOKEN",
   "NABD_SESSION_SECRET",
   "NABD_APPROVAL_SECRET",
+  "GROK_PREVIEW_CLIENT_SECRET",
+  "BETTER_AUTH_SECRET",
   "DATABASE_URL",
 ] as const;
+
+const MIN_SECRET_REDACTION_LENGTH = 8;
+const SENSITIVE_ENV_KEY_RE =
+  /(?:^|_)(?:KEY|TOKEN|SECRET|PASSWORD|PASS|AUTH_TOKEN|AUTH_KEY|AUTH_SECRET|CREDENTIAL|CREDENTIALS|PRIVATE_KEY|API_KEY)$|^DATABASE_URL$/i;
+const PUBLIC_ENV_PREFIX_RE = /^(?:VITE_|NEXT_PUBLIC_|PUBLIC_)/i;
+const BENIGN_NON_SECRET_VALUES = new Set([
+  "true",
+  "false",
+  "null",
+  "none",
+  "undefined",
+  "localhost",
+  "development",
+  "production",
+]);
+
+function isSensitiveSecretEnvKey(key: string): boolean {
+  if (!key || PUBLIC_ENV_PREFIX_RE.test(key)) return false;
+  return (
+    (SECRET_ENV_KEYS as readonly string[]).includes(key) ||
+    SENSITIVE_ENV_KEY_RE.test(key)
+  );
+}
 
 export function collectKnownSecrets(
   extraSecrets?: NodeJS.ProcessEnv | readonly string[],
@@ -474,16 +499,18 @@ export function collectKnownSecrets(
   const secrets = new Set<string>();
   const addSecret = (raw: string | undefined) => {
     const trimmed = raw?.trim();
-    if (trimmed && trimmed.length >= 6) secrets.add(trimmed);
+    if (!trimmed || trimmed.length < MIN_SECRET_REDACTION_LENGTH) return;
+    if (BENIGN_NON_SECRET_VALUES.has(trimmed.toLowerCase())) return;
+    secrets.add(trimmed);
   };
-  for (const key of SECRET_ENV_KEYS) {
-    addSecret(process.env[key]);
+  for (const [key, val] of Object.entries(process.env)) {
+    if (isSensitiveSecretEnvKey(key)) addSecret(val);
   }
   if (Array.isArray(extraSecrets)) {
     for (const s of extraSecrets) addSecret(s);
   } else if (extraSecrets && typeof extraSecrets === "object") {
-    for (const key of SECRET_ENV_KEYS) {
-      addSecret((extraSecrets as NodeJS.ProcessEnv)[key]);
+    for (const [key, val] of Object.entries(extraSecrets)) {
+      if (isSensitiveSecretEnvKey(key)) addSecret(val);
     }
   }
   return [...secrets].sort((a, b) => b.length - a.length);

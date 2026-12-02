@@ -982,19 +982,45 @@ describe("Agent Security Invariants (I1–I5): Approvals, Validation, Policies, 
   it("I5: scrubs both prefixed and non-prefixed secrets across sanitizeErrorText, SSE streams, and approvals", async () => {
     const env: NodeJS.ProcessEnv = {
       LOCAL_LLM_BASE_URL: "http://llm.local.invalid/v1",
+      NODE_ENV: "production",
+      AWS_REGION: "us-east-1",
+      APP_HOSTNAME: "nabd.example.com",
+      NABD_DEV_ALLOW_NO_AUTH: "true",
+      LOCAL_LLM_API_KEY: "ollama",
+      NABD_ACCESS_TOKEN: "short7c",
       UNOROUTER_API_KEY: "plain_nonprefixed_upstream_key_998877",
       TAVILY_API_KEY: "custom_tavily_secret_value_abc",
+      MCP_AUTH_TOKEN: "dynamic_mcp_auth_secret_4455",
+      PUBLIC_API_KEY: "public_should_not_scrub_1234",
     };
     const collected = collectKnownSecrets(env);
     assert.ok(collected.includes("plain_nonprefixed_upstream_key_998877"));
     assert.ok(collected.includes("custom_tavily_secret_value_abc"));
+    assert.ok(collected.includes("dynamic_mcp_auth_secret_4455"));
+    assert.equal(collected.includes("ollama"), false);
+    assert.equal(collected.includes("short7c"), false);
+    assert.equal(collected.includes("us-east-1"), false);
+    assert.equal(collected.includes("nabd.example.com"), false);
+    assert.equal(collected.includes("true"), false);
+    assert.equal(collected.includes("public_should_not_scrub_1234"), false);
+
+    const benignPreserved = sanitizeErrorText(
+      "Host nabd.example.com in region us-east-1 returned status false (0/1) for ollama short7c",
+      500,
+      env,
+    );
+    assert.match(benignPreserved, /nabd\.example\.com/);
+    assert.match(benignPreserved, /us-east-1/);
+    assert.match(benignPreserved, /ollama/);
+    assert.match(benignPreserved, /short7c/);
 
     const scrubbed = sanitizeErrorText(
-      "Upstream failed with key plain_nonprefixed_upstream_key_998877 and ghp_1234567890abcdef",
+      "Upstream failed with key plain_nonprefixed_upstream_key_998877 and dynamic_mcp_auth_secret_4455 and ghp_1234567890abcdef",
       500,
       env,
     );
     assert.doesNotMatch(scrubbed, /plain_nonprefixed_upstream_key_998877/);
+    assert.doesNotMatch(scrubbed, /dynamic_mcp_auth_secret_4455/);
     assert.doesNotMatch(scrubbed, /ghp_1234567890abcdef/);
     assert.match(scrubbed, /\[REDACTED\]/);
 
