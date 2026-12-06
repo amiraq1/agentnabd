@@ -23,8 +23,9 @@ npm run dev           # Start Vite dev server on 0.0.0.0:8080 via scripts/with-a
 npm run typecheck     # TypeScript check (tsc --noEmit)
 npm run lint          # ESLint check
 npm test              # Node test suites across scripts/ and src/lib/
-npm audit --omit=dev  # Verify 0 production dependency vulnerabilities
-npm run build         # Production build (vite build && npm run db:migrate)
+npm audit --audit-level=high  # Verify 0 high/critical vulnerabilities across all dependencies
+npm run build                 # Pure production build (vite build without DB migrations)
+npm run release               # Standalone release migration step (runs db:migrate before traffic switch)
 node scripts/mobile-audit.mjs   # Playwright RTL mobile layout & touch audit
 ```
 
@@ -40,4 +41,4 @@ node scripts/mobile-audit.mjs   # Playwright RTL mobile layout & touch audit
 ## Verification Before Merging
 
 Run and confirm exit code `0` for:
-`npm run typecheck`, `npm run lint`, `npm test`, `npm audit --omit=dev`, and `npm run build` (plus `scripts/mobile-audit.mjs` for UI/CSS changes).
+`npm run typecheck`, `npm run lint`, `npm test`, `npm audit --audit-level=high`, and `npm run build` (plus `scripts/mobile-audit.mjs` for UI/CSS changes).

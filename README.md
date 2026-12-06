@@ -28,9 +28,16 @@ npm run dev                 # http://localhost:8080
 npm run typecheck
 npm run lint
 npm test                              # scripts/**/*.test.mjs ثم اختبارات src عبر --experimental-strip-types
-npm audit --omit=dev
-npm run build                         # vite build ثم db:migrate
+npm audit --audit-level=high          # فحص ثغرات جميع الاعتماديات (prod + dev)
+npm run build                         # بناء نقي (vite build فقط دون لمس قاعدة البيانات)
+npm run release                       # تشغيل الترحيلات عبر db:migrate كخطوة نشر مستقلة
 ```
+
+### فصل مرحلة النشر والترحيلات (Expand-and-Contract)
+
+1. **`npm run build` بناء نقي:** لا يستدعي `db:migrate` ولا يشترط ضبط `DATABASE_URL` في مرحلة البناء.
+2. **ترتيب النشر الآمن:** شغّل `npm run release` (لتنفيذ `db:migrate`) **قبل** تفعيل النسخة الجديدة واستقبال حركة المرور عليها.
+3. **سياسة التوافق للخلف (`expand-and-contract`):** أضف الجداول/الأعمدة الاختيارية أولاً (Expand) مع إبقاء النسخة القائمة تعمل بسلاسة أثناء التنفيذ، ثم انشر الكود الجديد، واحذف الأعمدة القديمة في إصدار لاحق فقط (Contract) دون عمليات هدم متزامنة مع النشر.
 
 ## النشر على Vercel
 
@@ -89,3 +96,7 @@ node scripts/setup-main-ruleset.mjs --apply --repo amiraq1/agentnabd
 - **الأمان:** لا تُكشف أسماء متغيّرات البيئة في ردود HTTP، والجلسة في كوكي
   `HttpOnly; SameSite=Strict; Secure`، والطلبات تتطلب نفس الأصل، وأداة `web` تثبّت
   عنوان IP المُتحقَّق منه لمنع DNS rebinding.
+
+## الترخيص
+
+يضبط هذا المستودع `"private": true` و`"license": "UNLICENSED"` في [package.json](package.json) لعدم وجود ملف ترخيص مفتوح المصدر معتمد في المستودع حاليًا، ويبقى تحديد الترخيص النهائي لمالك المستودع (`amiraq1`).
