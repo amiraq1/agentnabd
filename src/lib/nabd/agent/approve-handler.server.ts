@@ -20,8 +20,6 @@ const ApproveSchema = z
     requestId: z.string().trim().min(1).max(128),
     toolCallId: z.string().trim().min(1).max(128),
     decision: z.enum(["approve", "deny"]),
-    /** توقيع HMAC من الخادم — يسمح بمتابعة الموافقة على مثيل آخر. */
-    approvalToken: z.string().trim().min(1).max(400_000).optional(),
   })
   .strict();
 
@@ -73,8 +71,8 @@ export async function handleAgentApprovePost(
     });
   }
 
-  // التوكن الموقّع يحمل حالة الاستئناف كاملة، فيحتاج حدّ الجسم الكامل.
-  const parsed = await readBoundedJson(request, MAX_BODY_BYTES);
+  // العميل يرسل المعرّفات والقرار فقط؛ الحالة والوسائط محفوظة بالكامل على الخادم.
+  const parsed = await readBoundedJson(request, Math.min(8 * 1024, MAX_BODY_BYTES));
   if (!parsed.ok) {
     return new Response(
       parsed.reason === "too_large" ? "حجم طلب الموافقة يتجاوز الحد." : "JSON غير صالح.",
@@ -96,7 +94,6 @@ export async function handleAgentApprovePost(
     toolCallId: validated.data.toolCallId,
     subjectId: auth.subjectId,
     decision: validated.data.decision,
-    approvalToken: validated.data.approvalToken,
     clientSignal: request.signal,
     deps: { env, ...deps?.agentDeps },
     nowMs: deps?.nowMs,

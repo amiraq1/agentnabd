@@ -1,14 +1,15 @@
-import {
-  createHash,
-  createHmac,
-  randomBytes,
-  randomUUID,
-  timingSafeEqual,
-} from "node:crypto";
-import { deflateRawSync, inflateRawSync } from "node:zlib";
+import { createHash, randomBytes } from "node:crypto";
+import { getSql, type Sql } from "../../db.ts";
 import type { PlanStep, Policy } from "../catalog.ts";
 import type { UpstreamMessage } from "../chat.server.ts";
 import { APPROVAL_TTL_MS } from "../limits.ts";
+import { isGithubWriteAction } from "./github-write.server.ts";
+import {
+  SecretGateBlockedError,
+  prepareGithubWritePayload,
+  scanTextForSecrets,
+  type GithubWriteArgsLike,
+} from "./secret-gate.server.ts";
 
 export type ApprovalStatus = "pending" | "consumed" | "denied" | "expired";
 
@@ -49,22 +50,29 @@ export interface ApprovalRecord {
   createdAt: number;
   expiresAt: number;
   continuation: AgentContinuationState;
-  /**
-   * توقيع HMAC-SHA256 يحمل كامل حالة الموافقة (بما فيها `continuation`) بحيث
-   * يستطيع أي مثيل خادم آخر استئنافها دون الوصول لذاكرة المثيل الذي أنشأها.
-   */
-  approvalToken: string;
 }
 
 export type VerifyApprovalResult =
   | { ok: true; record: ApprovalRecord; decision: "approve" | "deny" }
-  | { ok: false; status: 400 | 403 | 404 | 409 | 410; message: string };
+  | { ok: false; status: 400 | 403 | 404 | 409 | 410; message: string; errorCode?: string };
 
-/** بادئة صيغة التوكن الموقّع — تغييرها يبطل كل التوكنات القديمة عمداً. */
-const APPROVAL_TOKEN_VERSION = "v1";
-const APPROVAL_TOKEN_MAX_CHARS = 400_000;
-const APPROVAL_TOKEN_MAX_INFLATED_BYTES = 768 * 1024;
-const ANTI_REPLAY_MAX_ENTRIES = 5_000;
+interface StoredApprovalState {
+  approvalId: string;
+  requestId: string;
+  toolCallId: string;
+  subjectId: string;
+  toolId: string;
+  toolName: string;
+  validatedArgs: Record<string, unknown>;
+  reason: string;
+  createdAt: number;
+  expiresAt: number;
+  continuation: AgentContinuationState;
+}
+
+const DEFAULT_CONSUMED_RETENTION_MS = 60 * 60_000;
+const DEFAULT_CLEANUP_INTERVAL_MS = 60_000;
+const OPPORTUNISTIC_EXPIRY_GRACE_MS = 5 * 60_000;
 
 function canonicalize(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(canonicalize);
@@ -82,43 +90,6 @@ function canonicalize(value: unknown): unknown {
 export function hashToolArgs(args: Record<string, unknown>): string {
   const canonical = JSON.stringify(canonicalize(args));
   return createHash("sha256").update(canonical).digest("hex");
-}
-
-// ─── Signed approval token (cross-instance continuation) ─────────────────────
-
-interface ApprovalTokenPayload {
-  approvalId: string;
-  requestId: string;
-  toolCallId: string;
-  subjectId: string;
-  toolId: string;
-  toolName: string;
-  argsHash: string;
-  validatedArgs: Record<string, unknown>;
-  reason: string;
-  createdAt: number;
-  exp: number;
-  nonce?: string;
-  continuation: AgentContinuationState;
-}
-
-function deriveApprovalKey(secret: string): Buffer {
-  return createHash("sha256").update(`nabd-approval-hmac-v1:${secret}`).digest();
-}
-
-function signApprovalPayload(encodedPayload: string, key: Buffer): string {
-  return createHmac("sha256", key).update(encodedPayload).digest("base64url");
-}
-
-/**
- * تسلسل الحمولة وضغطها قبل التوقيع: `continuation` يحمل تاريخ المحادثة كاملاً،
- * وضغط deflate يبقي التوكن داخل حدّ جسم طلب الموافقة (128 كيلوبايت).
- */
-function encodeApprovalToken(payload: ApprovalTokenPayload, key: Buffer): string {
-  const encoded = deflateRawSync(Buffer.from(JSON.stringify(payload), "utf8")).toString(
-    "base64url",
-  );
-  return `${APPROVAL_TOKEN_VERSION}.${encoded}.${signApprovalPayload(encoded, key)}`;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -147,99 +118,75 @@ function isContinuationState(value: unknown): value is AgentContinuationState {
   );
 }
 
-function parseApprovalTokenPayload(value: unknown): ApprovalTokenPayload | null {
-  if (!isPlainObject(value)) return null;
-  const strings = [
+function parseStoredState(raw: unknown): StoredApprovalState | null {
+  let parsed: unknown = raw;
+  if (typeof raw === "string") {
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  if (!isPlainObject(parsed)) return null;
+  const requiredStrings = [
     "approvalId",
     "requestId",
     "toolCallId",
     "subjectId",
     "toolId",
     "toolName",
-    "argsHash",
     "reason",
   ] as const;
-  for (const key of strings) {
-    if (typeof value[key] !== "string" || !(value[key] as string)) return null;
+  for (const key of requiredStrings) {
+    if (typeof parsed[key] !== "string" || !(parsed[key] as string)) return null;
   }
   if (
-    typeof value.createdAt !== "number" ||
-    !Number.isFinite(value.createdAt) ||
-    typeof value.exp !== "number" ||
-    !Number.isFinite(value.exp) ||
-    value.exp <= value.createdAt ||
-    (value.nonce !== undefined && (typeof value.nonce !== "string" || !value.nonce))
+    typeof parsed.createdAt !== "number" ||
+    !Number.isFinite(parsed.createdAt) ||
+    typeof parsed.expiresAt !== "number" ||
+    !Number.isFinite(parsed.expiresAt) ||
+    !isPlainObject(parsed.validatedArgs) ||
+    !isContinuationState(parsed.continuation)
   ) {
     return null;
   }
-  if (!isPlainObject(value.validatedArgs) || !isContinuationState(value.continuation)) return null;
-  return value as unknown as ApprovalTokenPayload;
+  return parsed as unknown as StoredApprovalState;
 }
 
-type DecodeTokenResult =
-  | { ok: true; payload: ApprovalTokenPayload }
-  | { ok: false; reason: "malformed" | "signature" };
-
-function decodeApprovalToken(token: string, key: Buffer): DecodeTokenResult {
-  const trimmed = token.trim();
-  if (!trimmed || trimmed.length > APPROVAL_TOKEN_MAX_CHARS) {
-    return { ok: false, reason: "malformed" };
+function assertNoSecretsBeforePersistence(input: {
+  toolId: string;
+  validatedArgs: Record<string, unknown>;
+  reason: string;
+  continuation: AgentContinuationState;
+  env?: NodeJS.ProcessEnv;
+}): void {
+  const env = input.env ?? process.env;
+  if (input.toolId === "github" && isGithubWriteAction(input.validatedArgs)) {
+    const gated = prepareGithubWritePayload(input.validatedArgs as GithubWriteArgsLike, env);
+    if (!gated.ok) {
+      throw new SecretGateBlockedError(
+        gated.failure.errorCode,
+        gated.failure.rule,
+        gated.failure.summary,
+      );
+    }
   }
-  const parts = trimmed.split(".");
-  if (parts.length !== 3 || parts[0] !== APPROVAL_TOKEN_VERSION) {
-    return { ok: false, reason: "malformed" };
+  const fields = [
+    JSON.stringify(input.validatedArgs),
+    input.reason,
+    ...input.continuation.pendingToolCalls.map((tc) => tc.arguments),
+  ];
+  for (const field of fields) {
+    const scan = scanTextForSecrets(field, env);
+    if (!scan.ok) {
+      const ruleTag = scan.encoding === "direct" ? scan.rule : `${scan.encoding}:${scan.rule}`;
+      throw new SecretGateBlockedError(
+        "secret_in_content",
+        ruleTag,
+        `تم رفض تخزين الموافقة لاحتوائها على سرّ محظور (${ruleTag})`,
+      );
+    }
   }
-  const encoded = parts[1] ?? "";
-  const providedSig = parts[2] ?? "";
-  if (!encoded || !providedSig) return { ok: false, reason: "malformed" };
-
-  // التحقق من التوقيع قبل فكّ الضغط: لا نضخّم بيانات غير موقّعة أبداً.
-  const expectedSig = Buffer.from(signApprovalPayload(encoded, key), "utf8");
-  const providedBuf = Buffer.from(providedSig, "utf8");
-  if (
-    expectedSig.length !== providedBuf.length ||
-    !timingSafeEqual(expectedSig, providedBuf)
-  ) {
-    return { ok: false, reason: "signature" };
-  }
-
-  let json: string;
-  try {
-    json = inflateRawSync(Buffer.from(encoded, "base64url"), {
-      maxOutputLength: APPROVAL_TOKEN_MAX_INFLATED_BYTES,
-    }).toString("utf8");
-  } catch {
-    return { ok: false, reason: "malformed" };
-  }
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(json);
-  } catch {
-    return { ok: false, reason: "malformed" };
-  }
-  const payload = parseApprovalTokenPayload(parsed);
-  if (!payload) return { ok: false, reason: "malformed" };
-  return { ok: true, payload };
-}
-
-/**
- * المادة السرّية لتوقيع الموافقات.
- *
- * يجب أن تكون **متطابقة على كل مثيلات الخادم** لتعمل الموافقة عبرهم، لذلك تُقرأ
- * من البيئة (`NABD_APPROVAL_SECRET` أو `NABD_SESSION_SECRET` أو رمز الوصول
- * الإلزامي أصلاً). بدون أي منها (تطوير محلي فقط) يُولَّد سرّ عشوائي لكل عملية،
- * وتظل الموافقات صالحة داخل المثيل الواحد.
- */
-function resolveApprovalSecret(explicit?: string): { secret: string; shared: boolean } {
-  const fromOption = explicit?.trim();
-  if (fromOption) return { secret: fromOption, shared: true };
-  const fromEnv =
-    process.env.NABD_APPROVAL_SECRET?.trim() ||
-    process.env.NABD_SESSION_SECRET?.trim() ||
-    process.env.NABD_ACCESS_TOKEN?.trim();
-  if (fromEnv) return { secret: fromEnv, shared: true };
-  return { secret: randomBytes(32).toString("hex"), shared: false };
 }
 
 export interface ApprovalStore {
@@ -252,223 +199,137 @@ export interface ApprovalStore {
     validatedArgs: Record<string, unknown>;
     reason: string;
     continuation: AgentContinuationState;
+    env?: NodeJS.ProcessEnv;
     nowMs?: number;
     ttlMs?: number;
-  }): ApprovalRecord;
+  }): Promise<ApprovalRecord>;
   verifyAndResolve(input: {
     approvalId: string;
     requestId: string;
     toolCallId: string;
     subjectId: string;
     decision: "approve" | "deny";
-    /** توقيع أنشأه مثيل خادم آخر — يسمح بالاستئناف عند غياب السجل المحلي. */
-    approvalToken?: string;
-    nowMs?: number;
-  }): VerifyApprovalResult;
-  get(approvalId: string): ApprovalRecord | undefined;
+  }): Promise<VerifyApprovalResult>;
+  get(approvalId: string): Promise<ApprovalRecord | undefined>;
   /** Invalidate all pending approvals belonging to a cancelled/disconnected run. */
-  invalidateRun(requestId: string): number;
-  clear(): void;
-  /** هل السرّ مشترك بين المثيلات (بيئة مضبوطة) أم عشوائي لهذه العملية فقط؟ */
+  invalidateRun(requestId: string): Promise<number>;
+  /** Delete expired or aged consumed approvals from the database. */
+  cleanup(options?: { consumedRetentionMs?: number }): Promise<number>;
+  clear(): Promise<void>;
+  /** DB-backed store is always shared across serverless instances. */
   readonly crossInstance: boolean;
 }
 
 export interface ApprovalStoreOptions {
-  maxRecords?: number;
-  /** سرّ التوقيع؛ افتراضياً من البيئة (NABD_APPROVAL_SECRET → NABD_SESSION_SECRET → NABD_ACCESS_TOKEN). */
-  secret?: string;
+  sql?: Sql | (() => Promise<Sql>);
+  defaultTtlMs?: number;
+  cleanupIntervalMs?: number;
+  consumedRetentionMs?: number;
 }
 
 /**
- * مخزن بوابات الموافقة على الخادم (NABD-001).
- *
- * البوابة تعمل عبر مثيلات Serverless متعددة **بلا قاعدة بيانات**: كل سجل يحمل
- * توكن موقّعاً بـ HMAC-SHA256 يحتوي `approvalId`, `requestId`, `toolCallId`,
- * `subjectId`, `toolId`, `argsHash`, `validatedArgs`, `continuation` و`exp`
- * (مهلة 5 دقائق). المثيل B يتحقق من التوقيع والهوية وتجزئة المعاملات والمهلة
- * مباشرة من التوكن، فلا تُفقد الموافقة لأن مثيلاً آخر أنشأها.
- *
- * منع إعادة الاستخدام محلي لكل مثيل (approvalId يُستهلك مرة واحدة في هذا
- * المثيل)؛ و`exp` القصير هو الحد الأعلى لعمر التوكن على مستوى النشر كله.
+ * Delete expired rows (`expires_at < now()`) and old consumed rows from `approvals`.
  */
-export function createApprovalStore(
-  options: ApprovalStoreOptions | number = {},
-): ApprovalStore {
-  const config: ApprovalStoreOptions =
-    typeof options === "number" ? { maxRecords: options } : options;
-  const maxRecords = config.maxRecords ?? 500;
-  const { secret, shared } = resolveApprovalSecret(config.secret);
-  const key = deriveApprovalKey(secret);
+export async function cleanupExpiredApprovals(
+  sqlOrLoader?: Sql | (() => Promise<Sql>),
+  options?: { consumedRetentionMs?: number; expiryGraceMs?: number },
+): Promise<number> {
+  const sql =
+    typeof sqlOrLoader === "function" && !("query" in sqlOrLoader)
+      ? await sqlOrLoader()
+      : sqlOrLoader
+        ? (sqlOrLoader as Sql)
+        : await getSql();
+  const consumedRetentionMs = Math.max(
+    0,
+    Math.floor(options?.consumedRetentionMs ?? DEFAULT_CONSUMED_RETENTION_MS),
+  );
+  const expiryGraceMs = Math.max(0, Math.floor(options?.expiryGraceMs ?? 0));
 
-  if (
-    !shared &&
-    (process.env.NODE_ENV === "production" || process.env.VERCEL === "1")
-  ) {
-    console.error(
-      "[approvals] no shared approval secret configured (NABD_APPROVAL_SECRET / NABD_SESSION_SECRET / NABD_ACCESS_TOKEN): a signed approval will not be accepted by another serverless instance.",
-    );
-  } else if (
-    shared &&
-    secret.length < 16 &&
-    (process.env.NODE_ENV === "production" || process.env.VERCEL === "1")
-  ) {
-    console.warn(
-      "[approvals] approval secret is shorter than 16 characters; configure a strong NABD_APPROVAL_SECRET.",
-    );
-  }
+  const rows = await sql.query<{ id: string }>(
+    `DELETE FROM approvals
+     WHERE expires_at < (now() - ($1::text || ' milliseconds')::interval)
+        OR (consumed_at IS NOT NULL AND consumed_at < (now() - ($2::text || ' milliseconds')::interval))
+     RETURNING id`,
+    [String(expiryGraceMs), String(consumedRetentionMs)],
+  );
+  return rows.length;
+}
 
-  const records = new Map<string, ApprovalRecord>();
-  /** منع إعادة الاستخدام: approvalId → انتهاء صلاحيته (ms). */
-  const consumed = new Map<string, number>();
-
-  const pruneConsumed = (now: number) => {
-    for (const [id, exp] of consumed) {
-      if (exp + 60_000 <= now) consumed.delete(id);
-    }
-    while (consumed.size >= ANTI_REPLAY_MAX_ENTRIES) {
-      const oldestKey = consumed.keys().next().value;
-      if (oldestKey === undefined) break;
-      consumed.delete(oldestKey);
-    }
+/**
+ * Schedule periodic cleanup of expired/old consumed rows on long-running servers.
+ */
+export function startApprovalCleanupSchedule(options?: {
+  sql?: Sql | (() => Promise<Sql>);
+  intervalMs?: number;
+  consumedRetentionMs?: number;
+  onError?: (err: unknown) => void;
+}): { stop: () => void } {
+  const intervalMs = Math.max(1_000, options?.intervalMs ?? 5 * 60_000);
+  const timer = setInterval(() => {
+    void cleanupExpiredApprovals(options?.sql, {
+      consumedRetentionMs: options?.consumedRetentionMs,
+    }).catch((err) => {
+      options?.onError?.(err);
+    });
+  }, intervalMs);
+  (timer as unknown as { unref?: () => void }).unref?.();
+  return {
+    stop: () => clearInterval(timer),
   };
+}
 
-  const prune = (now: number) => {
-    for (const [id, rec] of records) {
-      if (rec.expiresAt <= now && rec.status === "pending") {
-        rec.status = "expired";
-      }
-      if (rec.expiresAt + 60_000 <= now) {
-        records.delete(id);
-      }
-    }
-    while (records.size >= maxRecords) {
-      const oldestKey = records.keys().next().value;
-      if (oldestKey === undefined) break;
-      records.delete(oldestKey);
-    }
-    pruneConsumed(now);
-  };
+/**
+ * Server-side DB-backed approval store with atomic single-use SQL consumption.
+ */
+export function createApprovalStore(options: ApprovalStoreOptions = {}): ApprovalStore {
+  const defaultTtlMs = options.defaultTtlMs ?? APPROVAL_TTL_MS;
+  const cleanupIntervalMs = options.cleanupIntervalMs ?? DEFAULT_CLEANUP_INTERVAL_MS;
+  const consumedRetentionMs = options.consumedRetentionMs ?? DEFAULT_CONSUMED_RETENTION_MS;
+  let lastCleanupAt = 0;
 
-  /** يتحقق من توقيع أنشأه مثيل آخر ويبني سجلاً مكافئاً. */
-  const resolveFromToken = (input: {
-    approvalId: string;
-    requestId: string;
-    toolCallId: string;
-    subjectId: string;
-    decision: "approve" | "deny";
-    approvalToken: string;
-    nowMs: number;
-  }): VerifyApprovalResult => {
-    const decoded = decodeApprovalToken(input.approvalToken, key);
-    if (!decoded.ok) {
-      if (decoded.reason === "signature") {
-        return {
-          ok: false,
-          status: 403,
-          message: "توقيع الموافقة غير صالح: لا يمكن قبول طلب معدّل أو مزوّر.",
-        };
-      }
-      return {
-        ok: false,
-        status: 400,
-        message: "توكن الموافقة غير صالح أو تالف.",
-      };
+  const resolveSql = async (): Promise<Sql> => {
+    if (!options.sql) return getSql();
+    if (typeof options.sql === "function" && !("query" in options.sql)) {
+      return (options.sql as () => Promise<Sql>)();
     }
-
-    const payload = decoded.payload;
-    if (payload.subjectId !== input.subjectId) {
-      return {
-        ok: false,
-        status: 403,
-        message: "غير مصرح: هذا الطلب يعود لجلسة أو مستخدم آخر.",
-      };
-    }
-    if (
-      payload.approvalId !== input.approvalId ||
-      payload.requestId !== input.requestId ||
-      payload.toolCallId !== input.toolCallId
-    ) {
-      return {
-        ok: false,
-        status: 400,
-        message: "بيانات ربط الموافقة (approvalId / requestId / toolCallId) غير متطابقة.",
-      };
-    }
-    if (input.nowMs > payload.exp) {
-      return {
-        ok: false,
-        status: 410,
-        message: "انتهت المهلة الزمنية لطلب الموافقة. أعد إرسال الطلب.",
-      };
-    }
-    if (hashToolArgs(payload.validatedArgs) !== payload.argsHash) {
-      return {
-        ok: false,
-        status: 409,
-        message: "تم رصد تغيّر غير مصرح به في معاملات الأداة بعد طلب الموافقة.",
-      };
-    }
-    if (consumed.has(payload.approvalId)) {
-      return {
-        ok: false,
-        status: 409,
-        message: "تمت معالجة طلب الموافقة مسبقاً (consumed). لا يمكن إعادة استخدامه.",
-      };
-    }
-
-    consumed.set(payload.approvalId, payload.exp);
-    const record: ApprovalRecord = {
-      approvalId: payload.approvalId,
-      requestId: payload.requestId,
-      toolCallId: payload.toolCallId,
-      subjectId: payload.subjectId,
-      toolId: payload.toolId,
-      toolName: payload.toolName,
-      validatedArgs: payload.validatedArgs,
-      argsHash: payload.argsHash,
-      reason: payload.reason,
-      status: input.decision === "approve" ? "consumed" : "denied",
-      createdAt: payload.createdAt,
-      expiresAt: payload.exp,
-      continuation: payload.continuation,
-      approvalToken: input.approvalToken.trim(),
-    };
-    return { ok: true, record, decision: input.decision };
+    return options.sql as Sql;
   };
 
   return {
-    crossInstance: shared,
+    crossInstance: true,
 
-    create(input) {
-      const now = input.nowMs ?? Date.now();
-      prune(now);
-      const ttl = input.ttlMs ?? APPROVAL_TTL_MS;
+    async create(input) {
       const clonedArgs = structuredClone(input.validatedArgs);
-      const argsHash = hashToolArgs(clonedArgs);
-      const approvalId = randomUUID();
-      const expiresAt = now + ttl;
-      const reason = input.reason;
       const continuation = structuredClone(input.continuation);
-      const nonce = randomBytes(12).toString("base64url");
-      const approvalToken = encodeApprovalToken(
-        {
-          approvalId,
-          requestId: input.requestId,
-          toolCallId: input.toolCallId,
-          subjectId: input.subjectId,
-          toolId: input.toolId,
-          toolName: input.toolName,
-          argsHash,
-          validatedArgs: clonedArgs,
-          reason,
-          createdAt: now,
-          exp: expiresAt,
-          nonce,
-          continuation,
-        },
-        key,
-      );
-      const record: ApprovalRecord = {
+
+      // Gate ordering: run secret & path gate BEFORE inserting any row into `approvals`.
+      assertNoSecretsBeforePersistence({
+        toolId: input.toolId,
+        validatedArgs: clonedArgs,
+        reason: input.reason,
+        continuation,
+        env: input.env,
+      });
+
+      const sql = await resolveSql();
+      const now = Date.now();
+      if (cleanupIntervalMs > 0 && now - lastCleanupAt >= cleanupIntervalMs) {
+        lastCleanupAt = now;
+        await cleanupExpiredApprovals(sql, {
+          consumedRetentionMs,
+          expiryGraceMs: OPPORTUNISTIC_EXPIRY_GRACE_MS,
+        }).catch(() => {});
+      }
+
+      const ttl = input.ttlMs ?? defaultTtlMs;
+      const approvalId = randomBytes(16).toString("hex");
+      const argsHash = hashToolArgs(clonedArgs);
+      const createdAt = input.nowMs ?? now;
+      const expiresAt = createdAt + ttl;
+      const expiresIso = new Date(now + ttl).toISOString();
+
+      const statePayload: StoredApprovalState = {
         approvalId,
         requestId: input.requestId,
         toolCallId: input.toolCallId,
@@ -476,133 +337,220 @@ export function createApprovalStore(
         toolId: input.toolId,
         toolName: input.toolName,
         validatedArgs: clonedArgs,
-        argsHash,
-        reason,
-        status: "pending",
-        createdAt: now,
+        reason: input.reason,
+        createdAt,
         expiresAt,
         continuation,
-        approvalToken,
       };
-      records.set(record.approvalId, record);
-      return record;
+
+      await sql.query(
+        `INSERT INTO approvals (id, user_id, args_hash, state, expires_at)
+         VALUES ($1, $2, $3, $4, $5::timestamptz)`,
+        [approvalId, input.subjectId, argsHash, JSON.stringify(statePayload), expiresIso],
+      );
+
+      return {
+        ...statePayload,
+        argsHash,
+        status: "pending",
+      };
     },
 
-    verifyAndResolve(input) {
-      const now = input.nowMs ?? Date.now();
-      pruneConsumed(now);
-      const rec = records.get(input.approvalId);
-      if (!rec) {
-        // لا سجل محلي: مثيل خادم آخر أنشأ الموافقة — يلزم توكن موقّع.
-        if (input.approvalToken) {
-          return resolveFromToken({
-            approvalId: input.approvalId,
-            requestId: input.requestId,
-            toolCallId: input.toolCallId,
-            subjectId: input.subjectId,
-            decision: input.decision,
-            approvalToken: input.approvalToken,
-            nowMs: now,
-          });
-        }
-        return {
-          ok: false,
-          status: 404,
-          message: "طلب الموافقة غير موجود أو انتهت صلاحيته على الخادم.",
-        };
-      }
-      if (input.approvalToken) {
-        const decoded = decodeApprovalToken(input.approvalToken, key);
-        if (!decoded.ok) {
-          return {
-            ok: false,
-            status: decoded.reason === "signature" ? 403 : 400,
-            message:
-              decoded.reason === "signature"
-                ? "توقيع الموافقة غير صالح: لا يمكن قبول طلب معدّل أو مزوّر."
-                : "توكن الموافقة غير صالح أو تالف.",
-          };
-        }
-        if (
-          decoded.payload.approvalId !== rec.approvalId ||
-          decoded.payload.requestId !== rec.requestId ||
-          decoded.payload.toolCallId !== rec.toolCallId ||
-          decoded.payload.subjectId !== rec.subjectId
-        ) {
-          return {
-            ok: false,
-            status: 400,
-            message: "بيانات توكن الموافقة لا تطابق السجل المطلوب.",
-          };
-        }
-      }
-      if (rec.subjectId !== input.subjectId) {
-        return {
-          ok: false,
-          status: 403,
-          message: "غير مصرح: هذا الطلب يعود لجلسة أو مستخدم آخر.",
-        };
-      }
-      if (rec.requestId !== input.requestId || rec.toolCallId !== input.toolCallId) {
+    async verifyAndResolve(input) {
+      const approvalId = input.approvalId.trim();
+      const subjectId = input.subjectId.trim();
+      if (!approvalId || !subjectId) {
         return {
           ok: false,
           status: 400,
-          message: "بيانات ربط الموافقة (requestId / toolCallId) غير متطابقة.",
-        };
-      }
-      if (rec.status !== "pending") {
-        return {
-          ok: false,
-          status: 409,
-          message: `تمت معالجة طلب الموافقة مسبقاً (${rec.status}). لا يمكن إعادة استخدامه.`,
-        };
-      }
-      if (now > rec.expiresAt) {
-        rec.status = "expired";
-        return {
-          ok: false,
-          status: 410,
-          message: "انتهت المهلة الزمنية لطلب الموافقة. أعد إرسال الطلب.",
-        };
-      }
-      // تحقق تكامل المعاملات: يجب أن يطابق التجزئة المحفوظة وقت الإنشاء
-      if (hashToolArgs(rec.validatedArgs) !== rec.argsHash) {
-        return {
-          ok: false,
-          status: 409,
-          message: "تم رصد تغيّر غير مصرح به في معاملات الأداة بعد طلب الموافقة.",
+          message: "بيانات الموافقة غير مكتملة.",
         };
       }
 
-      // انتقال ذري أحادي الاستخدام قبل التنفيذ
-      rec.status = input.decision === "approve" ? "consumed" : "denied";
-      consumed.set(rec.approvalId, rec.expiresAt);
+      const sql = await resolveSql();
+
+      // Atomic at-most-once consumption in a single SQL statement.
+      const updated = await sql.query<{ state: unknown; args_hash: string }>(
+        `UPDATE approvals
+         SET consumed_at = now()
+         WHERE id = $1
+           AND user_id = $2
+           AND consumed_at IS NULL
+           AND expires_at > now()
+         RETURNING state, args_hash`,
+        [approvalId, subjectId],
+      );
+
+      const row = updated[0];
+      if (!row) {
+        const diagRows = await sql.query<{
+          user_id: string;
+          consumed_at: unknown;
+          is_expired: boolean;
+        }>(
+          `SELECT user_id, consumed_at, (expires_at <= now()) AS is_expired
+           FROM approvals
+           WHERE id = $1`,
+          [approvalId],
+        );
+        const diag = diagRows[0];
+        if (!diag) {
+          return {
+            ok: false,
+            status: 404,
+            message: "طلب الموافقة غير موجود أو انتهت صلاحيته على الخادم.",
+          };
+        }
+        if (diag.user_id !== subjectId) {
+          return {
+            ok: false,
+            status: 403,
+            message: "غير مصرح: هذا الطلب يعود لجلسة أو مستخدم آخر.",
+          };
+        }
+        if (diag.consumed_at !== null && diag.consumed_at !== undefined) {
+          return {
+            ok: false,
+            status: 409,
+            message: "تمت معالجة طلب الموافقة مسبقاً (consumed). استُهلكت الموافقة وتلزم موافقة جديدة.",
+          };
+        }
+        if (diag.is_expired) {
+          return {
+            ok: false,
+            status: 410,
+            message: "انتهت المهلة الزمنية لطلب الموافقة. أعد إرسال الطلب للحصول على موافقة جديدة.",
+          };
+        }
+        return {
+          ok: false,
+          status: 409,
+          message: "تعذّر قبول طلب الموافقة. اطلب موافقة جديدة.",
+        };
+      }
+
+      const state = parseStoredState(row.state);
+      if (!state) {
+        return {
+          ok: false,
+          status: 409,
+          errorCode: "invalid_stored_state",
+          message: "حالة الموافقة المخزّنة على الخادم غير صالحة؛ استُهلك الطلب وتلزم موافقة جديدة.",
+        };
+      }
+
+      if (state.requestId !== input.requestId || state.toolCallId !== input.toolCallId) {
+        return {
+          ok: false,
+          status: 400,
+          message:
+            "بيانات ربط الموافقة (requestId / toolCallId) غير متطابقة؛ استُهلك الطلب وتلزم موافقة جديدة.",
+        };
+      }
+
+      // Verify stored args_hash strictly matches canonical hash of state.validatedArgs.
+      if (!row.args_hash || hashToolArgs(state.validatedArgs) !== row.args_hash) {
+        return {
+          ok: false,
+          status: 409,
+          errorCode: "args_hash_mismatch",
+          message:
+            "تم رصد عدم تطابق بصمة المعاملات (args_hash) في حالة الخادم؛ أُوقف التنفيذ واستُهلكت الموافقة وتلزم موافقة جديدة.",
+        };
+      }
+
+      const record: ApprovalRecord = {
+        approvalId: state.approvalId,
+        requestId: state.requestId,
+        toolCallId: state.toolCallId,
+        subjectId: state.subjectId,
+        toolId: state.toolId,
+        toolName: state.toolName,
+        validatedArgs: state.validatedArgs,
+        argsHash: row.args_hash,
+        reason: state.reason,
+        status: input.decision === "approve" ? "consumed" : "denied",
+        createdAt: state.createdAt,
+        expiresAt: state.expiresAt,
+        continuation: state.continuation,
+      };
+      return { ok: true, record, decision: input.decision };
+    },
+
+    async get(approvalId) {
+      const sql = await resolveSql();
+      const rows = await sql.query<{
+        id: string;
+        user_id: string;
+        args_hash: string;
+        state: unknown;
+        consumed_at: unknown;
+        is_expired: boolean;
+      }>(
+        `SELECT id, user_id, args_hash, state, consumed_at, (expires_at <= now()) AS is_expired
+         FROM approvals
+         WHERE id = $1`,
+        [approvalId],
+      );
+      const row = rows[0];
+      if (!row) return undefined;
+      const state = parseStoredState(row.state);
+      if (!state) return undefined;
+      const status: ApprovalStatus =
+        row.consumed_at !== null && row.consumed_at !== undefined
+          ? "consumed"
+          : row.is_expired
+            ? "expired"
+            : "pending";
       return {
-        ok: true,
-        record: rec,
-        decision: input.decision,
+        ...state,
+        argsHash: row.args_hash,
+        status,
       };
     },
 
-    get(approvalId) {
-      return records.get(approvalId);
-    },
-
-    invalidateRun(requestId) {
-      let count = 0;
-      for (const rec of records.values()) {
-        if (rec.requestId === requestId && rec.status === "pending") {
-          rec.status = "denied";
-          consumed.set(rec.approvalId, rec.expiresAt);
-          count += 1;
+    async invalidateRun(requestId) {
+      const sql = await resolveSql();
+      const pendingRows = await sql.query<{ id: string; state: unknown }>(
+        `SELECT id, state
+         FROM approvals
+         WHERE consumed_at IS NULL
+           AND expires_at > now()`,
+      );
+      const matchingIds: string[] = [];
+      for (const r of pendingRows) {
+        const parsed = parseStoredState(r.state);
+        if (parsed?.requestId === requestId) {
+          matchingIds.push(r.id);
         }
       }
-      return count;
+      if (matchingIds.length === 0) return 0;
+      let updated = 0;
+      for (const id of matchingIds) {
+        const res = await sql.query<{ id: string }>(
+          `UPDATE approvals
+           SET consumed_at = now()
+           WHERE id = $1
+             AND consumed_at IS NULL
+           RETURNING id`,
+          [id],
+        );
+        updated += res.length;
+      }
+      return updated;
     },
 
-    clear() {
-      records.clear();
-      consumed.clear();
+    async cleanup(cleanupOpts) {
+      const sql = await resolveSql();
+      return cleanupExpiredApprovals(sql, {
+        consumedRetentionMs: cleanupOpts?.consumedRetentionMs ?? consumedRetentionMs,
+        expiryGraceMs: 0,
+      });
+    },
+
+    async clear() {
+      const sql = await resolveSql();
+      await sql.query("DELETE FROM approvals");
     },
   };
 }

@@ -431,7 +431,7 @@ describe("PR #1 — Single Secret Gate & Path Normalization", () => {
       deps: {
         env: { ...env, LOCAL_LLM_BASE_URL: "http://llm.local.invalid/v1" },
         fetchImpl: fakeFetch,
-        approvalStore: createApprovalStore({ secret: "test-secret-0123456789abcdef" }),
+        approvalStore: createApprovalStore(),
         metricsLogger: (m) => logs.push(m),
       },
     });

@@ -138,11 +138,35 @@ async function createPgliteSql(): Promise<Sql> {
   // passes serialized on a global chain so concurrent callers never
   // double-apply.
   const migrate = async (): Promise<void> => {
-    const migrations = import.meta.glob("/migrations/**/*.sql", {
-      query: "?raw",
-      import: "default",
-      eager: true,
-    }) as Record<string, string>;
+    let migrations: Record<string, string>;
+    try {
+      migrations = import.meta.glob("/migrations/**/*.sql", {
+        query: "?raw",
+        import: "default",
+        eager: true,
+      }) as Record<string, string>;
+    } catch {
+      // Fallback for Node.js test execution outside Vite's bundler transform.
+      const { readdir, readFile } = await import("node:fs/promises");
+      const { dirname, join, resolve } = await import("node:path");
+      const { fileURLToPath } = await import("node:url");
+      const dir = resolve(dirname(fileURLToPath(import.meta.url)), "../../migrations");
+      const loaded: Record<string, string> = {};
+      const walk = async (cur: string, relPrefix = ""): Promise<void> => {
+        const entries = await readdir(cur, { withFileTypes: true }).catch(() => []);
+        for (const entry of entries) {
+          const full = join(cur, entry.name);
+          const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+          if (entry.isDirectory()) {
+            await walk(full, rel);
+          } else if (entry.isFile() && entry.name.endsWith(".sql")) {
+            loaded[`/migrations/${rel}`] = await readFile(full, "utf8");
+          }
+        }
+      };
+      await walk(dir);
+      migrations = loaded;
+    }
     const doneRows = await pg.query<{ name: string }>(
       "select name from _migrations",
     );

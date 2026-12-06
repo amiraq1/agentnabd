@@ -1336,7 +1336,28 @@ describe("NABD-001 — Server-Side Agent Loop, Approval Gates & Loop Limits", ()
     });
     assert.equal(tamperedRes.status, 400);
 
-    // 2. Reject mismatched requestId / toolCallId -> 400
+    // 2. Reject mismatched requestId / toolCallId -> 400 (consumes that approval row atomically)
+    const bindRec = await approvalStore.create({
+      requestId: "req-bind-check",
+      toolCallId: "tc-bind-check",
+      subjectId: "token:bearer",
+      toolId: "files",
+      toolName: "files",
+      validatedArgs: { action: "read", scope: "attachments", target: "notes.txt" },
+      reason: "test",
+      continuation: {
+        requestedModelId: "local",
+        temperature: 0.4,
+        toolPolicies: { files: "ask" },
+        attachments: [],
+        upstreamMessages: [],
+        pendingToolCalls: [],
+        priorToolMessages: [],
+        planSteps: [],
+        loopIndex: 0,
+        assistantDraft: "",
+      },
+    });
     const badBindingReq = new Request("https://nabd.example/api/agent/approve", {
       method: "POST",
       headers: {
@@ -1345,7 +1366,7 @@ describe("NABD-001 — Server-Side Agent Loop, Approval Gates & Loop Limits", ()
         authorization: "Bearer user-token-A",
       },
       body: JSON.stringify({
-        approvalId,
+        approvalId: bindRec.approvalId,
         requestId: "wrong-request",
         toolCallId,
         decision: "approve",
@@ -1381,7 +1402,7 @@ describe("NABD-001 — Server-Side Agent Loop, Approval Gates & Loop Limits", ()
 
     // 4. Reject expired approval -> 410 (tested on separate store check)
     const expStore = createApprovalStore();
-    const expRec = expStore.create({
+    const expRec = await expStore.create({
       requestId: "req-exp",
       toolCallId: "tc-exp",
       subjectId: "token:bearer",
@@ -1389,8 +1410,7 @@ describe("NABD-001 — Server-Side Agent Loop, Approval Gates & Loop Limits", ()
       toolName: "files",
       validatedArgs: { action: "list" },
       reason: "test",
-      nowMs: 1_000,
-      ttlMs: 500,
+      ttlMs: -1_000,
       continuation: {
         requestedModelId: "local",
         temperature: 0.4,
@@ -1404,13 +1424,12 @@ describe("NABD-001 — Server-Side Agent Loop, Approval Gates & Loop Limits", ()
         assistantDraft: "",
       },
     });
-    const expCheck = expStore.verifyAndResolve({
+    const expCheck = await expStore.verifyAndResolve({
       approvalId: expRec.approvalId,
       requestId: "req-exp",
       toolCallId: "tc-exp",
       subjectId: "token:bearer",
       decision: "approve",
-      nowMs: 2_000,
     });
     assert.equal(expCheck.ok, false);
     if (!expCheck.ok) assert.equal(expCheck.status, 410);

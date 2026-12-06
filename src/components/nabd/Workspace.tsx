@@ -58,7 +58,12 @@ import {
   type ThemeMode,
   type WorkspaceFile,
 } from "@/lib/nabd/catalog";
-import { activeConversation, activeProject, useNabd } from "@/lib/nabd/store";
+import {
+  activeConversation,
+  activeProject,
+  purgeLegacyApprovalsFromLocalStorage,
+  useNabd,
+} from "@/lib/nabd/store";
 import { utf8ByteLength } from "@/lib/nabd/context";
 import {
   MAX_MESSAGE_CHARS,
@@ -2221,6 +2226,7 @@ export function Workspace() {
   const sidebarHidden = isMobile ? !drawer : collapsed;
 
   useEffect(() => {
+    purgeLegacyApprovalsFromLocalStorage();
     void useNabd.persist.rehydrate();
     useNabd.getState().hydrateComposerDraft();
     void useNabd.getState().refreshAuthStatus();

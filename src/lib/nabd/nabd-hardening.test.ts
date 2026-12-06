@@ -498,10 +498,9 @@ describe("MCP Streamable HTTP client hardening", () => {
 });
 
 describe("Approval anti-replay pruning, token binding, session caps & log redaction", () => {
-  it("prunes expired consumed entries on approve-only instances and verifies tampered tokens even when local record exists", () => {
-    const secret = "0123456789abcdef0123456789abcdef";
-    const issuer = createApprovalStore({ secret });
-    const verifier = createApprovalStore({ secret });
+  it("enforces binding, cross-instance single-use approvals, rejects replay, and prunes expired rows", async () => {
+    const issuer = createApprovalStore();
+    const verifier = createApprovalStore();
 
     const baseContinuation = {
       requestedModelId: "local",
@@ -516,7 +515,31 @@ describe("Approval anti-replay pruning, token binding, session caps & log redact
       assistantDraft: "",
     };
 
-    const rec1 = issuer.create({
+    const recBadBind = await issuer.create({
+      requestId: "req-bind",
+      toolCallId: "tc-bind",
+      subjectId: "user-1",
+      toolId: "web",
+      toolName: "web",
+      validatedArgs: { action: "search", query: "q0" },
+      reason: "test",
+      continuation: baseContinuation,
+      ttlMs: 60_000,
+    });
+
+    const wrongBinding = await verifier.verifyAndResolve({
+      approvalId: recBadBind.approvalId,
+      requestId: "wrong-request",
+      toolCallId: recBadBind.toolCallId,
+      subjectId: "user-1",
+      decision: "approve",
+    });
+    assert.equal(wrongBinding.ok, false);
+    if (!wrongBinding.ok) {
+      assert.equal(wrongBinding.status, 400);
+    }
+
+    const rec1 = await issuer.create({
       requestId: "req-1",
       toolCallId: "tc-1",
       subjectId: "user-1",
@@ -525,62 +548,53 @@ describe("Approval anti-replay pruning, token binding, session caps & log redact
       validatedArgs: { action: "search", query: "q1" },
       reason: "test",
       continuation: baseContinuation,
-      nowMs: 1_000,
-      ttlMs: 1_000,
+      ttlMs: 60_000,
     });
 
-    // Local tamper test: supply modified approvalToken even though issuer holds local record.
-    const tamperedToken = `${rec1.approvalToken.slice(0, -1)}${rec1.approvalToken.endsWith("A") ? "B" : "A"}`;
-    const localTamperRes = issuer.verifyAndResolve({
+    // Cross-instance verifier approves rec1 cleanly once, then rejects replay with 409.
+    const firstPass = await verifier.verifyAndResolve({
       approvalId: rec1.approvalId,
       requestId: rec1.requestId,
       toolCallId: rec1.toolCallId,
       subjectId: "user-1",
       decision: "approve",
-      approvalToken: tamperedToken,
-      nowMs: 1_100,
-    });
-    assert.equal(localTamperRes.ok, false);
-    if (!localTamperRes.ok) {
-      assert.equal(localTamperRes.status, 403);
-    }
-
-    // Cross-instance verifier approves rec1 cleanly, rejects replay before expiry, then prunes after expiry.
-    const firstPass = verifier.verifyAndResolve({
-      approvalId: rec1.approvalId,
-      requestId: rec1.requestId,
-      toolCallId: rec1.toolCallId,
-      subjectId: "user-1",
-      decision: "approve",
-      approvalToken: rec1.approvalToken,
-      nowMs: 1_200,
     });
     assert.equal(firstPass.ok, true);
 
-    const replayRes = verifier.verifyAndResolve({
+    const replayRes = await verifier.verifyAndResolve({
       approvalId: rec1.approvalId,
       requestId: rec1.requestId,
       toolCallId: rec1.toolCallId,
       subjectId: "user-1",
       decision: "approve",
-      approvalToken: rec1.approvalToken,
-      nowMs: 1_500,
     });
     assert.equal(replayRes.ok, false);
     if (!replayRes.ok) assert.equal(replayRes.status, 409);
 
-    // After rec1 expires, approve-only verifier prunes consumed map on next check -> expired token fails 410 (not stale 409).
-    const postExpiry = verifier.verifyAndResolve({
-      approvalId: rec1.approvalId,
-      requestId: rec1.requestId,
-      toolCallId: rec1.toolCallId,
+    // Expired row fails 410 and explicit cleanup() removes it -> 404.
+    const expRec = await issuer.create({
+      requestId: "req-exp-hardening",
+      toolCallId: "tc-exp-hardening",
+      subjectId: "user-1",
+      toolId: "web",
+      toolName: "web",
+      validatedArgs: { action: "search", query: "q2" },
+      reason: "test",
+      continuation: baseContinuation,
+      ttlMs: -1_000,
+    });
+    const postExpiry = await verifier.verifyAndResolve({
+      approvalId: expRec.approvalId,
+      requestId: expRec.requestId,
+      toolCallId: expRec.toolCallId,
       subjectId: "user-1",
       decision: "approve",
-      approvalToken: rec1.approvalToken,
-      nowMs: 3_000,
     });
     assert.equal(postExpiry.ok, false);
     if (!postExpiry.ok) assert.equal(postExpiry.status, 410);
+
+    const deleted = await verifier.cleanup({ consumedRetentionMs: 0 });
+    assert.ok(deleted >= 1);
   });
 
   it("caps oversized session tokens and normalizes bracketed IPv6 origins & error secret redaction", () => {

@@ -755,7 +755,7 @@ describe("Agent Security Invariants (I1–I5): Approvals, Validation, Policies, 
         env: { LOCAL_LLM_BASE_URL: "http://llm.local.invalid/v1" },
         fetchImpl: llmBadPolicy,
         registry,
-        approvalStore: createApprovalStore({ secret: "inv-test-secret" }),
+        approvalStore: createApprovalStore(),
       },
     });
     const badPolicySse = await collectSseRawWithFrames(badPolicyRes);
@@ -763,7 +763,7 @@ describe("Agent Security Invariants (I1–I5): Approvals, Validation, Policies, 
     assert.ok(badPolicySse.events.some((e) => e.type === "error" || e.type === "tool_result"));
 
     // I1 & I2: Create approval, then switch policy to "off" OR tamper stored args -> resume rejects cleanly!
-    const approvalStore = createApprovalStore({ secret: "inv-test-secret" });
+    const approvalStore = createApprovalStore();
     const { fetchImpl: llmAsk } = makeLocalLlmScript([
       { toolCalls: [{ id: "tc_ask", name: "sensitive_op", arguments: '{"action":"run","count":2}' }] },
       { content: "انتهى." },
@@ -795,7 +795,6 @@ describe("Agent Security Invariants (I1–I5): Approvals, Validation, Policies, 
       toolCallId: gate.approval.toolCallId!,
       subjectId: "attacker-2",
       decision: "approve",
-      approvalToken: gate.approval.approvalToken,
       clientSignal: new AbortController().signal,
       deps: {
         env: { LOCAL_LLM_BASE_URL: "http://llm.local.invalid/v1" },
@@ -822,7 +821,6 @@ describe("Agent Security Invariants (I1–I5): Approvals, Validation, Policies, 
       toolCallId: gate.approval.toolCallId!,
       subjectId: "user-1",
       decision: "approve",
-      approvalToken: gate.approval.approvalToken,
       clientSignal: new AbortController().signal,
       deps: {
         env: { LOCAL_LLM_BASE_URL: "http://llm.local.invalid/v1" },
@@ -865,7 +863,6 @@ describe("Agent Security Invariants (I1–I5): Approvals, Validation, Policies, 
       toolCallId: gate2.approval.toolCallId!,
       subjectId: "user-1",
       decision: "approve",
-      approvalToken: gate2.approval.approvalToken,
       clientSignal: new AbortController().signal,
       deps: {
         env: { LOCAL_LLM_BASE_URL: "http://llm.local.invalid/v1" },
@@ -885,7 +882,6 @@ describe("Agent Security Invariants (I1–I5): Approvals, Validation, Policies, 
       toolCallId: gate2.approval.toolCallId!,
       subjectId: "user-1",
       decision: "approve",
-      approvalToken: gate2.approval.approvalToken,
       clientSignal: new AbortController().signal,
       deps: {
         env: { LOCAL_LLM_BASE_URL: "http://llm.local.invalid/v1" },
@@ -996,7 +992,7 @@ describe("Agent Security Invariants (I1–I5): Approvals, Validation, Policies, 
         env: { LOCAL_LLM_BASE_URL: "http://llm.local.invalid/v1" },
         fetchImpl,
         registry,
-        approvalStore: createApprovalStore({ secret: "inj-sec" }),
+        approvalStore: createApprovalStore(),
       },
     });
     const { events } = await collectSseRawWithFrames(res);
@@ -1053,14 +1049,14 @@ describe("Agent Security Invariants (I1–I5): Approvals, Validation, Policies, 
     assert.doesNotMatch(scrubbed, /ghp_1234567890abcdef/);
     assert.match(scrubbed, /\[REDACTED\]/);
 
-    // Verify tool output and approval args do not leak env secret
+    // Verify approval args fail closed on secret gate AND executed tool output scrubs env secret to [REDACTED]
     const registry = makeFakeRegistry({
       ask_secret: {
         id: "ask_secret",
         name: "فحص",
         description: "أداة اختبار.",
         implementationStatus: "implemented",
-      availabilityNote: "متاحة للاختبار",
+        availabilityNote: "متاحة للاختبار",
         permissionLevel: "write",
         defaultPolicy: "ask",
         timeoutMs: 2_000,
@@ -1089,6 +1085,7 @@ describe("Agent Security Invariants (I1–I5): Approvals, Validation, Policies, 
           },
         ],
       },
+      { content: "مرفوض." },
     ]);
     const seenMetrics: AgentRunMetrics[] = [];
     const res = await runAgentLoopStream({
@@ -1103,15 +1100,51 @@ describe("Agent Security Invariants (I1–I5): Approvals, Validation, Policies, 
         env,
         fetchImpl,
         registry,
-        approvalStore: createApprovalStore({ secret: "sec-test" }),
+        approvalStore: createApprovalStore(),
         metricsLogger: (m) => seenMetrics.push(m),
       },
     });
-    const { rawText } = await collectSseRawWithFrames(res);
+    const { rawText, events: askEvents } = await collectSseRawWithFrames(res);
+    assert.equal(askEvents.some((e) => e.type === "approval_required"), false);
+    assert.equal(rawText.includes("secret_in_content"), true);
     assert.equal(rawText.includes("plain_nonprefixed_upstream_key_998877"), false);
     assert.equal(rawText.includes("custom_tavily_secret_value_abc"), false);
     assert.equal(JSON.stringify(seenMetrics).includes("plain_nonprefixed_upstream_key_998877"), false);
-    assert.ok(rawText.includes("[REDACTED]"));
+
+    // Executed tool output containing env secrets must be scrubbed with [REDACTED]
+    const { fetchImpl: execFetch } = makeLocalLlmScript([
+      {
+        toolCalls: [
+          {
+            id: "tc_exec_sec",
+            name: "ask_secret",
+            arguments: '{"note":"safe note"}',
+          },
+        ],
+      },
+      { content: "انتهى." },
+    ]);
+    const execRes = await runAgentLoopStream({
+      subjectId: "u1",
+      requestedModelId: "local",
+      temperature: 0.2,
+      toolPolicies: { ask_secret: "auto" },
+      attachments: [],
+      initialMessages: [{ role: "user", content: "تنفيذ" }],
+      clientSignal: new AbortController().signal,
+      deps: {
+        env,
+        fetchImpl: execFetch,
+        registry,
+        approvalStore: createApprovalStore(),
+        metricsLogger: (m) => seenMetrics.push(m),
+      },
+    });
+    const { rawText: execRawText } = await collectSseRawWithFrames(execRes);
+    assert.equal(execRawText.includes("plain_nonprefixed_upstream_key_998877"), false);
+    assert.equal(execRawText.includes("custom_tavily_secret_value_abc"), false);
+    assert.equal(JSON.stringify(seenMetrics).includes("plain_nonprefixed_upstream_key_998877"), false);
+    assert.ok(execRawText.includes("[REDACTED]"));
   });
 });
 
@@ -1401,7 +1434,7 @@ describe("Agent Execution Engine: Determinism, Budgets, Retries, Ordering & SSE"
       { content: "انتهى بأمان." },
     ]);
 
-    const approvalStore = createApprovalStore({ secret: "order-test-secret" });
+    const approvalStore = createApprovalStore();
     const res1 = await runAgentLoopStream({
       subjectId: "u1",
       requestedModelId: "local",
@@ -1427,7 +1460,6 @@ describe("Agent Execution Engine: Determinism, Budgets, Retries, Ordering & SSE"
       toolCallId: gate.approval.toolCallId!,
       subjectId: "u1",
       decision: "deny",
-      approvalToken: gate.approval.approvalToken,
       clientSignal: new AbortController().signal,
       deps: {
         env: { LOCAL_LLM_BASE_URL: "http://llm.local.invalid/v1" },
@@ -1564,7 +1596,7 @@ describe("Agent Execution Engine: Determinism, Budgets, Retries, Ordering & SSE"
     );
 
     // Client abort while awaiting approval MUST invalidate the run's pending approvals!
-    const approvalStore = createApprovalStore({ secret: "cancel-inv-secret" });
+    const approvalStore = createApprovalStore();
     const clientAbort = new AbortController();
     const { fetchImpl: abortFetch } = makeLocalLlmScript([
       { toolCalls: [{ id: "g1", name: "gate_slow", arguments: '{"n":9}' }] },
@@ -1588,7 +1620,7 @@ describe("Agent Execution Engine: Determinism, Budgets, Retries, Ordering & SSE"
       (e) => e.type === "approval_required",
     );
     assert.ok(gateEv && gateEv.type === "approval_required");
-    approvalStore.invalidateRun(gateEv.approval.requestId!);
+    await approvalStore.invalidateRun(gateEv.approval.requestId!);
 
     const afterCancel = await resumeAgentApproval({
       approvalId: gateEv.approval.approvalId!,
@@ -1596,7 +1628,6 @@ describe("Agent Execution Engine: Determinism, Budgets, Retries, Ordering & SSE"
       toolCallId: gateEv.approval.toolCallId!,
       subjectId: "u1",
       decision: "approve",
-      approvalToken: gateEv.approval.approvalToken,
       clientSignal: new AbortController().signal,
       deps: {
         env: { LOCAL_LLM_BASE_URL: "http://llm.local.invalid/v1" },
@@ -1875,7 +1906,7 @@ describe("Additional Pipeline Edge Cases: Partial Approve, Dependent Ordering & 
     assert.match(toModelMsg, /unknown outcome/);
 
     // Partial APPROVE preserves exact order [tc_a0, tc_a1, tc_a2] and policy="off" on resume blocks execution
-    const approvalStore = createApprovalStore({ secret: "partial-approve-secret" });
+    const approvalStore = createApprovalStore();
     const { fetchImpl: paFetch, observedBodies: paBodies } = makeLocalLlmScript([
       {
         toolCalls: [
@@ -1911,7 +1942,7 @@ describe("Additional Pipeline Edge Cases: Partial Approve, Dependent Ordering & 
       ...registry,
       gate_op: { ...registry.gate_op!, defaultPolicy: "off" as const },
     };
-    const blockedStore = createApprovalStore({ secret: "off-check-secret" });
+    const blockedStore = createApprovalStore();
     const resOff = await runAgentLoopStream({
       subjectId: "u1",
       requestedModelId: "local",
@@ -1939,7 +1970,6 @@ describe("Additional Pipeline Edge Cases: Partial Approve, Dependent Ordering & 
       toolCallId: offGate.approval.toolCallId!,
       subjectId: "u1",
       decision: "approve",
-      approvalToken: offGate.approval.approvalToken,
       clientSignal: new AbortController().signal,
       deps: {
         env: { LOCAL_LLM_BASE_URL: "http://llm.local.invalid/v1" },
@@ -1958,7 +1988,6 @@ describe("Additional Pipeline Edge Cases: Partial Approve, Dependent Ordering & 
       toolCallId: paGate.approval.toolCallId!,
       subjectId: "u1",
       decision: "approve",
-      approvalToken: paGate.approval.approvalToken,
       clientSignal: new AbortController().signal,
       deps: {
         env: { LOCAL_LLM_BASE_URL: "http://llm.local.invalid/v1" },

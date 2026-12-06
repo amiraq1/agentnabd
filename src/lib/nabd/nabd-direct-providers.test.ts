@@ -549,7 +549,7 @@ describe("Server direct provider routing & fail-closed Agent Mode guardrails", (
   });
 
   it("completes an approval-gated github write flow end-to-end (mocked) via openrouter-direct", async () => {
-    const approvalStore = createApprovalStore({ secret: TEST_APPROVAL_SECRET });
+    const approvalStore = createApprovalStore();
     const env = {
       NABD_ACCESS_TOKEN: "test-access-token",
       NABD_APPROVAL_SECRET: TEST_APPROVAL_SECRET,
@@ -609,19 +609,20 @@ describe("Server direct provider routing & fail-closed Agent Mode guardrails", (
     );
 
     assert.equal(chatRes.status, 200);
-    let gateToken = "";
     let approvalId = "";
     let requestId = "";
     let toolCallId = "";
+    let approvalEvent: Record<string, unknown> | null = null;
     for await (const ev of readStructuredStream(chatRes, new AbortController().signal)) {
       if (ev.type === "approval_required") {
         approvalId = ev.approval.approvalId;
         requestId = ev.approval.requestId;
         toolCallId = ev.approval.toolCallId;
-        gateToken = ev.approval.approvalToken ?? "";
+        approvalEvent = ev.approval as unknown as Record<string, unknown>;
       }
     }
-    assert.ok(approvalId && gateToken, "Must pause cleanly at HMAC approval gate");
+    assert.ok(approvalId && approvalEvent, "Must pause cleanly at server approval gate");
+    assert.equal("approvalToken" in approvalEvent, false, "Must not send approvalToken to client");
 
     const approveRes = await handleAgentApprovePost(
       makeApproveReq({
@@ -629,7 +630,6 @@ describe("Server direct provider routing & fail-closed Agent Mode guardrails", (
         requestId,
         toolCallId,
         decision: "approve",
-        approvalToken: gateToken,
       }),
       {
         env,
