@@ -45,6 +45,7 @@ import {
   type ToolResultStatus,
 } from "./pipeline.server.ts";
 import {
+  SecretGateBlockedError,
   enforceApprovalPayloadBound,
   isGithubWriteAction,
 } from "./github-write.server.ts";
@@ -1324,9 +1325,29 @@ export async function runAgentLoopStream(options: {
           });
         }
 
-        const safeArgsRaw = safeTool.sanitizeArgsForEvents
-          ? safeTool.sanitizeArgsForEvents(validatedArgs, env)
-          : validatedArgs;
+        let safeArgsRaw: Record<string, unknown>;
+        try {
+          safeArgsRaw = safeTool.sanitizeArgsForEvents
+            ? safeTool.sanitizeArgsForEvents(validatedArgs, env)
+            : validatedArgs;
+        } catch (err) {
+          if (err instanceof SecretGateBlockedError) {
+            return finishEnvelope({
+              nextState: "FAILED",
+              status: "failed",
+              summary: err.message,
+              error: {
+                code: err.errorCode,
+                origin: err.errorCode === "sensitive_path" ? "policy" : "validation",
+                retryable: false,
+                message: err.message,
+              },
+              stepTitle: `رفض بوابة الأسرار: ${safeTool.name}`,
+              sideEffecting: !callReadOnly,
+            });
+          }
+          throw err;
+        }
         const safeArgsForEvents = redactValueSecrets(safeArgsRaw, env) as Record<string, unknown>;
 
         const effectivePolicy = safeTool.resolveEffectivePolicy
@@ -1334,13 +1355,33 @@ export async function runAgentLoopStream(options: {
           : policyCheck.policy;
 
         if (effectivePolicy === "ask") {
-          state = transitionExecutionState(state, "AWAITING_APPROVAL");
           const baseReason = sanitizeErrorText(
             `سياسة الأداة "${safeTool.name}" مضبوطة على «يتطلب موافقة» قبل التنفيذ الفعلي على الخادم.`,
             240,
             env,
           );
-          const display = safeTool.buildApprovalDisplay?.(validatedArgs, env, baseReason) ?? null;
+          let display: ReturnType<NonNullable<typeof safeTool.buildApprovalDisplay>> = null;
+          try {
+            display = safeTool.buildApprovalDisplay?.(validatedArgs, env, baseReason) ?? null;
+          } catch (err) {
+            if (err instanceof SecretGateBlockedError) {
+              return finishEnvelope({
+                nextState: "FAILED",
+                status: "failed",
+                summary: err.message,
+                error: {
+                  code: err.errorCode,
+                  origin: err.errorCode === "sensitive_path" ? "policy" : "validation",
+                  retryable: false,
+                  message: err.message,
+                },
+                stepTitle: `رفض بوابة الأسرار: ${safeTool.name}`,
+                sideEffecting: !callReadOnly,
+              });
+            }
+            throw err;
+          }
+          state = transitionExecutionState(state, "AWAITING_APPROVAL");
           const reason = display?.reason ?? baseReason;
           const stepIndex = planSteps.length;
           const safeArgsSummary = sanitizeErrorText(
