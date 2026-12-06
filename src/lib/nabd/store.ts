@@ -674,9 +674,109 @@ function stripForQuota(raw: string) {
   }
 }
 
+const LEGACY_APPROVAL_KEYS = [
+  "nabd-approvals",
+  "nabd_approvals",
+  "nabd-pending-approvals",
+  "nabd_pending_approvals",
+  "nabd-pending-approval",
+];
+
+function stripPendingApprovalsInConversations(rawConvs: unknown): {
+  changed: boolean;
+  conversations: unknown;
+} {
+  if (!Array.isArray(rawConvs)) return { changed: false, conversations: rawConvs };
+  let changed = false;
+  const cleaned = rawConvs.map((conv) => {
+    if (!conv || typeof conv !== "object" || !Array.isArray((conv as { messages?: unknown }).messages)) {
+      return conv;
+    }
+    const c = conv as { messages: unknown[] };
+    let msgChanged = false;
+    const messages = c.messages.map((msg) => {
+      if (!msg || typeof msg !== "object") return msg;
+      const m = msg as { agentPlan?: Record<string, unknown> | null };
+      if (!m.agentPlan || typeof m.agentPlan !== "object") return msg;
+      const plan = m.agentPlan;
+      const hasPending = plan.pendingApproval !== undefined && plan.pendingApproval !== null;
+      const wasActive = plan.status === "running" || plan.status === "awaiting";
+      if (!hasPending && !wasActive) return msg;
+      msgChanged = true;
+      changed = true;
+      return {
+        ...m,
+        agentPlan: {
+          ...plan,
+          status: wasActive ? "stopped" : plan.status,
+          pendingApproval: null,
+          ...(wasActive && Array.isArray(plan.steps)
+            ? {
+                steps: plan.steps.map((s) => {
+                  if (!s || typeof s !== "object") return s;
+                  const step = s as { status?: string };
+                  if (
+                    step.status === "running" ||
+                    step.status === "pending" ||
+                    step.status === "awaiting"
+                  ) {
+                    return { ...step, status: "stopped" };
+                  }
+                  return s;
+                }),
+              }
+            : {}),
+        },
+      };
+    });
+    return msgChanged ? { ...c, messages } : conv;
+  });
+  return { changed, conversations: cleaned };
+}
+
+/**
+ * Remove any legacy client-persisted pending approvals or signed tokens from
+ * `localStorage` on client boot/hydration now that approvals live server-side.
+ */
+export function purgeLegacyApprovalsFromLocalStorage(): void {
+  if (typeof localStorage === "undefined") return;
+  try {
+    for (const key of LEGACY_APPROVAL_KEYS) {
+      localStorage.removeItem(key);
+    }
+    if (typeof localStorage.length === "number" && typeof localStorage.key === "function") {
+      const toRemove: string[] = [];
+      for (let i = 0; i < localStorage.length; i += 1) {
+        const k = localStorage.key(i);
+        if (k && /^nabd[-_].*approval/i.test(k)) toRemove.push(k);
+      }
+      for (const k of toRemove) localStorage.removeItem(k);
+    }
+    const cleanKey = (storageKey: string, wrapped: boolean) => {
+      const raw = localStorage.getItem(storageKey);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      const target = wrapped
+        ? (parsed.state as Record<string, unknown> | undefined)
+        : parsed;
+      if (!target || typeof target !== "object") return;
+      const res = stripPendingApprovalsInConversations(target.conversations);
+      if (res.changed) {
+        target.conversations = res.conversations;
+        localStorage.setItem(storageKey, JSON.stringify(parsed));
+      }
+    };
+    cleanKey(STORAGE_NAME, true);
+    cleanKey(LEGACY_STORAGE_KEY, false);
+  } catch {
+    // ignore storage errors
+  }
+}
+
 const resilientStorage: StateStorage = {
   getItem: (name) => {
     if (typeof localStorage === "undefined") return null;
+    purgeLegacyApprovalsFromLocalStorage();
     const current = localStorage.getItem(name);
     if (current) return current;
     const legacy = localStorage.getItem(LEGACY_STORAGE_KEY);
@@ -1090,8 +1190,6 @@ export const useNabd = create<NabdState>()(
             requestId: pending.requestId,
             toolCallId: pending.toolCallId,
             decision: approved ? "approve" : "deny",
-            // موقّع على الخادم: يجعل الموافقة صالحة على أي مثيل Serverless.
-            ...(pending.approvalToken ? { approvalToken: pending.approvalToken } : {}),
           },
           signal: ctl.signal,
         });
@@ -1144,7 +1242,7 @@ export const useNabd = create<NabdState>()(
           ...file,
           content: file.content.slice(0, MAX_PERSISTED_FILE_CHARS),
         })),
-        conversations: state.conversations.slice(0, 50),
+        conversations: reconcileConversations(state.conversations.slice(0, 50)),
         settings: state.settings,
       }),
       merge: (persisted, current) => {

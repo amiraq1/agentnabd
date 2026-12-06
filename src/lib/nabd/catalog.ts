@@ -109,8 +109,6 @@ export interface ApprovalGate {
   validatedArgs?: Record<string, unknown>;
   /** معاينة منظّمة ومحدودة الحجم للعمليات ذات الأثر الجانبي. */
   preview?: ApprovalGatePreview;
-  /** توقيع الخادم الذي يسمح باستئناف الموافقة على أي مثيل (HMAC-SHA256). */
-  approvalToken?: string;
 }
 
 export interface AgentPlan {
@@ -939,20 +937,25 @@ export function reconcileConversations(list: Conversation[] | undefined): Conver
         ? { ...msg, streaming: false, text: msg.text || "انقطع التوليد قبل اكتماله." }
         : msg;
       const plan = next.agentPlan;
-      if (plan && (plan.status === "running" || plan.status === "awaiting")) {
-        next = {
-          ...next,
-          agentPlan: {
-            ...plan,
-            status: "stopped",
-            pendingApproval: null,
-            steps: plan.steps.map((step) =>
-              step.status === "running" || step.status === "pending" || step.status === "awaiting"
-                ? { ...step, status: "stopped" }
-                : step,
-            ),
-          },
-        };
+      if (plan) {
+        const wasActive = plan.status === "running" || plan.status === "awaiting";
+        if (wasActive || plan.pendingApproval !== null) {
+          next = {
+            ...next,
+            agentPlan: {
+              ...plan,
+              status: wasActive ? "stopped" : plan.status,
+              pendingApproval: null,
+              steps: wasActive
+                ? plan.steps.map((step) =>
+                    step.status === "running" || step.status === "pending" || step.status === "awaiting"
+                      ? { ...step, status: "stopped" }
+                      : step,
+                  )
+                : plan.steps,
+            },
+          };
+        }
       }
       return next;
     }),

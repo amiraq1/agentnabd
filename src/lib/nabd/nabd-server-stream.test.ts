@@ -936,7 +936,7 @@ describe("Server Stream Cancellation, Timeouts & EOF — Chat & Agent", () => {
       );
     };
 
-    const approvalStore = createApprovalStore({ secret: "framing-test-secret" });
+    const approvalStore = createApprovalStore();
     const res1 = await runAgentLoopStream({
       subjectId: "u1",
       requestedModelId: "local",
@@ -972,7 +972,6 @@ describe("Server Stream Cancellation, Timeouts & EOF — Chat & Agent", () => {
       toolCallId: approvalEv.approval.toolCallId!,
       subjectId: "u1",
       decision: "approve",
-      approvalToken: approvalEv.approval.approvalToken,
       clientSignal: new AbortController().signal,
       deps: {
         env: { LOCAL_LLM_BASE_URL: "http://127.0.0.1:11434/v1" },

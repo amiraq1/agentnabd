@@ -865,11 +865,11 @@ export async function runAgentLoopStream(options: {
   const encoder = new TextEncoder();
   const streamCtl = new AbortController();
   const onParentAbort = () => {
-    approvalStore.invalidateRun(requestId);
+    void approvalStore.invalidateRun(requestId).catch(() => {});
     streamCtl.abort(options.clientSignal.reason);
   };
   if (options.clientSignal.aborted) {
-    approvalStore.invalidateRun(requestId);
+    void approvalStore.invalidateRun(requestId).catch(() => {});
     streamCtl.abort(options.clientSignal.reason);
   } else {
     options.clientSignal.addEventListener("abort", onParentAbort, { once: true });
@@ -1360,9 +1360,54 @@ export async function runAgentLoopStream(options: {
             240,
             env,
           );
+          const safeArgsSummary = sanitizeErrorText(
+            JSON.stringify(safeArgsForEvents),
+            240,
+            env,
+          );
           let display: ReturnType<NonNullable<typeof safeTool.buildApprovalDisplay>> = null;
+          let record: ApprovalRecord;
+          let reason = baseReason;
+          let finalArgsSummary = safeArgsSummary;
+          let awaitingStep: PlanStep;
           try {
             display = safeTool.buildApprovalDisplay?.(validatedArgs, env, baseReason) ?? null;
+            reason = display?.reason ?? baseReason;
+            finalArgsSummary = sanitizeErrorText(
+              JSON.stringify(display?.validatedArgs ?? safeArgsForEvents),
+              240,
+              env,
+            );
+            awaitingStep = {
+              title: `بانتظار الموافقة: ${safeTool.name}`,
+              tool: safeTool.id,
+              status: "awaiting",
+              duration: "",
+              detail: display?.command ?? finalArgsSummary,
+            };
+            record = await approvalStore.create({
+              requestId,
+              toolCallId: call.id,
+              subjectId: options.subjectId,
+              toolId: safeTool.id,
+              toolName: safeTool.name,
+              validatedArgs,
+              reason,
+              env,
+              continuation: {
+                requestedModelId: options.requestedModelId,
+                temperature: options.temperature,
+                toolPolicies: options.toolPolicies,
+                attachments: options.attachments,
+                upstreamMessages: messages as UpstreamMessage[],
+                pendingToolCalls,
+                priorToolMessages,
+                planSteps: [...planSteps, awaitingStep],
+                loopIndex,
+                assistantDraft: "",
+                deniedCallHashes: [...deniedCallHashes],
+              },
+            });
           } catch (err) {
             if (err instanceof SecretGateBlockedError) {
               return finishEnvelope({
@@ -1382,47 +1427,13 @@ export async function runAgentLoopStream(options: {
             throw err;
           }
           state = transitionExecutionState(state, "AWAITING_APPROVAL");
-          const reason = display?.reason ?? baseReason;
           const stepIndex = planSteps.length;
-          const safeArgsSummary = sanitizeErrorText(
-            JSON.stringify(display?.validatedArgs ?? safeArgsForEvents),
-            240,
-            env,
-          );
-          planSteps.push({
-            title: `بانتظار الموافقة: ${safeTool.name}`,
-            tool: safeTool.id,
-            status: "awaiting",
-            duration: "",
-            detail: display?.command ?? safeArgsSummary,
-          });
-          const record: ApprovalRecord = approvalStore.create({
-            requestId,
-            toolCallId: call.id,
-            subjectId: options.subjectId,
-            toolId: safeTool.id,
-            toolName: safeTool.name,
-            validatedArgs,
-            reason,
-            continuation: {
-              requestedModelId: options.requestedModelId,
-              temperature: options.temperature,
-              toolPolicies: options.toolPolicies,
-              attachments: options.attachments,
-              upstreamMessages: messages as UpstreamMessage[],
-              pendingToolCalls,
-              priorToolMessages,
-              planSteps: [...planSteps],
-              loopIndex,
-              assistantDraft: "",
-              deniedCallHashes: [...deniedCallHashes],
-            },
-          });
+          planSteps.push(awaitingStep);
 
           const approvalPayload = enforceApprovalPayloadBound({
             tool: safeTool.id,
             reason,
-            command: display?.command ?? `${safeTool.id}(${safeArgsSummary})`,
+            command: display?.command ?? `${safeTool.id}(${finalArgsSummary})`,
             approvalId: record.approvalId,
             requestId: record.requestId,
             toolCallId: record.toolCallId,
@@ -1430,8 +1441,6 @@ export async function runAgentLoopStream(options: {
             expiresAt: record.expiresAt,
             validatedArgs: display?.validatedArgs ?? safeArgsForEvents,
             ...(display?.preview ? { preview: display.preview } : {}),
-            // توقيع HMAC يحمل كامل حالة الاستئناف: أي مثيل خادم يقبله دون ذاكرة مشتركة.
-            approvalToken: record.approvalToken,
           });
 
           emit({
@@ -2174,7 +2183,7 @@ export async function runAgentLoopStream(options: {
     },
     cancel() {
       streamClosed = true;
-      approvalStore.invalidateRun(requestId);
+      void approvalStore.invalidateRun(requestId).catch(() => {});
       streamCtl.abort(new Error("client_cancelled"));
       options.clientSignal.removeEventListener("abort", onParentAbort);
     },
@@ -2250,8 +2259,6 @@ export async function resumeAgentApproval(options: {
   toolCallId: string;
   subjectId: string;
   decision: "approve" | "deny";
-  /** توقيع الموافقة كما وصل من العميل — يسمح لمثيل آخر بقبولها. */
-  approvalToken?: string;
   clientSignal: AbortSignal;
   deps?: AgentEngineDeps;
   nowMs?: number;
@@ -2272,14 +2279,12 @@ export async function resumeAgentApproval(options: {
   const idGenerator = deps.idGenerator ?? randomUUID;
   const clockNow = deps.clock?.now ?? Date.now;
 
-  const verify = approvalStore.verifyAndResolve({
+  const verify = await approvalStore.verifyAndResolve({
     approvalId: options.approvalId,
     requestId: options.requestId,
     toolCallId: options.toolCallId,
     subjectId: options.subjectId,
     decision: options.decision,
-    approvalToken: options.approvalToken,
-    nowMs: options.nowMs,
   });
 
   if (!verify.ok) {
@@ -2408,9 +2413,7 @@ export async function resumeAgentApproval(options: {
       ok: false,
       status: 409,
       errorCode: policyCheck.ok ? "unavailable" : policyCheck.code,
-      message: policyCheck.ok
-        ? `الأداة "${record.toolId}" لم تعد متاحة للتنفيذ على الخادم.`
-        : policyCheck.reason,
+      message: `${policyCheck.ok ? `الأداة "${record.toolId}" لم تعد متاحة للتنفيذ على الخادم.` : policyCheck.reason} تم استهلاك الموافقة وتلزم موافقة جديدة.`,
     };
   }
 
@@ -2420,7 +2423,7 @@ export async function resumeAgentApproval(options: {
       ok: false,
       status: 400,
       errorCode: tool.validationErrorCode ?? "schema_validation_failed",
-      message: `فشل إعادة التحقق من معاملات الأداة عند الموافقة (${record.toolId}).`,
+      message: `فشل إعادة التحقق من معاملات الأداة عند الموافقة (${record.toolId}). تم استهلاك الموافقة وتلزم موافقة جديدة.`,
     };
   }
   const validatedArgs = revalidated.data as Record<string, unknown>;
@@ -2429,7 +2432,7 @@ export async function resumeAgentApproval(options: {
       ok: false,
       status: 409,
       errorCode: "args_hash_mismatch",
-      message: "تم رصد تغيّر غير مصرح به في معاملات الأداة بعد الموافقة.",
+      message: "تم رصد تغيّر غير مصرح به في معاملات الأداة بعد الموافقة. تم استهلاك الموافقة وتلزم موافقة جديدة.",
     };
   }
 
@@ -2442,7 +2445,7 @@ export async function resumeAgentApproval(options: {
       ok: false,
       status: 409,
       errorCode: "invalid_policy",
-      message: "سياسة الأداة غير صالحة عند الاستئناف.",
+      message: "سياسة الأداة غير صالحة عند الاستئناف. تم استهلاك الموافقة وتلزم موافقة جديدة.",
     };
   }
   const preCheckErr = tool.preApprovalValidate?.(validatedArgs, { env });
@@ -2458,7 +2461,7 @@ export async function resumeAgentApproval(options: {
       ok: false,
       status,
       errorCode: code,
-      message: `[${code}] ${preCheckErr.error ?? preCheckErr.summary}`,
+      message: `[${code}] ${preCheckErr.error ?? preCheckErr.summary} (تم استهلاك الموافقة وتلزم موافقة جديدة).`,
     };
   }
 
@@ -2530,13 +2533,14 @@ export async function resumeAgentApproval(options: {
       : schemaInvalid
         ? "invalid_output"
         : classifyToolOutcomeStatus(execRes);
+  const consumedFailureSuffix = " — تم استهلاك الموافقة عند هذه المحاولة وتلزم موافقة جديدة.";
   const envelope = buildToolResultEnvelope({
     executionId,
     toolCallId: firstCall?.id ?? record.toolCallId,
     toolId: record.toolId,
     source: tool.source ?? "native",
     status: resStatus,
-    summary: execRes.summary,
+    summary: execRes.ok ? execRes.summary : `${execRes.summary}${consumedFailureSuffix}`,
     data: execRes.data,
     ...(!execRes.ok
       ? {
@@ -2552,7 +2556,7 @@ export async function resumeAgentApproval(options: {
                   : "execution_failed"),
             origin: timedOut ? "timeout" : schemaInvalid ? "validation" : "tool",
             retryable: false,
-            message: execRes.error ?? execRes.summary,
+            message: `${execRes.error ?? execRes.summary}${consumedFailureSuffix}`,
           },
         }
       : {}),
@@ -2630,7 +2634,9 @@ export async function resumeAgentApproval(options: {
         approvalId: record.approvalId,
         toolCallId: record.toolCallId,
         approved: true,
-        reason: "تم التحقق من الموافقة على الخادم وتنفيذ الأداة",
+        reason: envelope.ok
+          ? "تم التحقق من الموافقة على الخادم وتنفيذ الأداة"
+          : "تم استهلاك الموافقة على الخادم وفشل التنفيذ الخارجي؛ تلزم موافقة جديدة",
       },
     },
   });

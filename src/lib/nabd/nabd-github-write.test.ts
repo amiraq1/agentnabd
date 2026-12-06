@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { getSql } from "../db.ts";
 import { createApprovalStore, hashToolArgs } from "./agent/approvals.server.ts";
 import {
   formatToolMessageContent,
@@ -48,7 +49,6 @@ import { SseEventSchema, type SseEvent } from "./sse-types.ts";
 const FAKE_GITHUB_TOKEN = "ghp_0123456789abcdef0123456789abcdef0123";
 const FAKE_PAT_TOKEN = "github_pat_11ABCDEFG0123456789_abcdefghijklmnopqrstuv";
 const FAKE_LLM_KEY = "test-llm-key-not-real";
-const FAKE_HMAC_SECRET = "test-hmac-secret-at-least-32-bytes-long-0123456789";
 
 function createTestEnv(
   overrides: Record<string, string | undefined> = {},
@@ -837,7 +837,7 @@ test("Group 2: write under 'auto' requires approval with 0 GitHub network calls"
     githubHandler: async () => baseRepoResponse(),
   });
 
-  const approvalStore = createApprovalStore({ secret: FAKE_HMAC_SECRET });
+  const approvalStore = createApprovalStore();
   const res = await runAgentLoopStream({
     requestId: "req-auto-gate",
     subjectId: "subj-1",
@@ -889,7 +889,7 @@ test("Group 2: read action under 'auto' executes immediately without approval", 
       ),
   });
 
-  const approvalStore = createApprovalStore({ secret: FAKE_HMAC_SECRET });
+  const approvalStore = createApprovalStore();
   const res = await runAgentLoopStream({
     requestId: "req-read-auto",
     subjectId: "subj-1",
@@ -1036,7 +1036,7 @@ test("Group 2: policy 'off', unknown/mangled action, extra field, missing token,
       ],
       githubHandler: async () => baseRepoResponse(),
     });
-    const approvalStore = createApprovalStore({ secret: FAKE_HMAC_SECRET });
+    const approvalStore = createApprovalStore();
     const res = await runAgentLoopStream({
       requestId: `req-${tc.expectedCode}`,
       subjectId: "subj-1",
@@ -1620,7 +1620,7 @@ test("Group 6: isToolReadOnly/isToolIdempotent, no retry on 5xx/429/timeout, con
           },
         );
       });
-    const approvalStore = createApprovalStore({ secret: FAKE_HMAC_SECRET });
+    const approvalStore = createApprovalStore();
     const stream1 = await runAgentLoopStream({
       requestId: "req-timeout",
       subjectId: "subj-t",
@@ -1648,7 +1648,6 @@ test("Group 6: isToolReadOnly/isToolIdempotent, no retry on 5xx/429/timeout, con
       toolCallId: gate.approval.toolCallId,
       subjectId: "subj-t",
       decision: "approve",
-      approvalToken: gate.approval.approvalToken,
       clientSignal: new AbortController().signal,
       deps: {
         env: createTestEnv(),
@@ -1731,7 +1730,7 @@ test("Group 6: multi-write turn runs sequentially; failed write aborts later cal
     },
   });
 
-  const approvalStore = createApprovalStore({ secret: FAKE_HMAC_SECRET });
+  const approvalStore = createApprovalStore();
   const startRes = await runAgentLoopStream({
     requestId: "req-seq-abort",
     subjectId: "subj-seq",
@@ -1759,7 +1758,6 @@ test("Group 6: multi-write turn runs sequentially; failed write aborts later cal
     toolCallId: gates[0].approval.toolCallId,
     subjectId: "subj-seq",
     decision: "approve",
-    approvalToken: gates[0].approval.approvalToken,
     clientSignal: new AbortController().signal,
     deps: {
       env: createTestEnv(),
@@ -1798,108 +1796,115 @@ test("Group 6: multi-write turn runs sequentially; failed write aborts later cal
 
 test("Group 7: resumeAgentApproval enforces I1 (replay/subject/cross-instance), I2 (argsHash tamper), I4 (policy flip)", async () => {
   let writeCount = 0;
-  const { fetchImpl } = createRouterFetch({
-    llmTurns: [
-      () =>
-        makeOpenAiToolCallChunkSse([
-          {
-            id: "call_resume_1",
-            name: "github",
-            arguments: JSON.stringify({
-              action: "create_branch",
-              owner: "octocat",
-              repo: "hello-world",
-              branch: "feat/cross",
-            }),
-          },
-        ]),
-      () => makeOpenAiTextSse("Created branch."),
-    ],
-    githubHandler: async (req) => {
-      if (req.url.endsWith("/repos/octocat/hello-world")) return baseRepoResponse();
-      if (req.url.endsWith("/git/ref/heads/main")) {
-        return new Response(
-          JSON.stringify({ ref: "refs/heads/main", object: { sha: "sha_main_1" } }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
-      }
-      if (req.method === "POST" && req.url.endsWith("/git/refs")) {
-        writeCount += 1;
-        return new Response(
-          JSON.stringify({ ref: "refs/heads/feat/cross", object: { sha: "sha_main_1" } }),
-          { status: 201, headers: { "content-type": "application/json" } },
-        );
-      }
-      throw new Error(`Unexpected: ${req.method} ${req.url}`);
-    },
-  });
+  const sql = await getSql();
+  const storeA = createApprovalStore({ sql });
+  const storeB = createApprovalStore({ sql });
 
-  const storeA = createApprovalStore({ secret: FAKE_HMAC_SECRET });
-  const stream = await runAgentLoopStream({
-    requestId: "req-resume-sec",
-    subjectId: "subj-owner",
-    requestedModelId: "local",
-    temperature: 0.2,
-    toolPolicies: { github: "ask" },
-    attachments: [],
-    initialMessages: [{ role: "user", content: "Create branch feat/cross" }],
-    clientSignal: new AbortController().signal,
-    deps: { env: createTestEnv(), fetchImpl, approvalStore: storeA },
-  });
-  const { events } = await collectSseEvents(stream);
-  const gate = events.find((e) => e.type === "approval_required");
-  assert.ok(gate?.approval.approvalToken);
+  const githubHandler = async (req: RecordedRequest) => {
+    if (req.url.endsWith("/repos/octocat/hello-world")) return baseRepoResponse();
+    if (req.url.endsWith("/git/ref/heads/main")) {
+      return new Response(
+        JSON.stringify({ ref: "refs/heads/main", object: { sha: "sha_main_1" } }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (req.method === "POST" && req.url.endsWith("/git/refs")) {
+      writeCount += 1;
+      return new Response(
+        JSON.stringify({ ref: "refs/heads/feat/cross", object: { sha: "sha_main_1" } }),
+        { status: 201, headers: { "content-type": "application/json" } },
+      );
+    }
+    throw new Error(`Unexpected: ${req.method} ${req.url}`);
+  };
 
-  // Wrong subject rejected (I1)
+  async function openBranchGate(requestId: string) {
+    const { fetchImpl } = createRouterFetch({
+      llmTurns: [
+        () =>
+          makeOpenAiToolCallChunkSse([
+            {
+              id: "call_resume_1",
+              name: "github",
+              arguments: JSON.stringify({
+                action: "create_branch",
+                owner: "octocat",
+                repo: "hello-world",
+                branch: "feat/cross",
+              }),
+            },
+          ]),
+        () => makeOpenAiTextSse("Created branch."),
+      ],
+      githubHandler,
+    });
+    const stream = await runAgentLoopStream({
+      requestId,
+      subjectId: "subj-owner",
+      requestedModelId: "local",
+      temperature: 0.2,
+      toolPolicies: { github: "ask" },
+      attachments: [],
+      initialMessages: [{ role: "user", content: "Create branch feat/cross" }],
+      clientSignal: new AbortController().signal,
+      deps: { env: createTestEnv(), fetchImpl, approvalStore: storeA },
+    });
+    const { events } = await collectSseEvents(stream);
+    const gate = events.find((e) => e.type === "approval_required");
+    assert.ok(gate?.approval.approvalId);
+    assert.equal("approvalToken" in gate.approval, false);
+    return { gate, fetchImpl };
+  }
+
+  // Wrong subject rejected (I1) without consuming the owner's pending approval
+  const flow1 = await openBranchGate("req-resume-sec-1");
   const wrongSubject = await resumeAgentApproval({
-    approvalId: gate.approval.approvalId,
-    requestId: "req-resume-sec",
-    toolCallId: gate.approval.toolCallId,
+    approvalId: flow1.gate.approval.approvalId,
+    requestId: "req-resume-sec-1",
+    toolCallId: flow1.gate.approval.toolCallId,
     subjectId: "subj-attacker",
     decision: "approve",
-    approvalToken: gate.approval.approvalToken,
     clientSignal: new AbortController().signal,
-    deps: { env: createTestEnv(), fetchImpl, approvalStore: storeA },
+    deps: { env: createTestEnv(), fetchImpl: flow1.fetchImpl, approvalStore: storeA },
   });
   assert.equal(wrongSubject.ok, false);
   if (!wrongSubject.ok) assert.equal(wrongSubject.status, 403);
   assert.equal(writeCount, 0);
 
-  // Tampered argsHash record rejected (I2)
-  const record = storeA.get(gate.approval.approvalId);
-  assert.ok(record);
-  const originalHash = record.argsHash;
-  record.argsHash = hashToolArgs({
-    action: "create_branch",
-    owner: "octocat",
-    repo: "hello-world",
-    branch: "feat/tampered",
-  });
+  // Tampered DB args_hash rejected (I2)
+  await sql.query(`UPDATE approvals SET args_hash = $1 WHERE id = $2`, [
+    hashToolArgs({
+      action: "create_branch",
+      owner: "octocat",
+      repo: "hello-world",
+      branch: "feat/tampered",
+    }),
+    flow1.gate.approval.approvalId,
+  ]);
   const tampered = await resumeAgentApproval({
-    approvalId: gate.approval.approvalId,
-    requestId: "req-resume-sec",
-    toolCallId: gate.approval.toolCallId,
+    approvalId: flow1.gate.approval.approvalId,
+    requestId: "req-resume-sec-1",
+    toolCallId: flow1.gate.approval.toolCallId,
     subjectId: "subj-owner",
     decision: "approve",
     clientSignal: new AbortController().signal,
-    deps: { env: createTestEnv(), fetchImpl, approvalStore: storeA },
+    deps: { env: createTestEnv(), fetchImpl: flow1.fetchImpl, approvalStore: storeA },
   });
   assert.equal(tampered.ok, false);
   assert.equal(writeCount, 0);
-  record.argsHash = originalHash;
 
   // Policy flipped to "off" between ask and approve rejected (I4)
+  const flow2 = await openBranchGate("req-resume-sec-2");
   const flippedPolicy = await resumeAgentApproval({
-    approvalId: gate.approval.approvalId,
-    requestId: "req-resume-sec",
-    toolCallId: gate.approval.toolCallId,
+    approvalId: flow2.gate.approval.approvalId,
+    requestId: "req-resume-sec-2",
+    toolCallId: flow2.gate.approval.toolCallId,
     subjectId: "subj-owner",
     decision: "approve",
-    approvalToken: gate.approval.approvalToken,
     clientSignal: new AbortController().signal,
     deps: {
       env: createTestEnv(),
-      fetchImpl,
+      fetchImpl: flow2.fetchImpl,
       approvalStore: storeA,
       toolPolicies: { github: "off" },
     },
@@ -1908,34 +1913,33 @@ test("Group 7: resumeAgentApproval enforces I1 (replay/subject/cross-instance), 
   assert.equal(writeCount, 0);
 
   // Allowlist narrowed between ask and approve rejected before POST
+  const flow3 = await openBranchGate("req-resume-sec-3");
   const narrowedAllowlist = await resumeAgentApproval({
-    approvalId: gate.approval.approvalId,
-    requestId: "req-resume-sec",
-    toolCallId: gate.approval.toolCallId,
+    approvalId: flow3.gate.approval.approvalId,
+    requestId: "req-resume-sec-3",
+    toolCallId: flow3.gate.approval.toolCallId,
     subjectId: "subj-owner",
     decision: "approve",
-    approvalToken: gate.approval.approvalToken,
     clientSignal: new AbortController().signal,
     deps: {
       env: createTestEnv({ NABD_GITHUB_WRITE_ALLOWLIST: "other/repo" }),
-      fetchImpl,
+      fetchImpl: flow3.fetchImpl,
       approvalStore: storeA,
     },
   });
   assert.equal(narrowedAllowlist.ok, false);
   assert.equal(writeCount, 0);
 
-  // Cross-instance resume on fresh storeB with matching HMAC secret succeeds ONCE
-  const storeB = createApprovalStore({ secret: FAKE_HMAC_SECRET });
+  // Cross-instance resume on fresh storeB via shared PostgreSQL succeeds ONCE
+  const flow4 = await openBranchGate("req-resume-sec-cross");
   const crossInstance = await resumeAgentApproval({
-    approvalId: gate.approval.approvalId,
-    requestId: "req-resume-sec",
-    toolCallId: gate.approval.toolCallId,
+    approvalId: flow4.gate.approval.approvalId,
+    requestId: "req-resume-sec-cross",
+    toolCallId: flow4.gate.approval.toolCallId,
     subjectId: "subj-owner",
     decision: "approve",
-    approvalToken: gate.approval.approvalToken,
     clientSignal: new AbortController().signal,
-    deps: { env: createTestEnv(), fetchImpl, approvalStore: storeB },
+    deps: { env: createTestEnv(), fetchImpl: flow4.fetchImpl, approvalStore: storeB },
   });
   assert.equal(crossInstance.ok, true);
   if (!crossInstance.ok) throw new Error("unreachable");
@@ -1945,14 +1949,13 @@ test("Group 7: resumeAgentApproval enforces I1 (replay/subject/cross-instance), 
 
   // Replay on storeB fails 409 without executing a 2nd write (I1)
   const replay = await resumeAgentApproval({
-    approvalId: gate.approval.approvalId,
-    requestId: "req-resume-sec",
-    toolCallId: gate.approval.toolCallId,
+    approvalId: flow4.gate.approval.approvalId,
+    requestId: "req-resume-sec-cross",
+    toolCallId: flow4.gate.approval.toolCallId,
     subjectId: "subj-owner",
     decision: "approve",
-    approvalToken: gate.approval.approvalToken,
     clientSignal: new AbortController().signal,
-    deps: { env: createTestEnv(), fetchImpl, approvalStore: storeB },
+    deps: { env: createTestEnv(), fetchImpl: flow4.fetchImpl, approvalStore: storeB },
   });
   assert.equal(replay.ok, false);
   if (!replay.ok) assert.equal(replay.status, 409);
@@ -2040,7 +2043,7 @@ test("Group 8: secret redaction across SSE/logs/results, <= 8 KiB approval paylo
     },
   });
 
-  const approvalStore = createApprovalStore({ secret: FAKE_HMAC_SECRET });
+  const approvalStore = createApprovalStore();
   const res = await runAgentLoopStream({
     requestId: "req-g8",
     subjectId: "subj-g8",
@@ -2060,11 +2063,11 @@ test("Group 8: secret redaction across SSE/logs/results, <= 8 KiB approval paylo
   const { rawText, events } = await collectSseEvents(res);
   const gate = events.find((e) => e.type === "approval_required");
   assert.ok(gate);
-  const gateWithoutToken = { ...gate.approval, approvalToken: undefined };
+  assert.equal("approvalToken" in gate.approval, false);
   assert.equal(
-    utf8ByteLength(JSON.stringify(gateWithoutToken)) <= 8192,
+    utf8ByteLength(JSON.stringify(gate.approval)) <= 8192,
     true,
-    "Non-token approval gate payload in SSE must be <= 8 KiB",
+    "Approval gate payload in SSE must be <= 8 KiB",
   );
   assert.equal(rawText.includes(FAKE_GITHUB_TOKEN), false);
   assert.equal(rawText.includes(FAKE_PAT_TOKEN), false);
@@ -2122,7 +2125,6 @@ test("Group 8: secret redaction across SSE/logs/results, <= 8 KiB approval paylo
     toolCallId: errGate.approval.toolCallId,
     subjectId: "subj-g8",
     decision: "approve",
-    approvalToken: errGate.approval.approvalToken,
     clientSignal: new AbortController().signal,
     deps: {
       env,
@@ -2330,7 +2332,7 @@ test("Group 6b: prefix-match ref array, conflict errors, network throw, deny dec
   assert.equal(netErr.errorCode, "write_outcome_unknown");
 
   // 2. Duplicate write calls in sequential runs are never cached/deduplicated, and deny executes 0 writes
-  const approvalStore = createApprovalStore({ secret: FAKE_HMAC_SECRET });
+  const approvalStore = createApprovalStore();
   const { fetchImpl: engineFetch } = createRouterFetch({
     llmTurns: [
       () =>
@@ -2398,7 +2400,6 @@ test("Group 6b: prefix-match ref array, conflict errors, network throw, deny dec
     toolCallId: g1.approval.toolCallId,
     subjectId: "subj-nc",
     decision: "approve",
-    approvalToken: g1.approval.approvalToken,
     clientSignal: new AbortController().signal,
     deps: { env: createTestEnv(), fetchImpl: engineFetch, approvalStore },
   });
@@ -2418,7 +2419,6 @@ test("Group 6b: prefix-match ref array, conflict errors, network throw, deny dec
     toolCallId: g2.approval.toolCallId,
     subjectId: "subj-nc",
     decision: "deny",
-    approvalToken: g2.approval.approvalToken,
     clientSignal: new AbortController().signal,
     deps: { env: createTestEnv(), fetchImpl: engineFetch, approvalStore },
   });

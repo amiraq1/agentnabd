@@ -719,7 +719,7 @@ describe("Reliability Fix 2 — Store lifecycle, cancel/error recovery & anti-du
       capturedHistories[1]?.some((m) => m.content.includes("تم إيقاف التوليد")),
       false,
     );
-    assert.equal(approvalStore.get("nonexistent"), undefined);
+    assert.equal(await approvalStore.get("nonexistent"), undefined);
   });
 
   it("parses OpenAI empty/role-only chunks while rejecting event-typed invalid JSON and arrays", () => {

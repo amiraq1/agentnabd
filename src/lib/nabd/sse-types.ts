@@ -46,7 +46,6 @@ export const ApprovalGateSchema = z.object({
   expiresAt: z.number().optional(),
   validatedArgs: z.record(z.string(), z.unknown()).optional(),
   preview: ApprovalGatePreviewSchema.optional(),
-  approvalToken: z.string().optional(),
 });
 
 export const RequiredApprovalGateSchema = ApprovalGateSchema.extend({

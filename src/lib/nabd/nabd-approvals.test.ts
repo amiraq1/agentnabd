@@ -1,12 +1,10 @@
 /**
- * nabd-approvals.test.ts — بوابات موافقة تعمل عبر مثيلات Serverless متعددة.
- *
- * المحور: مثيل A ينشئ الموافقة ويوقّعها بـ HMAC-SHA256، ومثيل B بذاكرة فارغة
- * يجب أن يقبلها بنجاح، مع رفض إعادة الاستخدام والتزوير وانتهاء المهلة.
+ * nabd-approvals.test.ts — Server-side atomic database approvals across instances.
  */
 
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { getSql } from "../db.ts";
 import {
   createApprovalStore,
   hashToolArgs,
@@ -17,7 +15,6 @@ import { handleChatPost } from "./chat-handler.server.ts";
 import { createSlidingWindowRateLimiter } from "./chat.server.ts";
 import { readStructuredStream } from "./stream.ts";
 
-const SHARED_SECRET = "shared-approval-secret-for-tests";
 const ORIGIN = "https://nabd.example";
 
 function continuation(
@@ -47,19 +44,22 @@ function continuation(
   };
 }
 
-function createRecord(store: ReturnType<typeof createApprovalStore>, overrides?: {
-  nowMs?: number;
-  ttlMs?: number;
-  subjectId?: string;
-  validatedArgs?: Record<string, unknown>;
-}) {
+async function createRecord(
+  store: ReturnType<typeof createApprovalStore>,
+  overrides?: {
+    ttlMs?: number;
+    subjectId?: string;
+    validatedArgs?: Record<string, unknown>;
+    requestId?: string;
+  },
+) {
   const validatedArgs = overrides?.validatedArgs ?? {
     action: "read",
     scope: "attachments",
     target: "notes.txt",
   };
   return store.create({
-    requestId: "req-cross-instance",
+    requestId: overrides?.requestId ?? "req-cross-instance",
     toolCallId: "tc-1",
     subjectId: overrides?.subjectId ?? "user:1",
     toolId: "files",
@@ -67,28 +67,29 @@ function createRecord(store: ReturnType<typeof createApprovalStore>, overrides?:
     validatedArgs,
     reason: "سياسة الأداة تتطلب موافقة",
     continuation: continuation(),
-    nowMs: overrides?.nowMs ?? 1_000_000,
     ttlMs: overrides?.ttlMs,
   });
 }
 
-describe("C2 — موافقات موقّعة تعمل عبر مثيلين منفصلين بلا قاعدة بيانات", () => {
-  it("instance B (empty store) accepts an approval signed by instance A", () => {
-    const storeA = createApprovalStore({ secret: SHARED_SECRET });
-    const storeB = createApprovalStore({ secret: SHARED_SECRET });
+describe("Server-side DB approvals across independent instances", () => {
+  it("instance B resolves an approval created by instance A without any client token", async () => {
+    const storeA = createApprovalStore();
+    const storeB = createApprovalStore();
 
-    const record = createRecord(storeA);
-    assert.match(record.approvalToken, /^v1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/);
-    assert.equal(storeB.get(record.approvalId), undefined, "instance B starts with no records");
+    const record = await createRecord(storeA);
+    assert.match(record.approvalId, /^[0-9a-f]{32}$/);
+    assert.equal("approvalToken" in record, false, "server record must not carry approvalToken");
 
-    const accepted = storeB.verifyAndResolve({
+    const fromB = await storeB.get(record.approvalId);
+    assert.ok(fromB, "instance B must read the pending approval from DB");
+    assert.equal(fromB.status, "pending");
+
+    const accepted = await storeB.verifyAndResolve({
       approvalId: record.approvalId,
       requestId: record.requestId,
       toolCallId: record.toolCallId,
       subjectId: "user:1",
       decision: "approve",
-      approvalToken: record.approvalToken,
-      nowMs: 1_000_100,
     });
 
     assert.equal(accepted.ok, true);
@@ -97,14 +98,13 @@ describe("C2 — موافقات موقّعة تعمل عبر مثيلين منف
     assert.equal(accepted.record.toolId, "files");
     assert.equal(accepted.record.argsHash, hashToolArgs(record.validatedArgs));
     assert.deepEqual(accepted.record.validatedArgs, record.validatedArgs);
-    // الحالة الكاملة (تاريخ المحادثة) عادت سليمة — بدونه لا يمكن استئناف الوكيل.
     assert.deepEqual(accepted.record.continuation, record.continuation);
   });
 
-  it("rejects replaying the same token on the accepting instance (409)", () => {
-    const storeA = createApprovalStore({ secret: SHARED_SECRET });
-    const storeB = createApprovalStore({ secret: SHARED_SECRET });
-    const record = createRecord(storeA);
+  it("rejects replaying a consumed approval on another instance (409)", async () => {
+    const storeA = createApprovalStore();
+    const storeB = createApprovalStore();
+    const record = await createRecord(storeA);
 
     const input = {
       approvalId: record.approvalId,
@@ -112,12 +112,11 @@ describe("C2 — موافقات موقّعة تعمل عبر مثيلين منف
       toolCallId: record.toolCallId,
       subjectId: "user:1",
       decision: "approve" as const,
-      approvalToken: record.approvalToken,
-      nowMs: 1_000_100,
     };
 
-    assert.equal(storeB.verifyAndResolve(input).ok, true);
-    const replay = storeB.verifyAndResolve(input);
+    const first = await storeB.verifyAndResolve(input);
+    assert.equal(first.ok, true);
+    const replay = await storeA.verifyAndResolve(input);
     assert.equal(replay.ok, false);
     if (!replay.ok) {
       assert.equal(replay.status, 409);
@@ -125,124 +124,115 @@ describe("C2 — موافقات موقّعة تعمل عبر مثيلين منف
     }
   });
 
-  it("rejects a tampered token and a token signed with another secret (403)", () => {
-    const storeA = createApprovalStore({ secret: SHARED_SECRET });
-    const storeB = createApprovalStore({ secret: SHARED_SECRET });
-    const otherInstance = createApprovalStore({ secret: "some-other-deployment-secret" });
-    const record = createRecord(storeA);
+  it("rejects DB args_hash tampering cleanly without falling back (409)", async () => {
+    const sql = await getSql();
+    const storeA = createApprovalStore({ sql });
+    const storeB = createApprovalStore({ sql });
+    const record = await createRecord(storeA);
 
-    // تعديل بايت واحد في الحمولة يفسد التوقيع.
-    const [version, payload, signature] = record.approvalToken.split(".");
-    const lastChar = payload!.slice(-1);
-    const tampered = `${version}.${payload!.slice(0, -1)}${lastChar === "A" ? "B" : "A"}.${signature}`;
+    await sql.query(`UPDATE approvals SET args_hash = $1 WHERE id = $2`, [
+      "f".repeat(64),
+      record.approvalId,
+    ]);
 
-    const tamperedResult = storeB.verifyAndResolve({
+    const tamperedResult = await storeB.verifyAndResolve({
       approvalId: record.approvalId,
       requestId: record.requestId,
       toolCallId: record.toolCallId,
       subjectId: "user:1",
       decision: "approve",
-      approvalToken: tampered,
-      nowMs: 1_000_100,
     });
     assert.equal(tamperedResult.ok, false);
-    if (!tamperedResult.ok) assert.equal(tamperedResult.status, 403);
-
-    // نفس التوكن على نشر بسرّ مختلف لا يُقبل.
-    const foreignResult = otherInstance.verifyAndResolve({
-      approvalId: record.approvalId,
-      requestId: record.requestId,
-      toolCallId: record.toolCallId,
-      subjectId: "user:1",
-      decision: "approve",
-      approvalToken: record.approvalToken,
-      nowMs: 1_000_100,
-    });
-    assert.equal(foreignResult.ok, false);
-    if (!foreignResult.ok) assert.equal(foreignResult.status, 403);
+    if (!tamperedResult.ok) assert.equal(tamperedResult.status, 409);
   });
 
-  it("enforces expiry, ownership and binding before accepting a signed token", () => {
-    const storeA = createApprovalStore({ secret: SHARED_SECRET });
-    const storeB = createApprovalStore({ secret: SHARED_SECRET });
-    const record = createRecord(storeA, { nowMs: 1_000_000, ttlMs: 500 });
-    const base = {
-      approvalId: record.approvalId,
-      requestId: record.requestId,
-      toolCallId: record.toolCallId,
-      subjectId: "user:1",
-      decision: "approve" as const,
-      approvalToken: record.approvalToken,
-    };
+  it("enforces ownership, expiry, and binding on server-stored approvals", async () => {
+    const storeA = createApprovalStore();
+    const storeB = createApprovalStore();
 
-    const expired = storeB.verifyAndResolve({ ...base, nowMs: 1_000_500 + 1 });
+    const expRecord = await createRecord(storeA, { ttlMs: -1_000, requestId: "req-exp-1" });
+    const expired = await storeB.verifyAndResolve({
+      approvalId: expRecord.approvalId,
+      requestId: expRecord.requestId,
+      toolCallId: expRecord.toolCallId,
+      subjectId: "user:1",
+      decision: "approve",
+    });
     assert.equal(expired.ok, false);
     if (!expired.ok) assert.equal(expired.status, 410);
 
-    const foreignSubject = storeB.verifyAndResolve({
-      ...base,
+    const activeRecord = await createRecord(storeA, { ttlMs: 60_000, requestId: "req-own-1" });
+    const foreignSubject = await storeB.verifyAndResolve({
+      approvalId: activeRecord.approvalId,
+      requestId: activeRecord.requestId,
+      toolCallId: activeRecord.toolCallId,
       subjectId: "user:2",
-      nowMs: 1_000_100,
+      decision: "approve",
     });
     assert.equal(foreignSubject.ok, false);
     if (!foreignSubject.ok) assert.equal(foreignSubject.status, 403);
 
-    const wrongBinding = storeB.verifyAndResolve({
-      ...base,
+    // Wrong subject did not consume the owner's row, so owner can still resolve it.
+    const ownerAccepted = await storeB.verifyAndResolve({
+      approvalId: activeRecord.approvalId,
+      requestId: activeRecord.requestId,
+      toolCallId: activeRecord.toolCallId,
+      subjectId: "user:1",
+      decision: "approve",
+    });
+    assert.equal(ownerAccepted.ok, true);
+
+    const bindRecord = await createRecord(storeA, { ttlMs: 60_000, requestId: "req-bind-1" });
+    const wrongBinding = await storeB.verifyAndResolve({
+      approvalId: bindRecord.approvalId,
       requestId: "another-request",
-      nowMs: 1_000_100,
+      toolCallId: bindRecord.toolCallId,
+      subjectId: "user:1",
+      decision: "approve",
     });
     assert.equal(wrongBinding.ok, false);
     if (!wrongBinding.ok) assert.equal(wrongBinding.status, 400);
-
-    // التوكن سليم والمواعيد صحيحة — لم تُستهلك الموافقة بأي محاولة رفض.
-    const accepted = storeB.verifyAndResolve({ ...base, nowMs: 1_000_100 });
-    assert.equal(accepted.ok, true);
   });
 
-  it("keeps the local in-memory path working and answers 404 without a token", () => {
-    const storeA = createApprovalStore({ secret: SHARED_SECRET });
-    const emptyStore = createApprovalStore({ secret: SHARED_SECRET });
-    const record = createRecord(storeA);
+  it("returns 404 for unknown approvals and consumes on deny (rejecting replay with 409)", async () => {
+    const storeA = createApprovalStore();
+    const storeB = createApprovalStore();
+    const record = await createRecord(storeA);
 
-    const missing = emptyStore.verifyAndResolve({
-      approvalId: record.approvalId,
+    const missing = await storeB.verifyAndResolve({
+      approvalId: "0".repeat(32),
       requestId: record.requestId,
       toolCallId: record.toolCallId,
       subjectId: "user:1",
       decision: "approve",
-      nowMs: 1_000_100,
     });
     assert.equal(missing.ok, false);
     if (!missing.ok) assert.equal(missing.status, 404);
 
-    // المثيل الذي أنشأ السجل يقبله محلياً بلا توكن (سلوك ما قبل التوقيع).
-    const local = storeA.verifyAndResolve({
+    const denyResult = await storeA.verifyAndResolve({
       approvalId: record.approvalId,
       requestId: record.requestId,
       toolCallId: record.toolCallId,
       subjectId: "user:1",
       decision: "deny",
-      nowMs: 1_000_100,
     });
-    assert.equal(local.ok, true);
-    if (local.ok) assert.equal(local.decision, "deny");
+    assert.equal(denyResult.ok, true);
+    if (denyResult.ok) assert.equal(denyResult.decision, "deny");
 
-    const replay = storeA.verifyAndResolve({
+    const replay = await storeA.verifyAndResolve({
       approvalId: record.approvalId,
       requestId: record.requestId,
       toolCallId: record.toolCallId,
       subjectId: "user:1",
       decision: "approve",
-      nowMs: 1_000_101,
     });
     assert.equal(replay.ok, false);
     if (!replay.ok) assert.equal(replay.status, 409);
   });
 });
 
-describe("C2 — الموافقة تمر عبر HTTP بين مثيلين مختلفين", () => {
-  it("chat on instance A, approval on instance B: the tool still executes", async () => {
+describe("HTTP end-to-end approval flow across two instances without client tokens", () => {
+  it("chat on instance A, approval on instance B (id only): the tool executes", async () => {
     const encoder = new TextEncoder();
     const env = {
       NABD_ACCESS_TOKEN: "user-token-A",
@@ -298,6 +288,7 @@ describe("C2 — الموافقة تمر عبر HTTP بين مثيلين مخت�
         toolMsg?.content.includes("محتوى المرفق"),
         "instance B must feed the real tool output back to the model",
       );
+
       const sse = [
         `data: ${JSON.stringify({
           choices: [{ delta: { content: "تمت القراءة بعد الموافقة." }, finish_reason: "stop" }],
@@ -315,9 +306,8 @@ describe("C2 — الموافقة تمر عبر HTTP بين مثيلين مخت�
       );
     };
 
-    // مثيلان بذاكرتين منفصلتين وسرّ توقيع مشترك من البيئة.
-    const storeA = createApprovalStore({ secret: SHARED_SECRET });
-    const storeB = createApprovalStore({ secret: SHARED_SECRET });
+    const storeA = createApprovalStore();
+    const storeB = createApprovalStore();
 
     const chatRes = await handleChatPost(
       new Request(`${ORIGIN}/api/chat`, {
@@ -351,8 +341,7 @@ describe("C2 — الموافقة تمر عبر HTTP بين مثيلين مخت�
     const approvalEv = turn1.find((ev) => ev.type === "approval_required");
     assert.ok(approvalEv && approvalEv.type === "approval_required");
     assert.equal(llmCalls, 1, "the turn pauses before the gated tool runs");
-    assert.equal(typeof approvalEv.approval.approvalToken, "string");
-    assert.equal(storeB.get(approvalEv.approval.approvalId), undefined);
+    assert.equal("approvalToken" in approvalEv.approval, false, "browser must not receive approvalToken");
 
     const approveRes = await handleAgentApprovePost(
       new Request(`${ORIGIN}/api/agent/approve`, {
@@ -367,13 +356,11 @@ describe("C2 — الموافقة تمر عبر HTTP بين مثيلين مخت�
           requestId: approvalEv.approval.requestId,
           toolCallId: approvalEv.approval.toolCallId,
           decision: "approve",
-          approvalToken: approvalEv.approval.approvalToken,
         }),
       }),
       {
         env,
         rateLimiter: createSlidingWindowRateLimiter(),
-        // المثيل B: لا يعرف شيئاً عن ذاكرة A.
         agentDeps: { approvalStore: storeB, fetchImpl: fakeFetch },
       },
     );
