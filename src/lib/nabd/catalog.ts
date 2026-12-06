@@ -94,6 +94,12 @@ export interface ApprovalGatePreview {
   bodyPreview?: string;
   bodyTruncated?: boolean;
   allowlist?: string;
+  command?: string;
+  args?: string;
+  cwd?: string;
+  mcpServer?: string;
+  mcpTool?: string;
+  metadataHash?: string;
   [key: string]: unknown;
 }
 
@@ -304,10 +310,10 @@ export const DEFAULT_TOOLS: ToolInfo[] = [
   {
     id: "terminal",
     name: "الطرفية المعزولة",
-    desc: "تنفيذ أوامر النظام — غير متاحة لعدم وجود حاوية عزل حقيقية",
+    desc: "تنفيذ أوامر القائمة البيضاء المحلية بدون Shell (معطّلة افتراضياً ومحظورة في Serverless)",
     policy: "off",
     implementationStatus: "not_implemented",
-    availabilityNote: "غير منفّذة حالياً: تتطلب بيئة عزل حقيقية على الخادم",
+    availabilityNote: "معطّلة افتراضياً على الخادم ومحظورة في Vercel/Serverless (تُفعّل عبر NABD_TERMINAL_ENABLED وNABD_TERMINAL_ALLOWLIST)",
   },
   {
     id: "browser",
@@ -320,10 +326,10 @@ export const DEFAULT_TOOLS: ToolInfo[] = [
   {
     id: "mcp",
     name: "خوادم MCP",
-    desc: "بروتوكول MCP — لا توجد خوادم متصلة حالياً",
+    desc: "أدوات MCP المعزولة (mcp.<server>.<tool>) وفق قائمة السماح NABD_MCP_SERVERS_ALLOWLIST",
     policy: "off",
     implementationStatus: "not_implemented",
-    availabilityNote: "غير منفّذة حالياً: لا توجد خوادم MCP مربوطة",
+    availabilityNote: "مقفلة افتراضياً (fail-closed) حتى ضبط NABD_MCP_SERVERS_ALLOWLIST",
   },
 ];
 

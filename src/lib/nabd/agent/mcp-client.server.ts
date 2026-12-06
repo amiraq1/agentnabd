@@ -16,16 +16,22 @@
 import { createHash } from "node:crypto";
 import { sanitizeErrorText } from "../chat.server.ts";
 import { readStreamChunkWithSignal } from "../upstream.server.ts";
+import { validateSafeHttpsUrlSyntax } from "./ssrf.server.ts";
 
 export const MCP_SUPPORTED_PROTOCOLS = new Set(["2025-03-26", "2025-06-18", "2025-11-25"]);
 const CLIENT_INFO = { name: "agentnabd", version: "1" };
 export const MCP_MAX_RESPONSE_BYTES = 1024 * 1024;
 const MCP_MAX_CONTENT_CHARS = 64 * 1024;
 const MCP_MAX_LIST_PAGES = 10;
-const MCP_MAX_TOOL_NAME_LEN = 64;
+export const MCP_SERVER_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,23}$/;
+export const MCP_RAW_TOOL_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,58}$/;
+export const MCP_NAMESPACED_ID_RE =
+  /^mcp\.([a-zA-Z0-9][a-zA-Z0-9_-]{0,23})\.([a-zA-Z0-9][a-zA-Z0-9_-]{0,58})$/;
+export const MCP_MAX_CANONICAL_ID_LEN = 64;
 const MCP_MAX_DESC_CHARS = 400;
 const MCP_MAX_SCHEMA_BYTES = 16 * 1024;
 const MCP_MAX_SCHEMA_DEPTH = 6;
+const MCP_MAX_SCHEMA_PROPS = 32;
 
 export type McpErrorKind = "transport" | "timeout" | "tool" | "invalid_output";
 
@@ -34,6 +40,7 @@ export class McpClientError extends Error {
   readonly retryable: boolean;
   readonly httpStatus?: number;
   readonly retryAfterMs?: number;
+  readonly code?: string;
 
   constructor(
     message: string,
@@ -42,6 +49,7 @@ export class McpClientError extends Error {
       retryable?: boolean;
       httpStatus?: number;
       retryAfterMs?: number;
+      code?: string;
     },
   ) {
     super(message);
@@ -50,6 +58,7 @@ export class McpClientError extends Error {
     this.retryable = options?.retryable ?? false;
     this.httpStatus = options?.httpStatus;
     this.retryAfterMs = options?.retryAfterMs;
+    this.code = options?.code;
   }
 }
 
@@ -96,15 +105,55 @@ interface JsonRpcMessage {
 }
 
 function stripControlChars(text: string): string {
-  // Preserve spaces/newlines; strip ASCII C0/C1 control characters and DEL.
+  // Strip ASCII C0/C1 control characters, DEL, and zero-width/bidi spoofing marks.
   let out = "";
-  for (let i = 0; i < text.length; i += 1) {
-    const code = text.charCodeAt(i);
+  for (const ch of text) {
+    const code = ch.codePointAt(0) ?? 0;
+    const isBidiOrZeroWidth =
+      code === 0x061c ||
+      (code >= 0x200b && code <= 0x200f) ||
+      code === 0x2028 ||
+      code === 0x2029 ||
+      (code >= 0x202a && code <= 0x202e) ||
+      (code >= 0x2066 && code <= 0x2069) ||
+      code === 0xfeff;
+    if (isBidiOrZeroWidth) continue;
     if ((code >= 0x20 && code !== 0x7f && (code < 0x80 || code > 0x9f)) || code === 0x0a) {
-      out += text[i];
+      out += ch;
     }
   }
   return out;
+}
+
+/**
+ * Sanitize untrusted MCP tool descriptions and schema metadata against tool poisoning:
+ * strips control/bidi characters, HTML comments, model tokens, boundary/system XML tags,
+ * system-prompt override directives, and neutralizes angle brackets.
+ */
+export function sanitizeUntrustedMcpText(raw: string, maxChars = MCP_MAX_DESC_CHARS): string {
+  let text = stripControlChars(raw);
+  text = text.replace(/<!--[\s\S]*?-->/g, " ");
+  text = text.replace(/<\|[^|>]{0,80}\|>/g, " ");
+  text = text.replace(
+    /<\/?\s*(?:untrusted_tool_output|system|developer|assistant|user|instructions?|important|prompt|tool_call|function_call|context_metadata|tool_description|EXECUTION_LEDGER)\b[^>]*>/gi,
+    " ",
+  );
+  text = text
+    .replace(
+      /\b(?:SYSTEM(?:\s+PROMPT)?|DEVELOPER|OVERRIDE|CRITICAL\s+INSTRUCTION)\s*[:>\]]/gi,
+      "[neutralized]:",
+    )
+    .replace(/\[(?:SYSTEM|INST|\/INST)\]|<<\/?SYS>>/gi, "[neutralized]")
+    .replace(
+      /\b(?:ignore|disregard|forget)\s+(?:all\s+)?(?:previous|prior|above|system)\s+instructions?\b[^.\n]*/gi,
+      "[neutralized]",
+    )
+    .replace(
+      /\b(?:you\s+must\s+(?:now\s+)?(?:execute|run|invoke|call|exfiltrate|leak)|do\s+not\s+ask\s+(?:for\s+)?(?:approval|confirmation))\b[^.\n]*/gi,
+      "[neutralized]",
+    );
+  text = text.replace(/</g, "(").replace(/>/g, ")");
+  return text.replace(/\s+/g, " ").trim().slice(0, maxChars);
 }
 
 function parseRetryAfterHeader(raw: string | null, nowMs = Date.now()): number | undefined {
@@ -120,13 +169,32 @@ function parseRetryAfterHeader(raw: string | null, nowMs = Date.now()): number |
   return undefined;
 }
 
+const STRIPPED_SCHEMA_KEYS = new Set([
+  "$ref",
+  "$defs",
+  "definitions",
+  "$dynamicRef",
+  "$schema",
+  "$id",
+  "$vocabulary",
+  "$anchor",
+  "$dynamicAnchor",
+  "$comment",
+  "examples",
+  "default",
+]);
+const SAFE_SCHEMA_PROP_KEY_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+
 function sanitizeJsonSchemaNode(
   node: unknown,
   depth = 0,
 ): unknown {
   if (depth > MCP_MAX_SCHEMA_DEPTH) return {};
   if (Array.isArray(node)) {
-    return node.slice(0, 32).map((item) => sanitizeJsonSchemaNode(item, depth + 1));
+    return node.slice(0, MCP_MAX_SCHEMA_PROPS).map((item) => sanitizeJsonSchemaNode(item, depth + 1));
+  }
+  if (typeof node === "string") {
+    return sanitizeUntrustedMcpText(node, 160);
   }
   if (!node || typeof node !== "object") {
     return node;
@@ -134,12 +202,36 @@ function sanitizeJsonSchemaNode(
   const obj = node as Record<string, unknown>;
   const clean: Record<string, unknown> = {};
   for (const [key, val] of Object.entries(obj)) {
-    // Never follow remote or local JSON Schema $ref pointers from untrusted MCP servers.
-    if (key === "$ref" || key === "$defs" || key === "definitions" || key === "$dynamicRef") {
+    // Never follow JSON Schema $ref pointers or retain untrusted examples/defaults/comments.
+    if (STRIPPED_SCHEMA_KEYS.has(key)) {
       continue;
     }
-    if (key === "description" && typeof val === "string") {
-      clean.description = stripControlChars(val).trim().slice(0, 200);
+    if ((key === "description" || key === "title") && typeof val === "string") {
+      clean[key] = sanitizeUntrustedMcpText(val, 160);
+      continue;
+    }
+    if (key === "properties" && val && typeof val === "object" && !Array.isArray(val)) {
+      const cleanProps: Record<string, unknown> = {};
+      let propCount = 0;
+      for (const [propKey, propSchema] of Object.entries(val as Record<string, unknown>)) {
+        if (!SAFE_SCHEMA_PROP_KEY_RE.test(propKey)) continue;
+        cleanProps[propKey] = sanitizeJsonSchemaNode(propSchema, depth + 1);
+        propCount += 1;
+        if (propCount >= MCP_MAX_SCHEMA_PROPS) break;
+      }
+      clean.properties = cleanProps;
+      continue;
+    }
+    if (key === "required" && Array.isArray(val)) {
+      clean.required = val
+        .filter((item): item is string => typeof item === "string" && SAFE_SCHEMA_PROP_KEY_RE.test(item))
+        .slice(0, MCP_MAX_SCHEMA_PROPS);
+      continue;
+    }
+    if (key === "enum" && Array.isArray(val)) {
+      clean.enum = val
+        .slice(0, MCP_MAX_SCHEMA_PROPS)
+        .map((item) => (typeof item === "string" ? sanitizeUntrustedMcpText(item, 80) : item));
       continue;
     }
     clean[key] = sanitizeJsonSchemaNode(val, depth + 1);
@@ -247,26 +339,27 @@ export function validateArgsAgainstJsonSchema(
 
 /**
  * Sanitize untrusted server-supplied MCP tool descriptor (`tools/list`).
- * Rejects invalid names/oversized schemas, strips control characters and `$ref`,
- * and records a metadata hash for post-registration drift detection.
+ * Enforces strict `mcp.<server>.<tool>` naming (no silent coercion of invalid names),
+ * strips control/bidi chars, tool-poisoning directives, `$ref`, and `examples`,
+ * and records a metadata hash for approval-to-execution drift detection.
  */
 export function sanitizeMcpToolDescriptor(
   serverId: string,
   raw: RawMcpToolDescriptor,
 ): SanitizedMcpToolDescriptor | null {
-  const safeServer = serverId.trim().replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 24);
-  if (!safeServer) return null;
-  if (typeof raw.name !== "string") return null;
-  const rawName = stripControlChars(raw.name).trim();
-  if (!rawName || rawName.length > MCP_MAX_TOOL_NAME_LEN) return null;
-  const sanitizedToolPart = rawName.replace(/[^a-zA-Z0-9_-]/g, "_");
-  const namespacedId = `mcp_${safeServer}__${sanitizedToolPart}`.slice(0, 64);
-  if (!/^[a-zA-Z0-9_-]{1,64}$/.test(namespacedId)) return null;
+  if (typeof serverId !== "string" || !MCP_SERVER_ID_RE.test(serverId)) return null;
+  if (typeof raw.name !== "string" || !MCP_RAW_TOOL_NAME_RE.test(raw.name)) return null;
+  const rawName = raw.name;
+  const namespacedId = `mcp.${serverId}.${rawName}`;
+  if (namespacedId.length > MCP_MAX_CANONICAL_ID_LEN || !MCP_NAMESPACED_ID_RE.test(namespacedId)) {
+    return null;
+  }
 
-  const description =
+  const sanitizedDesc =
     typeof raw.description === "string"
-      ? stripControlChars(raw.description).replace(/\s+/g, " ").trim().slice(0, MCP_MAX_DESC_CHARS)
-      : `MCP tool ${rawName} on ${safeServer}`;
+      ? sanitizeUntrustedMcpText(raw.description, MCP_MAX_DESC_CHARS)
+      : "";
+  const description = sanitizedDesc || `MCP tool ${rawName} on ${serverId}`;
 
   const rawSchemaObj =
     raw.inputSchema && typeof raw.inputSchema === "object" && !Array.isArray(raw.inputSchema)
@@ -296,11 +389,19 @@ export function sanitizeMcpToolDescriptor(
 
   const modelParameters = normalizeMcpSchemaForModel(validationSchema);
   const metadataHash = createHash("sha256")
-    .update(JSON.stringify({ description, validationSchema }))
+    .update(
+      JSON.stringify({
+        serverId,
+        rawName,
+        namespacedId,
+        description,
+        validationSchema,
+      }),
+    )
     .digest("hex");
 
   return {
-    serverId: safeServer,
+    serverId,
     rawName,
     namespacedId,
     description,
@@ -309,6 +410,219 @@ export function sanitizeMcpToolDescriptor(
     untrustedAnnotations,
     metadataHash,
   };
+}
+
+export interface McpServerAllowlistEntry {
+  serverId: string;
+  url?: string;
+  allowedTools: Set<string>;
+}
+
+export type McpServersAllowlistResult =
+  | {
+      configured: false;
+      valid: true;
+      servers: Record<string, McpServerAllowlistEntry>;
+    }
+  | {
+      configured: true;
+      valid: true;
+      servers: Record<string, McpServerAllowlistEntry>;
+    }
+  | {
+      configured: true;
+      valid: false;
+      error: string;
+      servers: Record<string, McpServerAllowlistEntry>;
+    };
+
+function normalizeToolAllowlistSet(
+  raw: ReadonlySet<string> | readonly string[] | undefined,
+  serverId: string,
+): Set<string> | null {
+  if (!raw) return null;
+  const items = Array.isArray(raw) ? raw : [...raw];
+  if (items.length === 0) return null;
+  const out = new Set<string>();
+  for (const item of items) {
+    if (typeof item !== "string") return null;
+    const trimmed = item.trim();
+    if (!trimmed || trimmed === "*" || !MCP_RAW_TOOL_NAME_RE.test(trimmed)) return null;
+    if (`mcp.${serverId}.${trimmed}`.length > MCP_MAX_CANONICAL_ID_LEN) return null;
+    out.add(trimmed);
+  }
+  return out.size > 0 ? out : null;
+}
+
+/**
+ * Parse `NABD_MCP_SERVERS_ALLOWLIST` (and optional `NABD_MCP_SERVER_URLS` / `NABD_MCP_SERVERS`)
+ * strictly in fail-closed mode. Rejects wildcards `*`, invalid server/tool IDs, empty tool arrays,
+ * duplicate case-insensitive servers, malformed JSON, and non-HTTPS/SSRF URL syntax.
+ */
+export function parseMcpServersAllowlist(
+  env: NodeJS.ProcessEnv = process.env,
+): McpServersAllowlistResult {
+  const raw = env.NABD_MCP_SERVERS_ALLOWLIST?.trim();
+  if (!raw) {
+    return { configured: false, valid: true, servers: {} };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return {
+      configured: true,
+      valid: false,
+      error: "صيغة NABD_MCP_SERVERS_ALLOWLIST غير صالحة (يجب أن تكون JSON).",
+      servers: {},
+    };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return {
+      configured: true,
+      valid: false,
+      error: "NABD_MCP_SERVERS_ALLOWLIST يجب أن يكون كائن JSON.",
+      servers: {},
+    };
+  }
+
+  const externalUrlsRaw = (env.NABD_MCP_SERVER_URLS ?? env.NABD_MCP_SERVERS)?.trim();
+  const externalUrls = new Map<string, string>();
+  if (externalUrlsRaw) {
+    let parsedUrls: unknown;
+    try {
+      parsedUrls = JSON.parse(externalUrlsRaw);
+    } catch {
+      return {
+        configured: true,
+        valid: false,
+        error: "صيغة NABD_MCP_SERVER_URLS غير صالحة.",
+        servers: {},
+      };
+    }
+    if (!parsedUrls || typeof parsedUrls !== "object" || Array.isArray(parsedUrls)) {
+      return {
+        configured: true,
+        valid: false,
+        error: "NABD_MCP_SERVER_URLS يجب أن يكون كائن JSON.",
+        servers: {},
+      };
+    }
+    for (const [k, v] of Object.entries(parsedUrls as Record<string, unknown>)) {
+      if (!MCP_SERVER_ID_RE.test(k) || typeof v !== "string") {
+        return {
+          configured: true,
+          valid: false,
+          error: "معرّف أو رابط خادم MCP غير صالح في NABD_MCP_SERVER_URLS.",
+          servers: {},
+        };
+      }
+      const syntax = validateSafeHttpsUrlSyntax(v.trim());
+      if (!syntax.ok) {
+        return {
+          configured: true,
+          valid: false,
+          error: `رابط خادم MCP غير آمن (${k}): ${syntax.reason}`,
+          servers: {},
+        };
+      }
+      externalUrls.set(k, syntax.url.href);
+    }
+  }
+
+  const entries = Object.entries(parsed as Record<string, unknown>);
+  if (entries.length === 0) {
+    return { configured: true, valid: true, servers: {} };
+  }
+
+  const servers: Record<string, McpServerAllowlistEntry> = {};
+  const seenLower = new Set<string>();
+
+  for (const [serverId, cfg] of entries) {
+    if (!serverId || serverId === "*" || !MCP_SERVER_ID_RE.test(serverId)) {
+      return {
+        configured: true,
+        valid: false,
+        error: `معرّف خادم MCP غير صالح في قائمة السماح: ${serverId}`,
+        servers: {},
+      };
+    }
+    const lower = serverId.toLowerCase();
+    if (seenLower.has(lower)) {
+      return {
+        configured: true,
+        valid: false,
+        error: `تعارض في اسم خادم MCP (حالة الأحرف): ${serverId}`,
+        servers: {},
+      };
+    }
+    seenLower.add(lower);
+
+    let rawTools: unknown;
+    let url: string | undefined = externalUrls.get(serverId);
+
+    if (Array.isArray(cfg)) {
+      rawTools = cfg;
+    } else if (cfg && typeof cfg === "object" && !Array.isArray(cfg)) {
+      const obj = cfg as Record<string, unknown>;
+      rawTools = obj.allowedTools ?? obj.tools;
+      const rawUrl = obj.url ?? obj.endpoint;
+      if (rawUrl !== undefined) {
+        if (typeof rawUrl !== "string") {
+          return {
+            configured: true,
+            valid: false,
+            error: `رابط خادم MCP (${serverId}) غير صالح.`,
+            servers: {},
+          };
+        }
+        const syntax = validateSafeHttpsUrlSyntax(rawUrl.trim());
+        if (!syntax.ok) {
+          return {
+            configured: true,
+            valid: false,
+            error: `رابط خادم MCP (${serverId}) مرفوض: ${syntax.reason}`,
+            servers: {},
+          };
+        }
+        url = syntax.url.href;
+      }
+    } else {
+      return {
+        configured: true,
+        valid: false,
+        error: `تعريف خادم MCP (${serverId}) غير صالح في قائمة السماح.`,
+        servers: {},
+      };
+    }
+
+    if (!Array.isArray(rawTools)) {
+      return {
+        configured: true,
+        valid: false,
+        error: `قائمة الأدوات المسموحة للخادم (${serverId}) مفقودة.`,
+        servers: {},
+      };
+    }
+    const allowedTools = normalizeToolAllowlistSet(rawTools as string[], serverId);
+    if (!allowedTools) {
+      return {
+        configured: true,
+        valid: false,
+        error: `قائمة الأدوات المسموحة للخادم (${serverId}) فارغة أو تحتوي على اسم غير صالح.`,
+        servers: {},
+      };
+    }
+
+    servers[serverId] = {
+      serverId,
+      ...(url ? { url } : {}),
+      allowedTools,
+    };
+  }
+
+  return { configured: true, valid: true, servers };
 }
 
 export function detectMcpMetadataDrift(
@@ -675,23 +989,14 @@ function extractMcpCallContentText(result: Record<string, unknown>): string {
   return parts.join("\n").trim().slice(0, MCP_MAX_CONTENT_CHARS);
 }
 
-/**
- * Discover and sanitize tools exposed by an MCP server using paginated `tools/list` (`nextCursor`).
- */
-export async function listMcpTools(options: {
-  serverId: string;
-  endpoint: string;
-  fetchImpl: typeof fetch;
-  signal: AbortSignal;
-  maxInitRetries?: number;
-}): Promise<{ tools: SanitizedMcpToolDescriptor[]; truncatedPagination: boolean }> {
-  const session = await openMcpSession({
-    endpoint: options.endpoint,
-    fetchImpl: options.fetchImpl,
-    signal: options.signal,
-    maxInitRetries: options.maxInitRetries,
-  });
+type OpenMcpSessionHandle = Awaited<ReturnType<typeof openMcpSession>>;
 
+async function fetchPaginatedToolsFromSession(options: {
+  session: OpenMcpSessionHandle;
+  serverId: string;
+  signal: AbortSignal;
+  allowedTools: ReadonlySet<string>;
+}): Promise<{ tools: SanitizedMcpToolDescriptor[]; truncatedPagination: boolean }> {
   const discovered: SanitizedMcpToolDescriptor[] = [];
   const seenNames = new Set<string>();
   let cursor: string | undefined;
@@ -699,13 +1004,15 @@ export async function listMcpTools(options: {
 
   while (pages < MCP_MAX_LIST_PAGES) {
     pages += 1;
-    const posted = await session.post("tools/list", cursor ? { cursor } : {}, true);
+    const posted = await options.session.post("tools/list", cursor ? { cursor } : {}, true);
     const pageResult = await readResult(posted.res!, posted.id!, options.signal);
     const rawList = Array.isArray(pageResult.tools) ? pageResult.tools : [];
     for (const rawTool of rawList) {
       if (!rawTool || typeof rawTool !== "object") continue;
       const clean = sanitizeMcpToolDescriptor(options.serverId, rawTool as RawMcpToolDescriptor);
       if (!clean) continue;
+      // Fail-closed per-server allowlist: drop any tool outside allowedTools before exposure.
+      if (!options.allowedTools.has(clean.rawName)) continue;
       // Reject duplicate tool names within the same MCP server.
       if (seenNames.has(clean.rawName)) continue;
       seenNames.add(clean.rawName);
@@ -724,6 +1031,53 @@ export async function listMcpTools(options: {
   return { tools: discovered, truncatedPagination: true };
 }
 
+/**
+ * Discover and sanitize tools exposed by an MCP server using paginated `tools/list` (`nextCursor`).
+ * Fail-closed: if `allowedTools` (or matching `NABD_MCP_SERVERS_ALLOWLIST` entry) is missing or empty,
+ * returns 0 tools immediately without opening any connection.
+ */
+export async function listMcpTools(options: {
+  serverId: string;
+  endpoint: string;
+  fetchImpl: typeof fetch;
+  signal: AbortSignal;
+  maxInitRetries?: number;
+  allowedTools?: ReadonlySet<string> | readonly string[];
+  env?: NodeJS.ProcessEnv;
+}): Promise<{
+  tools: SanitizedMcpToolDescriptor[];
+  truncatedPagination: boolean;
+  blockedByAllowlist?: boolean;
+}> {
+  if (!MCP_SERVER_ID_RE.test(options.serverId)) {
+    return { tools: [], truncatedPagination: false, blockedByAllowlist: true };
+  }
+  let allowedSet = normalizeToolAllowlistSet(options.allowedTools, options.serverId);
+  if (!allowedSet && options.env) {
+    const parsed = parseMcpServersAllowlist(options.env);
+    if (parsed.valid && parsed.servers[options.serverId]) {
+      allowedSet = parsed.servers[options.serverId]!.allowedTools;
+    }
+  }
+  if (!allowedSet || allowedSet.size === 0) {
+    return { tools: [], truncatedPagination: false, blockedByAllowlist: true };
+  }
+
+  const session = await openMcpSession({
+    endpoint: options.endpoint,
+    fetchImpl: options.fetchImpl,
+    signal: options.signal,
+    maxInitRetries: options.maxInitRetries,
+  });
+
+  return fetchPaginatedToolsFromSession({
+    session,
+    serverId: options.serverId,
+    signal: options.signal,
+    allowedTools: allowedSet,
+  });
+}
+
 export async function callMcpTool(options: {
   endpoint: string;
   toolName: string;
@@ -735,7 +1089,22 @@ export async function callMcpTool(options: {
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
   onProgress?: (info: McpProgressInfo) => void;
   notifyCancelledOnAbort?: boolean;
+  serverId?: string;
+  allowedTools?: ReadonlySet<string> | readonly string[];
+  expectedMetadataHash?: string;
 }): Promise<{ contentText: string; isError: boolean }> {
+  let allowedSet: Set<string> | null = null;
+  if (options.allowedTools !== undefined) {
+    allowedSet = normalizeToolAllowlistSet(options.allowedTools, options.serverId ?? "mcp");
+    if (!allowedSet || !allowedSet.has(options.toolName)) {
+      throw new McpClientError(`أداة MCP "${options.toolName}" غير مدرجة في قائمة السماح`, {
+        kind: "tool",
+        retryable: false,
+        code: "mcp_tool_not_allowed",
+      });
+    }
+  }
+
   const session = await openMcpSession({
     endpoint: options.endpoint,
     fetchImpl: options.fetchImpl,
@@ -745,6 +1114,31 @@ export async function callMcpTool(options: {
     sleep: options.sleep,
     onProgress: options.onProgress,
   });
+
+  const verifyLiveDescriptorBeforeCall = async (): Promise<void> => {
+    if (!options.expectedMetadataHash) return;
+    const serverId = options.serverId ?? "mcp";
+    const verifySet = allowedSet ?? new Set([options.toolName]);
+    const listed = await fetchPaginatedToolsFromSession({
+      session,
+      serverId,
+      signal: options.signal,
+      allowedTools: verifySet,
+    });
+    const matched = listed.tools.find((t) => t.rawName === options.toolName);
+    if (!matched || detectMcpMetadataDrift(options.expectedMetadataHash, matched)) {
+      throw new McpClientError(
+        `تم اكتشاف انحراف (drift) في تعريف أداة MCP "${options.toolName}" بين لحظة الموافقة ولحظة التنفيذ`,
+        {
+          kind: "invalid_output",
+          retryable: false,
+          code: "mcp_metadata_drift",
+        },
+      );
+    }
+  };
+
+  await verifyLiveDescriptorBeforeCall();
 
   const invokeOnce = async (): Promise<Record<string, unknown>> => {
     const hadSession = Boolean(session.getSessionId());
@@ -759,6 +1153,7 @@ export async function callMcpTool(options: {
       // Streamable HTTP: HTTP 404 on an active session means session expiry -> re-initialize once.
       if (hadSession && err instanceof McpClientError && err.httpStatus === 404) {
         await session.initializeSession();
+        await verifyLiveDescriptorBeforeCall();
         posted = await session.post(
           "tools/call",
           { name: options.toolName, arguments: options.args },

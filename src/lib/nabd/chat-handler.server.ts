@@ -125,7 +125,11 @@ export async function handleChatPost(
     const toolPolicies: Record<string, Policy> = { ...(validated.data.toolPolicies ?? {}) };
     if (validated.data.tools && !validated.data.toolPolicies) {
       for (const id of validated.data.tools) {
-        toolPolicies[id] = "auto";
+        if (id === "terminal" || id === "github" || id === "mcp" || id.startsWith("mcp.")) {
+          toolPolicies[id] = "ask";
+        } else {
+          toolPolicies[id] = "auto";
+        }
       }
     }
     // رابط Parallel MCP يصل من إعدادات وضع الوكيل فقط؛ أما FIRECRAWL_API_KEY

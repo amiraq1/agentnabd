@@ -61,7 +61,7 @@ const WORKSPACE_ALLOWED_ROOTS = new Set([
   "README.md",
 ]);
 
-const WORKSPACE_FORBIDDEN_SEGMENT_RE =
+export const WORKSPACE_FORBIDDEN_SEGMENT_RE =
   /^(?:\.env(?:\..*)?|\.git|node_modules|\.grok|\.vercel|.*secret.*|.*credential.*|.*\.pem|.*\.key)$/i;
 
 export class SecretGateBlockedError extends Error {
@@ -636,6 +636,144 @@ export async function validateWorkspaceFilesystemPath(
     return { ok: true, targetReal, normalizedPath: normalized };
   } catch {
     return { ok: false, error: "تعذّرت قراءة الملف المطلوب من مساحة العمل" };
+  }
+}
+
+/**
+ * Validate and resolve a working directory inside `workspaceRoot`, blocking `..`,
+ * `.env*`, `.github/workflows/**`, `.git`, forbidden segments, and symlinks at
+ * every path prefix segment via `lstat`.
+ */
+export async function validateWorkspaceDirectoryPath(
+  rawDir: string | undefined,
+  workspaceRoot: string,
+): Promise<
+  | { ok: true; cwdReal: string; rootReal: string; normalizedCwd: string }
+  | { ok: false; errorCode: "invalid_args" | "sensitive_path" | "symlink_blocked"; error: string }
+> {
+  let rootReal: string;
+  try {
+    const rootLink = await lstat(workspaceRoot);
+    if (rootLink.isSymbolicLink()) {
+      return {
+        ok: false,
+        errorCode: "symlink_blocked",
+        error: "ممنوع الخروج من مساحة العمل عبر الروابط الرمزية",
+      };
+    }
+    rootReal = await realpath(workspaceRoot);
+    const rootStat = await stat(rootReal);
+    if (!rootStat.isDirectory()) {
+      return {
+        ok: false,
+        errorCode: "invalid_args",
+        error: "جذر مساحة العمل غير صالح",
+      };
+    }
+  } catch {
+    return {
+      ok: false,
+      errorCode: "invalid_args",
+      error: "تعذّر التحقق من جذر مساحة العمل",
+    };
+  }
+
+  const trimmed = (rawDir ?? ".").trim();
+  if (!trimmed || trimmed === "." || trimmed === "./") {
+    return { ok: true, cwdReal: rootReal, rootReal, normalizedCwd: "." };
+  }
+
+  if (
+    trimmed.includes("\0") ||
+    trimmed.includes("\\") ||
+    hasPathControlChars(trimmed) ||
+    trimmed.startsWith("/") ||
+    trimmed === "~" ||
+    trimmed.startsWith("~/") ||
+    /^[a-zA-Z]:/.test(trimmed) ||
+    trimmed.includes("//")
+  ) {
+    return {
+      ok: false,
+      errorCode: "invalid_args",
+      error: "مسار العمل (cwd) غير صالح: يجب أن يكون مساراً نسبياً داخل مساحة العمل",
+    };
+  }
+
+  const rawSegments = trimmed.split("/").filter(Boolean);
+  if (rawSegments.some((s) => s === "..")) {
+    return {
+      ok: false,
+      errorCode: "invalid_args",
+      error: "ممنوع تجاوز حدود المجلد باستخدام .. في cwd",
+    };
+  }
+
+  let normalized = path.posix.normalize(trimmed);
+  while (normalized.startsWith("./") || normalized.startsWith("/")) {
+    normalized = normalized.replace(/^(?:\.\/|\/)+/, "");
+  }
+  normalized = normalized.replace(/\/+$/, "");
+  if (!normalized || normalized === ".") {
+    return { ok: true, cwdReal: rootReal, rootReal, normalizedCwd: "." };
+  }
+  if (normalized === ".." || normalized.startsWith("../")) {
+    return {
+      ok: false,
+      errorCode: "invalid_args",
+      error: "مسار العمل (cwd) غير صالح بعد التطبيع",
+    };
+  }
+
+  const segments = normalized.split("/").filter(Boolean);
+  if (
+    isSensitiveNormalizedPath(normalized) ||
+    segments.some((s) => WORKSPACE_FORBIDDEN_SEGMENT_RE.test(s))
+  ) {
+    return {
+      ok: false,
+      errorCode: "sensitive_path",
+      error: "ممنوع تعيين مسار العمل داخل .env* أو .github/workflows أو .git",
+    };
+  }
+
+  try {
+    let current = rootReal;
+    for (const seg of segments) {
+      current = path.join(current, seg);
+      const segStat = await lstat(current);
+      if (segStat.isSymbolicLink()) {
+        return {
+          ok: false,
+          errorCode: "symlink_blocked",
+          error: "ممنوع استخدام الروابط الرمزية (symlinks) في cwd",
+        };
+      }
+    }
+    const cwdReal = await realpath(current);
+    const rel = path.relative(rootReal, cwdReal);
+    if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+      return {
+        ok: false,
+        errorCode: "symlink_blocked",
+        error: "ممنوع الخروج من مساحة العمل عبر الروابط الرمزية",
+      };
+    }
+    const st = await stat(cwdReal);
+    if (!st.isDirectory()) {
+      return {
+        ok: false,
+        errorCode: "invalid_args",
+        error: "المسار المحدد في cwd ليس مجلداً",
+      };
+    }
+    return { ok: true, cwdReal, rootReal, normalizedCwd: normalized };
+  } catch {
+    return {
+      ok: false,
+      errorCode: "invalid_args",
+      error: "تعذّر التحقق من مجلد العمل المطلوب",
+    };
   }
 }
 
