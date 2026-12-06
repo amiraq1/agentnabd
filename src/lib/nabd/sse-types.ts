@@ -32,6 +32,12 @@ export const ApprovalGatePreviewSchema = z
     bodyPreview: z.string().max(8192).optional(),
     bodyTruncated: z.boolean().optional(),
     allowlist: z.string().max(64).optional(),
+    command: z.string().max(128).optional(),
+    args: z.string().max(300).optional(),
+    cwd: z.string().max(256).optional(),
+    mcpServer: z.string().max(64).optional(),
+    mcpTool: z.string().max(128).optional(),
+    metadataHash: z.string().max(128).optional(),
   })
   .catchall(z.unknown());
 

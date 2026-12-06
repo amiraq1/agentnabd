@@ -79,8 +79,8 @@ export const ChatPayloadSchema = z
     model: z.string().trim().max(64).optional(),
     mode: z.enum(["chat", "agent"]).optional(),
     web: z.boolean().optional(),
-    tools: z.array(z.string().trim().max(32)).max(16).optional(),
-    toolPolicies: z.record(z.string().trim().max(32), ToolPolicySchema).optional(),
+    tools: z.array(z.string().trim().max(64)).max(32).optional(),
+    toolPolicies: z.record(z.string().trim().max(64), ToolPolicySchema).optional(),
     systemPrompt: z.string().max(MAX_SYSTEM_PROMPT_CHARS).optional(),
     temperature: z.number().finite().min(0).max(2).optional(),
     firecrawlApiKey: z.never().optional(),
@@ -266,6 +266,8 @@ export type RateLimitOperation =
   | "chat"
   | "agent_approve"
   | "github_write"
+  | "mcp_call"
+  | "terminal_exec"
   | "approve"
   | "login";
 

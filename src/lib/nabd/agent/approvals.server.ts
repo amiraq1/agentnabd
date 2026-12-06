@@ -45,6 +45,7 @@ export interface ApprovalRecord {
   toolName: string;
   validatedArgs: Record<string, unknown>;
   argsHash: string;
+  toolMetadataHash?: string;
   reason: string;
   status: ApprovalStatus;
   createdAt: number;
@@ -64,6 +65,7 @@ interface StoredApprovalState {
   toolId: string;
   toolName: string;
   validatedArgs: Record<string, unknown>;
+  toolMetadataHash?: string;
   reason: string;
   createdAt: number;
   expiresAt: number;
@@ -146,6 +148,7 @@ function parseStoredState(raw: unknown): StoredApprovalState | null {
     typeof parsed.expiresAt !== "number" ||
     !Number.isFinite(parsed.expiresAt) ||
     !isPlainObject(parsed.validatedArgs) ||
+    (parsed.toolMetadataHash !== undefined && typeof parsed.toolMetadataHash !== "string") ||
     !isContinuationState(parsed.continuation)
   ) {
     return null;
@@ -197,6 +200,7 @@ export interface ApprovalStore {
     toolId: string;
     toolName: string;
     validatedArgs: Record<string, unknown>;
+    toolMetadataHash?: string;
     reason: string;
     continuation: AgentContinuationState;
     env?: NodeJS.ProcessEnv;
@@ -337,6 +341,7 @@ export function createApprovalStore(options: ApprovalStoreOptions = {}): Approva
         toolId: input.toolId,
         toolName: input.toolName,
         validatedArgs: clonedArgs,
+        ...(input.toolMetadataHash ? { toolMetadataHash: input.toolMetadataHash } : {}),
         reason: input.reason,
         createdAt,
         expiresAt,
@@ -468,6 +473,7 @@ export function createApprovalStore(options: ApprovalStoreOptions = {}): Approva
         toolName: state.toolName,
         validatedArgs: state.validatedArgs,
         argsHash: row.args_hash,
+        ...(state.toolMetadataHash ? { toolMetadataHash: state.toolMetadataHash } : {}),
         reason: state.reason,
         status: input.decision === "approve" ? "consumed" : "denied",
         createdAt: state.createdAt,
