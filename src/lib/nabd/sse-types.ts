@@ -21,6 +21,7 @@ export const ApprovalGatePreviewSchema = z
     message: z.string().max(600).optional(),
     contentBytes: z.number().nonnegative().optional(),
     contentSha256: z.string().max(128).optional(),
+    payloadSha256: z.string().max(128).optional(),
     contentPreview: z.string().max(8192).optional(),
     truncated: z.boolean().optional(),
     title: z.string().max(400).optional(),

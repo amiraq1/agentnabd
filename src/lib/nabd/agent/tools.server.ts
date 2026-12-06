@@ -1,7 +1,6 @@
-import { readFile, realpath, stat } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import https from "node:https";
 import net from "node:net";
-import path from "node:path";
 import { Readable } from "node:stream";
 import { z } from "zod";
 import type { Policy, ToolImplementationStatus, ToolInfo } from "../catalog.ts";
@@ -23,10 +22,12 @@ import {
   checkGithubWriteAllowlistForRepo,
   classifyGithubApiFailure,
   encodeGithubPathSegments,
+  finalizeGithubWriteRequestBody,
   isGithubWriteAction,
   isProtectedBranchName,
   isValidGithubRepo,
   isValidGithubWriteOwner,
+  prepareGithubWritePayload,
   protectedBranchError,
   sanitizeGithubArgsForEvents,
   validateGithubBranchName,
@@ -34,6 +35,7 @@ import {
   type GitHubInput,
   type GitHubWriteInput,
 } from "./github-write.server.ts";
+import { validateWorkspaceFilesystemPath } from "./secret-gate.server.ts";
 import {
   isBlockedIpAddress,
   validateSafeHttpsUrlSyntax,
@@ -555,46 +557,14 @@ async function readResponseTextBounded(
 
 // ─── Workspace File Path Safety ──────────────────────────────────────────────
 
-const FORBIDDEN_PATH_RE =
-  /(^|[\\/])(\.env(\..*)?|\.git|node_modules|\.grok|\.vercel|.*secret.*|.*credential.*|.*\.pem|.*\.key)$/i;
-
-const ALLOWED_WORKSPACE_ROOTS = new Set(["src", "migrations", "package.json", "tsconfig.json", "README.md"]);
-
 async function safeReadWorkspaceFile(
   relPath: string,
   workspaceRoot: string,
 ): Promise<{ ok: true; content: string } | { ok: false; error: string }> {
-  const normalized = relPath.trim().replaceAll("\\", "/");
-  if (!normalized || normalized.includes("\0") || normalized.startsWith("/") || /^[a-zA-Z]:/.test(normalized)) {
-    return { ok: false, error: "مسار غير مسموح: يجب أن يكون نسبياً داخل مساحة العمل" };
-  }
-  const segments = normalized.split("/").filter(Boolean);
-  if (segments.some((s) => s === "." || s === "..")) {
-    return { ok: false, error: "ممنوع تجاوز حدود المجلد باستخدام .." };
-  }
-  if (!ALLOWED_WORKSPACE_ROOTS.has(segments[0] ?? "")) {
-    return { ok: false, error: "ممنوع الوصول خارج المسارات المصرّح بها (src/ أو package.json)" };
-  }
-  if (FORBIDDEN_PATH_RE.test(normalized)) {
-    return { ok: false, error: "ممنوع قراءة ملفات الأسرار أو البيئة أو Git" };
-  }
-
+  const checked = await validateWorkspaceFilesystemPath(relPath, workspaceRoot);
+  if (!checked.ok) return checked;
   try {
-    const rootReal = await realpath(workspaceRoot);
-    const candidate = path.resolve(rootReal, ...segments);
-    const targetReal = await realpath(candidate);
-    const rel = path.relative(rootReal, targetReal);
-    if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
-      return { ok: false, error: "ممنوع الخروج من مساحة العمل عبر الروابط الرمزية" };
-    }
-    const st = await stat(targetReal);
-    if (!st.isFile()) {
-      return { ok: false, error: "الهدف المطلوب ليس ملفاً نصياً" };
-    }
-    if (st.size > 128 * 1024) {
-      return { ok: false, error: "حجم الملف يتجاوز حد القراءة الآمنة (128 KB)" };
-    }
-    const content = await readFile(targetReal, "utf8");
+    const content = await readFile(checked.targetReal, "utf8");
     return { ok: true, content: content.slice(0, 16_000) };
   } catch {
     return { ok: false, error: "تعذّرت قراءة الملف المطلوب من مساحة العمل" };
@@ -822,11 +792,23 @@ async function executeGithubWriteAction(
   const staticErr = validateGithubWritePreExecution(args, ctx.env);
   if (staticErr) return staticErr;
 
+  const gated = prepareGithubWritePayload(args, ctx.env);
+  if (!gated.ok) {
+    return {
+      ok: false,
+      errorCode: gated.failure.errorCode,
+      summary: sanitizeErrorText(gated.failure.summary, 280, ctx.env),
+      error: sanitizeErrorText(gated.failure.error, 500, ctx.env),
+      retryable: false,
+    };
+  }
+  const frozenPayload = gated.payload;
+
   const ghToken = ctx.env.GITHUB_TOKEN!.trim();
   const ghRequest = async (req: {
     url: string;
     method: "GET" | "POST" | "PUT";
-    body?: unknown;
+    rawBodyJson?: string;
     isWriteRequest: boolean;
   }): Promise<{ ok: true; response: Response } | { ok: false; result: ToolResult }> => {
     const headers: Record<string, string> = {
@@ -834,7 +816,7 @@ async function executeGithubWriteAction(
       "user-agent": GITHUB_USER_AGENT,
       "x-github-api-version": GITHUB_API_VERSION,
       authorization: `Bearer ${ghToken}`,
-      ...(req.body !== undefined ? { "content-type": "application/json" } : {}),
+      ...(req.rawBodyJson !== undefined ? { "content-type": "application/json" } : {}),
     };
     let outcome: ExternalRedirectResult;
     try {
@@ -842,7 +824,7 @@ async function executeGithubWriteAction(
         url: req.url,
         method: req.method,
         headers,
-        body: req.body !== undefined ? JSON.stringify(req.body) : undefined,
+        body: req.rawBodyJson,
         ctx,
         maxRedirects: 2,
         sameOriginOnly: true,
@@ -1040,10 +1022,25 @@ async function executeGithubWriteAction(
       };
     }
 
+    const finalizedBranch = finalizeGithubWriteRequestBody(
+      frozenPayload,
+      { sourceSha },
+      ctx.env,
+    );
+    if (!finalizedBranch.ok) {
+      return {
+        ok: false,
+        errorCode: finalizedBranch.failure.errorCode,
+        summary: sanitizeErrorText(finalizedBranch.failure.summary, 280, ctx.env),
+        error: sanitizeErrorText(finalizedBranch.failure.error, 500, ctx.env),
+        retryable: false,
+      };
+    }
+
     const createResOut = await ghRequest({
       url: `${canonicalRepoBase}/git/refs`,
       method: "POST",
-      body: { ref: `refs/heads/${args.branch}`, sha: sourceSha },
+      rawBodyJson: finalizedBranch.bodyJson,
       isWriteRequest: true,
     });
     if (!createResOut.ok) return createResOut.result;
@@ -1091,16 +1088,21 @@ async function executeGithubWriteAction(
   }
 
   if (args.action === "upsert_file") {
-    const putBody: Record<string, unknown> = {
-      message: args.message,
-      content: Buffer.from(args.content, "utf8").toString("base64"),
-      branch: args.branch,
-      ...(args.sha !== undefined ? { sha: args.sha } : {}),
-    };
+    const normalizedPath = frozenPayload.normalizedPath ?? args.path;
+    const finalizedPut = finalizeGithubWriteRequestBody(frozenPayload, {}, ctx.env);
+    if (!finalizedPut.ok) {
+      return {
+        ok: false,
+        errorCode: finalizedPut.failure.errorCode,
+        summary: sanitizeErrorText(finalizedPut.failure.summary, 280, ctx.env),
+        error: sanitizeErrorText(finalizedPut.failure.error, 500, ctx.env),
+        retryable: false,
+      };
+    }
     const putResOut = await ghRequest({
-      url: `${canonicalRepoBase}/contents/${encodeGithubPathSegments(args.path)}`,
+      url: `${canonicalRepoBase}/contents/${encodeGithubPathSegments(normalizedPath)}`,
       method: "PUT",
-      body: putBody,
+      rawBodyJson: finalizedPut.bodyJson,
       isWriteRequest: true,
     });
     if (!putResOut.ok) return putResOut.result;
@@ -1145,12 +1147,12 @@ async function executeGithubWriteAction(
     const created = putRes.status === 201;
     return {
       ok: true,
-      summary: `تم ${created ? "إنشاء" : "تحديث"} الملف ${args.path} على الفرع ${args.branch} في ${canonicalFullName}`,
+      summary: `تم ${created ? "إنشاء" : "تحديث"} الملف ${normalizedPath} على الفرع ${args.branch} في ${canonicalFullName}`,
       data: {
         ok: true,
         repo: canonicalFullName,
         branch: args.branch,
-        path: args.path,
+        path: normalizedPath,
         created,
         commitSha,
         commitUrl,
@@ -1171,16 +1173,25 @@ async function executeGithubWriteAction(
     };
   }
 
+  const finalizedPr = finalizeGithubWriteRequestBody(
+    frozenPayload,
+    { defaultBranch: resolvedBase },
+    ctx.env,
+  );
+  if (!finalizedPr.ok) {
+    return {
+      ok: false,
+      errorCode: finalizedPr.failure.errorCode,
+      summary: sanitizeErrorText(finalizedPr.failure.summary, 280, ctx.env),
+      error: sanitizeErrorText(finalizedPr.failure.error, 500, ctx.env),
+      retryable: false,
+    };
+  }
+
   const prResOut = await ghRequest({
     url: `${canonicalRepoBase}/pulls`,
     method: "POST",
-    body: {
-      title: args.title,
-      head: args.head,
-      base: resolvedBase,
-      ...(args.body !== undefined ? { body: args.body } : {}),
-      draft: args.draft,
-    },
+    rawBodyJson: finalizedPr.bodyJson,
     isWriteRequest: true,
   });
   if (!prResOut.ok) return prResOut.result;

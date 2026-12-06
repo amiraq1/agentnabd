@@ -1,7 +1,18 @@
-import { createHash } from "node:crypto";
+import path from "node:path";
 import { redactSecretsInText, sanitizeErrorText } from "../chat.server.ts";
 import { truncateUtf8Safe, utf8ByteLength } from "../context.ts";
 import { z } from "zod";
+import {
+  SecretGateBlockedError,
+  finalizeGithubWriteRequestBody,
+  isSensitiveNormalizedPath,
+  normalizeAndValidateRepoPath,
+  prepareGithubWritePayload,
+  scanTextForSecrets,
+  type FrozenGithubWritePayload,
+} from "./secret-gate.server.ts";
+
+export { SecretGateBlockedError, type FrozenGithubWritePayload };
 
 export const GITHUB_API_BASE_URL = "https://api.github.com";
 export const GITHUB_API_VERSION = "2022-11-28";
@@ -64,8 +75,6 @@ const READ_OWNER_RE = /^[a-zA-Z0-9._-]{1,60}$/;
 const REPO_NAME_RE = /^[A-Za-z0-9._-]{1,100}$/;
 const BRANCH_ASCII_RE = /^[A-Za-z0-9._/-]+$/;
 const GIT_SHA_RE = /^[A-Za-z0-9_-]{1,128}$/;
-const GITHUB_SECRET_SHAPE_RE =
-  /(?<![A-Za-z0-9])(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]+/i;
 
 function hasControlChars(text: string, allowLineControls = false): boolean {
   for (let i = 0; i < text.length; i += 1) {
@@ -166,23 +175,44 @@ export function validateGithubFilePath(
   ) {
     return { ok: false, reason: "مسار الملف غير صالح (شرطة مائلة أو أحرف تحكم غير مسموحة)" };
   }
-  const segments = filePath.split("/");
+  const rawSegments = filePath.split("/");
   if (
-    segments.some(
-      (s) => !s || s === "." || s === ".." || s.toLowerCase() === ".git",
+    rawSegments.some(
+      (s) => !s || s === ".." || s.toLowerCase() === ".git",
     )
   ) {
+    return { ok: false, reason: "مسار الملف يحتوي على مقطع محظور (.. أو .git)" };
+  }
+  if (filePath === ".") {
+    return { ok: false, reason: "مسار الملف يحتوي على مقطع محظور (.)" };
+  }
+  let normalized = path.posix.normalize(filePath);
+  while (normalized.startsWith("./")) {
+    normalized = normalized.slice(2);
+  }
+  if (!normalized || normalized === "." || normalized === ".." || normalized.startsWith("../")) {
+    return { ok: false, reason: "مسار الملف غير صالح بعد التطبيع" };
+  }
+  const segments = normalized.split("/");
+  if (segments.some((s) => !s || s === "." || s === ".." || s.toLowerCase() === ".git")) {
     return { ok: false, reason: "مسار الملف يحتوي على مقطع محظور (. أو .. أو .git)" };
   }
-  return { ok: true, value: filePath, segments };
+  return { ok: true, value: normalized, segments };
 }
 
 export function isSensitiveGithubPath(filePath: string): boolean {
-  const checked = validateGithubFilePath(filePath);
-  if (!checked.ok) return false;
-  const first = checked.segments[0]?.toLowerCase();
-  const second = checked.segments[1]?.toLowerCase();
-  return first === ".github" && second === "workflows";
+  if (typeof filePath !== "string" || filePath.trim() === "") return false;
+  const checked = normalizeAndValidateRepoPath(filePath);
+  if (!checked.ok) {
+    if (checked.errorCode === "sensitive_path") return true;
+    const stripped = filePath
+      .replaceAll("\\", "/")
+      .split("/")
+      .filter((s) => s && s !== "." && s !== "..")
+      .join("/");
+    return isSensitiveNormalizedPath(stripped);
+  }
+  return isSensitiveNormalizedPath(checked.normalizedPath);
 }
 
 export function isProtectedBranchName(
@@ -250,11 +280,9 @@ export function containsGithubSecret(
   fields: readonly (string | undefined)[],
   env: NodeJS.ProcessEnv,
 ): boolean {
-  const runtimeToken = env.GITHUB_TOKEN?.trim();
   for (const field of fields) {
     if (typeof field !== "string" || field.length === 0) continue;
-    if (runtimeToken && field.includes(runtimeToken)) return true;
-    if (GITHUB_SECRET_SHAPE_RE.test(field)) return true;
+    if (!scanTextForSecrets(field, env).ok) return true;
   }
   return false;
 }
@@ -448,7 +476,7 @@ export function protectedBranchError(
 
 /**
  * Validate a parsed GitHub write call before approval and again before execution.
- * Follows the strict order: token present -> allowlist -> protected branch -> sensitive path -> payload size -> secrets.
+ * Follows the strict order: token present -> allowlist -> protected branch -> single secret & path gate.
  */
 export function validateGithubWritePreExecution(
   args: GitHubInput,
@@ -480,52 +508,14 @@ export function validateGithubWritePreExecution(
     }
   }
 
-  if (writeArgs.action === "upsert_file") {
-    if (isSensitiveGithubPath(writeArgs.path)) {
-      return writeFail(
-        "sensitive_path",
-        "مسار حساس محظور (.github/workflows)",
-        `التعديل على مسارات سير العمل (${writeArgs.path}) محظور أمنياً لحماية أسرار CI.`,
-        env,
-      );
-    }
-    const contentBytes = utf8ByteLength(writeArgs.content);
-    if (contentBytes > GITHUB_MAX_FILE_CONTENT_BYTES) {
-      return writeFail(
-        "payload_too_large",
-        "حجم محتوى الملف يتجاوز الحد الأقصى (256 KiB)",
-        `حجم المحتوى (${contentBytes} بايت UTF-8) يتجاوز الحد الأقصى المسموح (${GITHUB_MAX_FILE_CONTENT_BYTES} بايت).`,
-        env,
-      );
-    }
-    if (containsGithubSecret([writeArgs.content, writeArgs.message], env)) {
-      return writeFail(
-        "secret_in_content",
-        "تم رفض المحتوى لاحتوائه على سرّ أو رمز GitHub",
-        "تم اكتشاف رمز وصول أو نمط سرّ GitHub في content أو message. أزل الأسرار وحاول مجدداً.",
-        env,
-      );
-    }
-  } else if (writeArgs.action === "create_pull_request") {
-    if (writeArgs.body !== undefined) {
-      const bodyBytes = utf8ByteLength(writeArgs.body);
-      if (bodyBytes > GITHUB_MAX_PR_BODY_BYTES) {
-        return writeFail(
-          "payload_too_large",
-          "وصف طلب السحب يتجاوز الحد الأقصى (16 KiB)",
-          `حجم body (${bodyBytes} بايت UTF-8) يتجاوز الحد الأقصى المسموح (${GITHUB_MAX_PR_BODY_BYTES} بايت).`,
-          env,
-        );
-      }
-    }
-    if (containsGithubSecret([writeArgs.title, writeArgs.body], env)) {
-      return writeFail(
-        "secret_in_content",
-        "تم رفض طلب السحب لاحتوائه على سرّ أو رمز GitHub",
-        "تم اكتشاف رمز وصول أو نمط سرّ GitHub في title أو body. أزل الأسرار وحاول مجدداً.",
-        env,
-      );
-    }
+  const gated = prepareGithubWritePayload(writeArgs, env);
+  if (!gated.ok) {
+    return writeFail(
+      gated.failure.errorCode,
+      gated.failure.summary,
+      gated.failure.error,
+      env,
+    );
   }
 
   return null;
@@ -569,9 +559,15 @@ export function neutralizeControlAndBidiChars(
   options?: { preserveNewlines?: boolean },
 ): string {
   const preserveNewlines = options?.preserveNewlines === true;
-  const source = preserveNewlines ? text.replace(/\r\n/g, "\n") : text;
   let out = "";
-  for (const ch of source) {
+  const chars = [...text];
+  for (let i = 0; i < chars.length; i += 1) {
+    const ch = chars[i]!;
+    if (preserveNewlines && ch === "\r" && chars[i + 1] === "\n") {
+      out += "\r\n";
+      i += 1;
+      continue;
+    }
     const cp = ch.codePointAt(0)!;
     if (isSpoofingOrControlCodePoint(cp, preserveNewlines)) {
       out += formatVisibleEscape(cp);
@@ -588,24 +584,26 @@ function scrubAndNeutralizeSingleLine(text: string, env: NodeJS.ProcessEnv, maxC
   return neutralized.length > maxChars ? `${neutralized.slice(0, maxChars)}…` : neutralized;
 }
 
-function buildBoundedMultilinePreview(
+function neutralizeDisplaySingleLine(text: string, maxChars = 400): string {
+  const neutralized = neutralizeControlAndBidiChars(text, { preserveNewlines: false });
+  return neutralized.length > maxChars ? `${neutralized.slice(0, maxChars)}…` : neutralized;
+}
+
+function buildBoundedMultilinePreviewFromFrozen(
   raw: string,
-  env: NodeJS.ProcessEnv,
   maxBytes: number,
   maxLines?: number,
 ): { text: string; truncated: boolean } {
-  const normalized = raw.replace(/\r\n/g, "\n");
   let linesTruncated = false;
-  let working = normalized;
+  let working = raw;
   if (maxLines !== undefined) {
-    const lines = normalized.split("\n");
+    const lines = raw.split(/\r?\n/);
     if (lines.length > maxLines) {
       working = lines.slice(0, maxLines).join("\n");
       linesTruncated = true;
     }
   }
-  const redacted = redactSecretsInText(working, env);
-  const neutralized = neutralizeControlAndBidiChars(redacted, { preserveNewlines: true });
+  const neutralized = neutralizeControlAndBidiChars(working, { preserveNewlines: true });
   const byteTrim = truncateUtf8Safe(neutralized, neutralized.length, maxBytes);
   return {
     text: byteTrim.text,
@@ -620,6 +618,51 @@ export interface GithubApprovalDisplay {
   preview: Record<string, unknown>;
 }
 
+function safeArgsFromFrozenPayload(payload: FrozenGithubWritePayload): Record<string, unknown> {
+  const src = payload.previewSource;
+  if (src.action === "create_branch") {
+    return {
+      action: src.action,
+      owner: neutralizeDisplaySingleLine(src.owner, 60),
+      repo: neutralizeDisplaySingleLine(src.repo, 120),
+      branch: neutralizeDisplaySingleLine(src.branch ?? "", 220),
+      ...(src.fromBranch
+        ? { fromBranch: neutralizeDisplaySingleLine(src.fromBranch, 220) }
+        : {}),
+    };
+  }
+  if (src.action === "upsert_file") {
+    return {
+      action: src.action,
+      owner: neutralizeDisplaySingleLine(src.owner, 60),
+      repo: neutralizeDisplaySingleLine(src.repo, 120),
+      branch: neutralizeDisplaySingleLine(src.branch ?? "", 220),
+      path: neutralizeDisplaySingleLine(src.path ?? "", 320),
+      message: neutralizeDisplaySingleLine(src.message ?? "", 260),
+      ...(src.sha ? { sha: neutralizeDisplaySingleLine(src.sha, 128) } : {}),
+      contentBytes: src.contentBytes ?? 0,
+      contentSha256: src.contentSha256 ?? "",
+      payloadSha256: payload.payloadSha256,
+    };
+  }
+  return {
+    action: src.action,
+    owner: neutralizeDisplaySingleLine(src.owner, 60),
+    repo: neutralizeDisplaySingleLine(src.repo, 120),
+    title: neutralizeDisplaySingleLine(src.title ?? "", 280),
+    head: neutralizeDisplaySingleLine(src.head ?? "", 220),
+    ...(src.base ? { base: neutralizeDisplaySingleLine(src.base, 220) } : {}),
+    draft: src.draft,
+    ...(src.bodyUtf8 !== undefined
+      ? {
+          bodyBytes: src.bodyBytes ?? utf8ByteLength(src.bodyUtf8),
+          bodyPreview: buildBoundedMultilinePreviewFromFrozen(src.bodyUtf8, 256).text,
+        }
+      : {}),
+    payloadSha256: payload.payloadSha256,
+  };
+}
+
 export function sanitizeGithubArgsForEvents(
   args: GitHubInput,
   env: NodeJS.ProcessEnv,
@@ -632,57 +675,27 @@ export function sanitizeGithubArgsForEvents(
       ]),
     );
   }
-  const writeArgs = args as GitHubWriteInput;
-  if (writeArgs.action === "create_branch") {
-    return {
-      action: writeArgs.action,
-      owner: scrubAndNeutralizeSingleLine(writeArgs.owner, env, 60),
-      repo: scrubAndNeutralizeSingleLine(writeArgs.repo, env, 120),
-      branch: scrubAndNeutralizeSingleLine(writeArgs.branch, env, 220),
-      ...(writeArgs.fromBranch
-        ? { fromBranch: scrubAndNeutralizeSingleLine(writeArgs.fromBranch, env, 220) }
-        : {}),
-    };
+  const gated = prepareGithubWritePayload(args as GitHubWriteInput, env);
+  if (!gated.ok) {
+    throw new SecretGateBlockedError(
+      gated.failure.errorCode,
+      gated.failure.rule,
+      gated.failure.summary,
+    );
   }
-  if (writeArgs.action === "upsert_file") {
-    const contentBytes = utf8ByteLength(writeArgs.content);
-    const contentSha256 = createHash("sha256").update(writeArgs.content, "utf8").digest("hex");
-    return {
-      action: writeArgs.action,
-      owner: scrubAndNeutralizeSingleLine(writeArgs.owner, env, 60),
-      repo: scrubAndNeutralizeSingleLine(writeArgs.repo, env, 120),
-      branch: scrubAndNeutralizeSingleLine(writeArgs.branch, env, 220),
-      path: scrubAndNeutralizeSingleLine(writeArgs.path, env, 320),
-      message: scrubAndNeutralizeSingleLine(writeArgs.message, env, 260),
-      ...(writeArgs.sha ? { sha: scrubAndNeutralizeSingleLine(writeArgs.sha, env, 128) } : {}),
-      contentBytes,
-      contentSha256,
-    };
-  }
-  return {
-    action: writeArgs.action,
-    owner: scrubAndNeutralizeSingleLine(writeArgs.owner, env, 60),
-    repo: scrubAndNeutralizeSingleLine(writeArgs.repo, env, 120),
-    title: scrubAndNeutralizeSingleLine(writeArgs.title, env, 280),
-    head: scrubAndNeutralizeSingleLine(writeArgs.head, env, 220),
-    ...(writeArgs.base ? { base: scrubAndNeutralizeSingleLine(writeArgs.base, env, 220) } : {}),
-    draft: writeArgs.draft,
-    ...(writeArgs.body !== undefined
-      ? {
-          bodyBytes: utf8ByteLength(writeArgs.body),
-          bodyPreview: buildBoundedMultilinePreview(writeArgs.body, env, 256).text,
-        }
-      : {}),
-  };
+  return safeArgsFromFrozenPayload(gated.payload);
 }
 
-export function buildGithubApprovalDisplay(
-  args: GitHubInput,
+/**
+ * Render the approval display & preview strictly from an already-gated
+ * `FrozenGithubWritePayload` (which shares its exact `serializedBody` with HTTP execution).
+ */
+export function renderGithubWritePreview(
+  payload: FrozenGithubWritePayload,
   env: NodeJS.ProcessEnv,
   baseReason: string,
-): GithubApprovalDisplay | null {
-  if (!isGithubWriteAction(args)) return null;
-  const writeArgs = args as GitHubWriteInput;
+): GithubApprovalDisplay {
+  const src = payload.previewSource;
   const allowlist = parseGithubWriteAllowlist(env.NABD_GITHUB_WRITE_ALLOWLIST);
   const allowlistState = !allowlist.configured
     ? "not configured"
@@ -690,10 +703,10 @@ export function buildGithubApprovalDisplay(
       ? "configured (matched)"
       : "misconfigured";
 
-  const safeOwner = scrubAndNeutralizeSingleLine(writeArgs.owner, env, 60);
-  const safeRepoName = scrubAndNeutralizeSingleLine(writeArgs.repo, env, 120);
+  const safeOwner = neutralizeDisplaySingleLine(src.owner, 60);
+  const safeRepoName = neutralizeDisplaySingleLine(src.repo, 120);
   const safeRepo = `${safeOwner}/${safeRepoName}`;
-  const safeArgs = sanitizeGithubArgsForEvents(writeArgs, env);
+  const safeArgs = safeArgsFromFrozenPayload(payload);
   const safeReason = scrubAndNeutralizeSingleLine(
     `${baseReason} (allowlist: ${allowlistState})`,
     env,
@@ -703,60 +716,55 @@ export function buildGithubApprovalDisplay(
   let preview: Record<string, unknown>;
   let commandSummary: string;
 
-  if (writeArgs.action === "create_branch") {
-    const branch = scrubAndNeutralizeSingleLine(writeArgs.branch, env, 220);
-    const fromBranch = writeArgs.fromBranch
-      ? scrubAndNeutralizeSingleLine(writeArgs.fromBranch, env, 220)
+  if (src.action === "create_branch") {
+    const branch = neutralizeDisplaySingleLine(src.branch ?? "", 220);
+    const fromBranch = src.fromBranch
+      ? neutralizeDisplaySingleLine(src.fromBranch, 220)
       : "(default branch)";
     preview = {
       action: "create_branch",
       repo: safeRepo,
       branch,
       fromBranch,
+      payloadSha256: payload.payloadSha256,
       allowlist: allowlistState,
     };
     commandSummary = `github.create_branch(${safeRepo}: ${branch} <- ${fromBranch})`;
-  } else if (writeArgs.action === "upsert_file") {
-    const branch = scrubAndNeutralizeSingleLine(writeArgs.branch, env, 220);
-    const filePath = scrubAndNeutralizeSingleLine(writeArgs.path, env, 320);
-    const message = scrubAndNeutralizeSingleLine(writeArgs.message, env, 260);
-    const contentBytes = utf8ByteLength(writeArgs.content);
-    const contentSha256 = createHash("sha256").update(writeArgs.content, "utf8").digest("hex");
-    const contentPrev = buildBoundedMultilinePreview(
-      writeArgs.content,
-      env,
+  } else if (src.action === "upsert_file") {
+    const branch = neutralizeDisplaySingleLine(src.branch ?? "", 220);
+    const filePath = neutralizeDisplaySingleLine(src.path ?? "", 320);
+    const message = neutralizeDisplaySingleLine(src.message ?? "", 260);
+    const contentBytes = src.contentBytes ?? 0;
+    const contentSha256 = src.contentSha256 ?? "";
+    const contentPrev = buildBoundedMultilinePreviewFromFrozen(
+      src.contentUtf8 ?? "",
       GITHUB_APPROVAL_CONTENT_PREVIEW_MAX_BYTES,
       GITHUB_APPROVAL_CONTENT_PREVIEW_MAX_LINES,
     );
-    const mode = writeArgs.sha ? "update" : "create";
+    const mode = src.sha ? "update" : "create";
     preview = {
       action: "upsert_file",
       repo: safeRepo,
       branch,
       path: filePath,
       mode,
-      ...(writeArgs.sha ? { sha: scrubAndNeutralizeSingleLine(writeArgs.sha, env, 128) } : {}),
+      ...(src.sha ? { sha: neutralizeDisplaySingleLine(src.sha, 128) } : {}),
       message,
       contentBytes,
       contentSha256,
+      payloadSha256: payload.payloadSha256,
       contentPreview: contentPrev.text,
       truncated: contentPrev.truncated,
       allowlist: allowlistState,
     };
     commandSummary = `github.upsert_file(${safeRepo}@${branch} ${mode} ${filePath}, ${contentBytes}B)`;
   } else {
-    const title = scrubAndNeutralizeSingleLine(writeArgs.title, env, 280);
-    const head = scrubAndNeutralizeSingleLine(writeArgs.head, env, 220);
-    const base = writeArgs.base
-      ? scrubAndNeutralizeSingleLine(writeArgs.base, env, 220)
-      : "(default branch)";
+    const title = neutralizeDisplaySingleLine(src.title ?? "", 280);
+    const head = neutralizeDisplaySingleLine(src.head ?? "", 220);
+    const base = src.base ? neutralizeDisplaySingleLine(src.base, 220) : "(default branch)";
     const bodyPrev =
-      writeArgs.body !== undefined
-        ? buildBoundedMultilinePreview(
-            writeArgs.body,
-            env,
-            GITHUB_APPROVAL_BODY_PREVIEW_MAX_BYTES,
-          )
+      src.bodyUtf8 !== undefined
+        ? buildBoundedMultilinePreviewFromFrozen(src.bodyUtf8, GITHUB_APPROVAL_BODY_PREVIEW_MAX_BYTES)
         : null;
     preview = {
       action: "create_pull_request",
@@ -765,22 +773,40 @@ export function buildGithubApprovalDisplay(
       head,
       base,
       headToBase: `${head} -> ${base}`,
-      draft: writeArgs.draft,
-      ...(bodyPrev
-        ? { bodyPreview: bodyPrev.text, bodyTruncated: bodyPrev.truncated }
-        : {}),
+      draft: src.draft,
+      payloadSha256: payload.payloadSha256,
+      ...(bodyPrev ? { bodyPreview: bodyPrev.text, bodyTruncated: bodyPrev.truncated } : {}),
       allowlist: allowlistState,
     };
-    commandSummary = `github.create_pull_request(${safeRepo}: ${head} -> ${base}, draft=${String(writeArgs.draft)})`;
+    commandSummary = `github.create_pull_request(${safeRepo}: ${head} -> ${base}, draft=${String(src.draft)})`;
   }
 
   return {
-    command: scrubAndNeutralizeSingleLine(commandSummary, env, 240),
+    command: neutralizeDisplaySingleLine(commandSummary, 240),
     reason: safeReason,
     validatedArgs: safeArgs,
     preview,
   };
 }
+
+export function buildGithubApprovalDisplay(
+  args: GitHubInput,
+  env: NodeJS.ProcessEnv,
+  baseReason: string,
+): GithubApprovalDisplay | null {
+  if (!isGithubWriteAction(args)) return null;
+  const gated = prepareGithubWritePayload(args as GitHubWriteInput, env);
+  if (!gated.ok) {
+    throw new SecretGateBlockedError(
+      gated.failure.errorCode,
+      gated.failure.rule,
+      gated.failure.summary,
+    );
+  }
+  return renderGithubWritePreview(gated.payload, env, baseReason);
+}
+
+export { finalizeGithubWriteRequestBody, prepareGithubWritePayload };
 
 /**
  * Enforce `GITHUB_APPROVAL_PAYLOAD_MAX_BYTES` (8 KiB) on the approval payload

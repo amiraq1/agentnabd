@@ -83,6 +83,7 @@ export interface ApprovalGatePreview {
   message?: string;
   contentBytes?: number;
   contentSha256?: string;
+  payloadSha256?: string;
   contentPreview?: string;
   truncated?: boolean;
   title?: string;

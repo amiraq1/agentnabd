@@ -128,6 +128,7 @@ export function sanitizeApprovalGatePreview(
     ["sha", 160, true],
     ["message", 600, true],
     ["contentSha256", 128, true],
+    ["payloadSha256", 128, true],
     ["title", 400, true],
     ["head", 260, true],
     ["base", 260, true],

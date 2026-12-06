@@ -1,4 +1,8 @@
 import { z } from "zod";
+import {
+  extractDatabaseUrlSecrets,
+  isSensitiveSecretEnvKey,
+} from "./agent/secret-gate.server.ts";
 import { validateSafeHttpsUrlSyntax } from "./agent/ssrf.server.ts";
 import {
   authorizeApiRequest,
@@ -410,9 +414,6 @@ const SENSITIVE_QUERY_KEYS = new Set([
 ]);
 
 const MIN_SECRET_REDACTION_LENGTH = 8;
-const SENSITIVE_ENV_KEY_RE =
-  /(?:^|_)(?:KEY|TOKEN|SECRET|PASSWORD|PASS|AUTH_TOKEN|AUTH_KEY|AUTH_SECRET|CREDENTIAL|CREDENTIALS|PRIVATE_KEY|API_KEY)$|^DATABASE_URL$/i;
-const PUBLIC_ENV_PREFIX_RE = /^(?:VITE_|NEXT_PUBLIC_|PUBLIC_)/i;
 const BENIGN_NON_SECRET_VALUES = new Set([
   "true",
   "false",
@@ -424,14 +425,6 @@ const BENIGN_NON_SECRET_VALUES = new Set([
   "production",
 ]);
 
-function isSensitiveSecretEnvKey(key: string): boolean {
-  if (!key || PUBLIC_ENV_PREFIX_RE.test(key)) return false;
-  return (
-    (SECRET_ENV_KEYS as readonly string[]).includes(key) ||
-    SENSITIVE_ENV_KEY_RE.test(key)
-  );
-}
-
 export function collectKnownSecrets(
   extraSecrets?: NodeJS.ProcessEnv | readonly string[],
 ): string[] {
@@ -442,14 +435,23 @@ export function collectKnownSecrets(
     if (BENIGN_NON_SECRET_VALUES.has(trimmed.toLowerCase())) return;
     secrets.add(trimmed);
   };
+  const addEnvEntry = (key: string, val: string | undefined) => {
+    if (!isSensitiveSecretEnvKey(key)) return;
+    addSecret(val);
+    if (val && key.toUpperCase() === "DATABASE_URL") {
+      for (const piece of extractDatabaseUrlSecrets(val)) {
+        addSecret(piece);
+      }
+    }
+  };
   for (const [key, val] of Object.entries(process.env)) {
-    if (isSensitiveSecretEnvKey(key)) addSecret(val);
+    addEnvEntry(key, val);
   }
   if (Array.isArray(extraSecrets)) {
     for (const s of extraSecrets) addSecret(s);
   } else if (extraSecrets && typeof extraSecrets === "object") {
     for (const [key, val] of Object.entries(extraSecrets)) {
-      if (isSensitiveSecretEnvKey(key)) addSecret(val);
+      addEnvEntry(key, val);
     }
   }
   return [...secrets].sort((a, b) => b.length - a.length);
