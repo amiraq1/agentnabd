@@ -477,6 +477,7 @@ describe("MCP Registry Isolation, Sanitization & Streamable HTTP Lifecycle", () 
       endpoint: "https://mcp.example.invalid/mcp",
       fetchImpl: fakeMcpFetch,
       signal: new AbortController().signal,
+      allowedTools: ["lookup_doc", "search_notes"],
     });
     assert.equal(listed.truncatedPagination, false);
     assert.equal(listed.tools.length, 2);
@@ -503,12 +504,13 @@ describe("MCP Registry Isolation, Sanitization & Streamable HTTP Lifecycle", () 
       baseRegistry: createToolRegistry(),
       descriptors: [...listed.tools, listed.tools[0]!, nativeCollide],
       endpointByServerId: { docs: "https://mcp.example.invalid/mcp" },
+      serverAllowlist: { docs: ["lookup_doc", "search_notes"] },
       onCollision: (msg) => collisions.push(msg),
     });
 
-    assert.ok(collisions.some((m) => m.includes("collision")));
+    assert.ok(collisions.some((m) => m.includes("collision") || m.includes("rejected")));
     assert.ok(collisions.some((m) => m.includes("duplicate")));
-    const mcpTool = merged["mcp_docs__lookup_doc"];
+    const mcpTool = merged["mcp.docs.lookup_doc"];
     assert.ok(mcpTool);
     // Untrusted annotations must NEVER bypass fail-closed defaults!
     assert.equal(mcpTool.defaultPolicy, "ask");

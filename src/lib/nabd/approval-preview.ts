@@ -134,6 +134,12 @@ export function sanitizeApprovalGatePreview(
     ["base", 260, true],
     ["headToBase", 540, true],
     ["allowlist", 64, true],
+    ["command", 128, true],
+    ["args", 300, true],
+    ["cwd", 256, true],
+    ["mcpServer", 64, true],
+    ["mcpTool", 128, true],
+    ["metadataHash", 128, true],
   ];
 
   for (const [key, limit, singleLine] of stringSpecs) {
@@ -252,6 +258,8 @@ function resolveActionLabel(action: string | null, mode?: string): string {
     return "تعديل أو إنشاء ملف";
   }
   if (action === "create_pull_request") return "إنشاء طلب سحب (PR)";
+  if (action === "terminal_exec") return "تنفيذ أمر طرفية معزول";
+  if (action === "mcp_call") return "استدعاء أداة MCP معزولة";
   return "معاينة العملية";
 }
 
@@ -314,6 +322,20 @@ export function buildApprovalPreviewViewModel(
     const draftNote =
       typeof preview.draft === "boolean" ? (preview.draft ? "مسودة" : "جاهز") : "";
     summaryParts = [preview.repo ?? "", refs, draftNote];
+  } else if (action === "terminal_exec") {
+    summaryParts = [
+      typeof preview.command === "string" ? preview.command : "",
+      typeof preview.args === "string" ? preview.args : "",
+      typeof preview.cwd === "string" ? `cwd=${preview.cwd}` : "",
+    ];
+  } else if (action === "mcp_call") {
+    summaryParts = [
+      typeof preview.mcpServer === "string" && typeof preview.mcpTool === "string"
+        ? `mcp.${preview.mcpServer}.${preview.mcpTool}`
+        : typeof preview.mcpTool === "string"
+          ? preview.mcpTool
+          : "",
+    ];
   } else {
     summaryParts = [
       preview.repo ?? "",

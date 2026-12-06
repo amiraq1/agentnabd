@@ -56,7 +56,9 @@ npm run release                       # تشغيل الترحيلات عبر db:
 | `LOCAL_LLM_BASE_URL` / `LOCAL_LLM_MODEL` / `LOCAL_LLM_API_KEY` | لا | نموذج محلي معزول تماماً عن السحابة (`LOCAL_LLM_SUPPORTS_TOOLS=true\|false` لضبط الأدوات حسب الخادم) |
 | `TAVILY_API_KEY` / `FIRECRAWL_API_KEY` / `GITHUB_TOKEN` | لا | أدوات البحث والويب (خادم فقط) وGitHub عبر GitHub App أو Fine-grained PAT بصلاحيات `Contents` و`Pull requests` فقط |
 | `NABD_GITHUB_WRITE_ALLOWLIST` | **نعم في الإنتاج** | قائمة `owner/repo[,owner/repo]` المسموح بالكتابة إليها (غيابها في الإنتاج أو سوء تنسيقها يعطّل كل الكتابات fail-closed) |
-| `UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN` | **نعم لموافقات الإنتاج** | محدد الطلبات الموزّع (fail-closed `503` لـ `agent_approve`/`github_write`، وfail-open احتياطي لـ `chat`) |
+| `NABD_MCP_SERVERS_ALLOWLIST` / `NABD_MCP_SERVER_URLS` | لا | خريطة JSON صريحة لخوادم MCP وأدواتها المسموحة (`mcp.<server>.<tool>`)؛ غيابها يعطّل اكتشاف/تنفيذ MCP كلياً (fail-closed) |
+| `NABD_TERMINAL_ENABLED` / `NABD_TERMINAL_ALLOWLIST` | لا | تفعيل الطرفية محلياً (معطّلة افتراضياً ومحظورة دائماً في Vercel/Serverless) بقائمة أوامر حرفية بدون Shell |
+| `UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN` | **نعم لموافقات الإنتاج** | محدد الطلبات الموزّع (fail-closed `503` لـ `agent_approve`/`github_write`/`mcp_call`/`terminal_exec`، وfail-open احتياطي لـ `chat`) |
 | `NABD_TRUST_PROXY` / `NABD_ALLOWED_ORIGINS` | لا | الثقة بترويسات البروكسي والأصول المسموحة |
 
 ## نماذج الوكيل ومزوّدو الأدوات
@@ -84,6 +86,21 @@ node scripts/setup-main-ruleset.mjs --print --repo amiraq1/agentnabd
 # للتطبيق عند توفر صلاحية إدارية:
 node scripts/setup-main-ruleset.mjs --apply --repo amiraq1/agentnabd
 ```
+
+## أدوات MCP المعزولة (`mcp.<server>.<tool>`) والطرفية المعزولة
+
+### 1) أدوات MCP المعزولة (`mcp.<server>.<tool>`)
+
+- **قائمة سماح صريحة لكل خادم (Fail-Closed):** عرّف `NABD_MCP_SERVERS_ALLOWLIST` ككائن JSON يربط كل خادم مصرح به بقائمة أدواته المسموحة (`{"docs":{"url":"https://mcp.example.com/mcp","allowedTools":["lookup_doc"]}}` أو `{"docs":["lookup_doc"]}` مع `NABD_MCP_SERVER_URLS`). عند غياب القائمة أو فراغها أو وجود `*` لا تُكتشف ولا تُعرض ولا تُنفَّذ أي أداة MCP.
+- **تسمية معيارية ومنع التصادم:** تُسجَّل وتُعرَض الأدوات المسموحة للـ LLM بالصيغة الصارمة `mcp.<server>.<tool>` فقط، وتُرفض الأسماء غير المطابقة أو المتصادمة مع الأدوات المحلية أو خوادم أخرى.
+- **موافقة ذرّية + فحص أسرار + كشف الانحراف (Drift):** تخضع كل أداة MCP لموافقة خادمية ذرّية عبر جدول `approvals` افتراضياً (يُمنع الاعتماد على `annotations.readOnlyHint` لتجاوز الموافقة)، وتُفحص الوسائط عبر بوابة الأسرار قبل الإدراج في `approvals`، ويُطبَّق محدد الطلبات الموزّع (`mcp_call`، fail-closed `503` عند تعذّر Upstash)، مع التحقق من عدم تغيّر `metadataHash` بين لحظة الموافقة ولحظة التنفيذ.
+- **محتوى غير موثوق وSSRF:** تُعقَّم أوصاف الأدوات ومخططات `inputSchema` ضد Tool Poisoning (`$ref`، `examples`، تعليمات النظام، ووسوم كسر التأطير)، وتُحجب الأسرار من المخرجات وتُغلَّف داخل `<untrusted_tool_output>` مع الحفاظ على SSRF/DNS pinning و`MCP_MAX_RESPONSE_BYTES`.
+
+### 2) أداة الطرفية المعزولة (`terminal`)
+
+- **معطّلة افتراضياً ومحظورة في Serverless:** تبقى الطرفية معطّلة افتراضياً (`off` / `not_implemented`) ولا تُفعَّل إلا عند ضبط `NABD_TERMINAL_ENABLED=true` مع قائمة غير فارغة في `NABD_TERMINAL_ALLOWLIST`. في بيئات Serverless/Vercel (`VERCEL=1` أو ما يعادلها) تُحجب الطرفية دائماً (fail-closed) حتى عند ضبط المتغيرات.
+- **تنفيذ بلا Shell وعزل البيئة والمسار:** يُنفَّذ الأمر الحرفي المدرج في `NABD_TERMINAL_ALLOWLIST` عبر `spawn(..., { shell: false })` مع مصفوفة `args` منفصلة ورفض أي حقن Shell (`;`, `&&`, `|`, `$(...)`, `` `...` ``) أو مفسّرات Shell (`sh`/`bash`). تحصل العملية الفرعية على قائمة بيئة دنيا فقط (`PATH`, `LANG`, `LC_ALL`, `TZ`) دون `DATABASE_URL` أو أي مفاتيح من `process.env`، ويُقيَّد `cwd` والوسائط داخل جذر مساحة العمل مع منع `..` و`symlinks` و`.env*` و`.github/workflows/**`.
+- **موافقة إلزامية وحدود الموارد:** يخضع كل استدعاء للطرفية دائماً للموافقة الخادمية الذرّية ومحدد الطلبات الموزّع (`terminal_exec`، fail-closed `503`)، مع مهلة تنفيذ قصوى وإلغاء فوري عبر `AbortSignal` (`SIGTERM` ثم `SIGKILL`) وسقف لحجم المخرجات وفحص الأسرار وتغليف المخرجات داخل `<untrusted_tool_output>`.
 
 ## ملاحظات معمارية
 
