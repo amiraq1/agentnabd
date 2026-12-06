@@ -2,15 +2,18 @@ import {
   ChatPayloadSchema,
   MAX_BODY_BYTES,
   authorizeApiRequest,
-  buildRateLimitKey,
   buildUpstreamMessages,
-  createSlidingWindowRateLimiter,
   extractClientIp,
   isJsonContentType,
   isSameOriginRequest,
   readBoundedJson,
   type RateLimiter,
 } from "./chat.server.ts";
+import {
+  checkEndpointRateLimit,
+  defaultOperationRateLimiter,
+  type OperationRateLimiter,
+} from "./ratelimit.server.ts";
 import {
   CLOUD_FALLBACKS,
   CLOUD_MODEL_MAP,
@@ -28,12 +31,10 @@ export { CLOUD_FALLBACKS, CLOUD_MODEL_MAP };
 
 const PLAIN = { "content-type": "text/plain; charset=utf-8" };
 
-const defaultRateLimiter = createSlidingWindowRateLimiter();
-
 export interface ChatHandlerDeps {
   env?: NodeJS.ProcessEnv;
   fetchImpl?: typeof fetch;
-  rateLimiter?: RateLimiter;
+  rateLimiter?: RateLimiter | OperationRateLimiter;
   timeouts?: UpstreamTimeouts;
   agentDeps?: AgentEngineDeps;
 }
@@ -44,7 +45,6 @@ export async function handleChatPost(
 ): Promise<Response> {
   const env = deps.env ?? process.env;
   const fetchImpl = deps.fetchImpl ?? fetch;
-  const rateLimiter = deps.rateLimiter ?? defaultRateLimiter;
 
   if (!isSameOriginRequest(request, env)) {
     return new Response("تم رفض الطلب: غير مسموح بالطلبات عبر النطاقات أو دون Origin صالح.", {
@@ -72,11 +72,24 @@ export async function handleChatPost(
     });
   }
 
-  // NABD-006 / H2: الحصة مرتبطة بالهوية المصادق عليها + IP موثوق، وبمفتاح
-  // صريح لا يتداخل مع حصص نقطة أخرى أو هوية أخرى أو IP غير موثوق.
+  // NABD-006 / Phase 3: الحصة مرتبطة بالهوية المصادق عليها + IP موثوق + العملية،
+  // مع سقوط احتياطي محكوم لـ chat عند تعذّر Upstash.
   const clientIp = extractClientIp(request, env);
-  const limit = rateLimiter.check(buildRateLimitKey("chat", auth.subjectId, clientIp));
+  const limit = await checkEndpointRateLimit({
+    operation: "chat",
+    subjectId: auth.subjectId,
+    clientIp,
+    env,
+    rateLimiter: deps.rateLimiter,
+    defaultLimiter: defaultOperationRateLimiter,
+  });
   if (!limit.allowed) {
+    if (limit.serviceUnavailable) {
+      return new Response(limit.reason ?? "خدمة تحديد المعدل غير متاحة مؤقتاً.", {
+        status: 503,
+        headers: PLAIN,
+      });
+    }
     return new Response("تم تجاوز حد الطلبات المسموح — حاول بعد قليل.", {
       status: 429,
       headers: {
@@ -115,10 +128,8 @@ export async function handleChatPost(
         toolPolicies[id] = "auto";
       }
     }
-    // مفتاح Firecrawl ورابط Parallel MCP يصلان مع الطلب فقط (من إعدادات المتصفح)
-    // ولا يُحفظان على الخادم؛ يُمرَّران لسياق الأدوات عبر env لهذا الطلب حصراً،
-    // فوق أي قيمة في البيئة.
-    const firecrawlKey = validated.data.firecrawlApiKey?.trim();
+    // رابط Parallel MCP يصل من إعدادات وضع الوكيل فقط؛ أما FIRECRAWL_API_KEY
+    // فيُقرأ حصرياً من متغيرات بيئة الخادم ولا يُقبل من المتصفح.
     const parallelMcpUrl = validated.data.parallelMcpUrl?.trim();
     const agentDeps = {
       env,
@@ -126,14 +137,12 @@ export async function handleChatPost(
       timeouts: deps.timeouts,
       ...deps.agentDeps,
     };
-    const effectiveEnv =
-      firecrawlKey || parallelMcpUrl
-        ? {
-            ...(agentDeps.env ?? env),
-            ...(firecrawlKey ? { FIRECRAWL_API_KEY: firecrawlKey } : {}),
-            ...(parallelMcpUrl ? { PARALLEL_MCP_URL: parallelMcpUrl } : {}),
-          }
-        : (agentDeps.env ?? env);
+    const effectiveEnv = parallelMcpUrl
+      ? {
+          ...(agentDeps.env ?? env),
+          PARALLEL_MCP_URL: parallelMcpUrl,
+        }
+      : (agentDeps.env ?? env);
     agentDeps.env = effectiveEnv;
 
     const capability = resolveAgentModelCapability(requestedModelId, effectiveEnv);

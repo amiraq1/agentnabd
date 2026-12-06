@@ -7,13 +7,17 @@ import {
   getSessionStatus,
 } from "./auth.server.ts";
 import {
-  buildRateLimitKey,
-  createSlidingWindowRateLimiter,
   extractClientIp,
   isJsonContentType,
   isSameOriginRequest,
   readBoundedJson,
+  type RateLimiter,
 } from "./chat.server.ts";
+import {
+  checkEndpointRateLimit,
+  defaultOperationRateLimiter,
+  type OperationRateLimiter,
+} from "./ratelimit.server.ts";
 
 const JSON_HEADERS = {
   "content-type": "application/json; charset=utf-8",
@@ -22,12 +26,6 @@ const JSON_HEADERS = {
 
 const LoginBodySchema = z.object({
   token: z.string().trim().min(1).max(512),
-});
-
-const loginRateLimiter = createSlidingWindowRateLimiter({
-  maxRequests: 10,
-  windowMs: 60_000,
-  maxKeys: 1_000,
 });
 
 export async function handleSessionGet(
@@ -43,10 +41,12 @@ export async function handleSessionGet(
 
 export async function handleSessionPost(
   request: Request,
-  options?: { env?: NodeJS.ProcessEnv; limiter?: ReturnType<typeof createSlidingWindowRateLimiter> },
+  options?: {
+    env?: NodeJS.ProcessEnv;
+    limiter?: RateLimiter | OperationRateLimiter;
+  },
 ): Promise<Response> {
   const env = options?.env ?? process.env;
-  const limiter = options?.limiter ?? loginRateLimiter;
 
   if (!isSameOriginRequest(request, env)) {
     return new Response(JSON.stringify({ ok: false, error: "غير مسموح بالطلبات عبر النطاقات." }), {
@@ -75,12 +75,19 @@ export async function handleSessionPost(
 
   // لا هوية بعد لتسجيل الدخول؛ يُفصل المفتاح بالـ IP الموثوق فقط.
   const clientIp = extractClientIp(request, env);
-  const limit = limiter.check(buildRateLimitKey("login", "", clientIp));
+  const limit = await checkEndpointRateLimit({
+    operation: "login",
+    subjectId: "",
+    clientIp,
+    env,
+    rateLimiter: options?.limiter,
+    defaultLimiter: defaultOperationRateLimiter,
+  });
   if (!limit.allowed) {
     return new Response(
       JSON.stringify({ ok: false, error: "تم تجاوز محاولات تسجيل الدخول — حاول بعد قليل." }),
       {
-        status: 429,
+        status: limit.serviceUnavailable ? 503 : 429,
         headers: {
           ...JSON_HEADERS,
           "retry-after": String(limit.retryAfterSec),

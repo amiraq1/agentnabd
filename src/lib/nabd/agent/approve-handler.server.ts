@@ -2,14 +2,17 @@ import { z } from "zod";
 import {
   MAX_BODY_BYTES,
   authorizeApiRequest,
-  buildRateLimitKey,
-  createSlidingWindowRateLimiter,
   extractClientIp,
   isJsonContentType,
   isSameOriginRequest,
   readBoundedJson,
   type RateLimiter,
 } from "../chat.server.ts";
+import {
+  checkEndpointRateLimit,
+  defaultOperationRateLimiter,
+  type OperationRateLimiter,
+} from "../ratelimit.server.ts";
 import { resumeAgentApproval, type AgentEngineDeps } from "./engine.server.ts";
 
 const PLAIN = { "content-type": "text/plain; charset=utf-8" };
@@ -23,22 +26,16 @@ const ApproveSchema = z
   })
   .strict();
 
-const defaultRateLimiter = createSlidingWindowRateLimiter({
-  maxRequests: 30,
-  windowMs: 60_000,
-});
-
 export async function handleAgentApprovePost(
   request: Request,
   deps?: {
     env?: NodeJS.ProcessEnv;
-    rateLimiter?: RateLimiter;
+    rateLimiter?: RateLimiter | OperationRateLimiter;
     agentDeps?: AgentEngineDeps;
     nowMs?: number;
   },
 ): Promise<Response> {
   const env = deps?.env ?? process.env;
-  const rateLimiter = deps?.rateLimiter ?? defaultRateLimiter;
 
   if (!isSameOriginRequest(request, env)) {
     return new Response("تم رفض الطلب: غير مسموح بالطلبات عبر النطاقات.", {
@@ -63,8 +60,21 @@ export async function handleAgentApprovePost(
   }
 
   const clientIp = extractClientIp(request, env);
-  const limit = rateLimiter.check(buildRateLimitKey("approve", auth.subjectId, clientIp));
+  const limit = await checkEndpointRateLimit({
+    operation: "agent_approve",
+    subjectId: auth.subjectId,
+    clientIp,
+    env,
+    rateLimiter: deps?.rateLimiter,
+    defaultLimiter: defaultOperationRateLimiter,
+  });
   if (!limit.allowed) {
+    if (limit.serviceUnavailable) {
+      return new Response(
+        limit.reason ?? "خدمة تحديد المعدل غير متاحة؛ تم تعليق الموافقات مؤقتاً (fail-closed).",
+        { status: 503, headers: PLAIN },
+      );
+    }
     return new Response("تم تجاوز حد طلبات الموافقة المسموح.", {
       status: 429,
       headers: { ...PLAIN, "retry-after": String(limit.retryAfterSec) },
@@ -95,7 +105,12 @@ export async function handleAgentApprovePost(
     subjectId: auth.subjectId,
     decision: validated.data.decision,
     clientSignal: request.signal,
-    deps: { env, ...deps?.agentDeps },
+    deps: {
+      env,
+      clientIp,
+      rateLimiter: deps?.rateLimiter,
+      ...deps?.agentDeps,
+    },
     nowMs: deps?.nowMs,
   });
 

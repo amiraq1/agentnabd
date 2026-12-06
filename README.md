@@ -47,8 +47,9 @@ npm run build                         # vite build ثم db:migrate
 | `OPENAI_API_KEY` / `OPENAI_MODEL` | لا | اتصال مباشر بـ OpenAI لوضع الوكيل والمحادثة (الافتراضي الداعم للأدوات: `gpt-4o-mini`؛ راجع `OPENAI_SUPPORTS_TOOLS`) |
 | `UNOROUTER_API_KEY` / `UNOROUTER_BASE_URL` | لا | مزوّد المحادثة فقط (`دردشة فقط` — يُرفض في وضع الوكيل لفقدان تمرير الأدوات) |
 | `LOCAL_LLM_BASE_URL` / `LOCAL_LLM_MODEL` / `LOCAL_LLM_API_KEY` | لا | نموذج محلي معزول تماماً عن السحابة (`LOCAL_LLM_SUPPORTS_TOOLS=true\|false` لضبط الأدوات حسب الخادم) |
-| `TAVILY_API_KEY` / `GITHUB_TOKEN` | لا | أدوات البحث وGitHub (`GITHUB_TOKEN` إلزامي للكتابة بصلاحية Contents/PR فقط) |
-| `NABD_GITHUB_WRITE_ALLOWLIST` | لا | قائمة `owner/repo[,owner/repo]` المسموح بالكتابة إليها (أي صيغة خاطئة ترفض كل الكتابات) |
+| `TAVILY_API_KEY` / `FIRECRAWL_API_KEY` / `GITHUB_TOKEN` | لا | أدوات البحث والويب (خادم فقط) وGitHub عبر GitHub App أو Fine-grained PAT بصلاحيات `Contents` و`Pull requests` فقط |
+| `NABD_GITHUB_WRITE_ALLOWLIST` | **نعم في الإنتاج** | قائمة `owner/repo[,owner/repo]` المسموح بالكتابة إليها (غيابها في الإنتاج أو سوء تنسيقها يعطّل كل الكتابات fail-closed) |
+| `UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN` | **نعم لموافقات الإنتاج** | محدد الطلبات الموزّع (fail-closed `503` لـ `agent_approve`/`github_write`، وfail-open احتياطي لـ `chat`) |
 | `NABD_TRUST_PROXY` / `NABD_ALLOWED_ORIGINS` | لا | الثقة بترويسات البروكسي والأصول المسموحة |
 
 ## نماذج الوكيل ومزوّدو الأدوات
@@ -65,7 +66,17 @@ npm run build                         # vite build ثم db:migrate
 2. **الموافقة إلزامية دائماً:** كل عمليات الكتابة تمر عبر بوابة الموافقة الموقّعة (`ask`) حتى عند ضبط سياسة الأداة على `auto` (وتُرفض فوراً إذا كانت السياسة `off`).
 3. **الفروع والمسارات المحمية:** يُمنع استهداف `main`/`master` أو `default_branch` الفعلي أو مسارات `.github/workflows/**` أو تضمين أسرار/توكنات.
 4. **الحدود:** محتوى الملف ≤ `256 KiB` UTF-8، رسالة الاعتماد `1–500` حرفاً، عنوان PR ≤ `256` حرفاً، وصف PR ≤ `16 KiB`.
-5. **قائمة السماح (`NABD_GITHUB_WRITE_ALLOWLIST`):** عند تركها فارغة تعتمد الحماية على نطاق التوكن وبوابة الموافقة؛ وعند ضبطها يجب أن تكون `owner/repo[,owner/repo]` بدقة دون wildcards.
+5. **قائمة السماح (`NABD_GITHUB_WRITE_ALLOWLIST`) وأقل صلاحيات:** إلزامية في الإنتاج (تعطيل كامل fail-closed عند غيابها أو سوء تنسيقها)، ويجب استخدام GitHub App أو Fine-grained PAT مقيّد بمستودعات القائمة البيضاء مع صلاحيات `Contents` و`Pull requests` فقط دون `Workflows` أو `Administration`.
+
+### حماية الفرع `main` (GitHub Ruleset)
+
+يوفر السكربت [setup-main-ruleset.mjs](scripts/setup-main-ruleset.mjs) إعداد Ruleset جاهزًا لحماية `refs/heads/main` (إلزام PR بعدد مراجعات `0` للمطور الفردي، إلزام فحص CI `verify`، منع `force-push` ومنع حذف الفرع، و`bypass_actors: []`):
+
+```bash
+node scripts/setup-main-ruleset.mjs --print --repo amiraq1/agentnabd
+# للتطبيق عند توفر صلاحية إدارية:
+node scripts/setup-main-ruleset.mjs --apply --repo amiraq1/agentnabd
+```
 
 ## ملاحظات معمارية
 

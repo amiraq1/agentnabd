@@ -4,7 +4,13 @@ import net from "node:net";
 import { Readable } from "node:stream";
 import { z } from "zod";
 import type { Policy, ToolImplementationStatus, ToolInfo } from "../catalog.ts";
+import type { RateLimiter } from "../chat.server.ts";
 import { sanitizeErrorText } from "../chat.server.ts";
+import {
+  checkEndpointRateLimit,
+  defaultOperationRateLimiter,
+  type OperationRateLimiter,
+} from "../ratelimit.server.ts";
 import {
   callMcpTool,
   listMcpTools,
@@ -24,6 +30,7 @@ import {
   encodeGithubPathSegments,
   finalizeGithubWriteRequestBody,
   isGithubWriteAction,
+  isProductionEnvironment,
   isProtectedBranchName,
   isValidGithubRepo,
   isValidGithubWriteOwner,
@@ -71,6 +78,12 @@ export interface ToolExecutionContext {
   pinnedRequestImpl?: PinnedRequest;
   /** Optional executor progress callback (forwarded only on genuine executor/MCP progress). */
   onProgress?: (info: { message: string; progress?: number; total?: number }) => void;
+  /** Verified client IP forwarded from HTTP handler for operation ratelimit isolation. */
+  clientIp?: string | null;
+  /** Optional distributed/operation ratelimiter override. */
+  rateLimiter?: RateLimiter | OperationRateLimiter;
+  /** Set internally after `resumeAgentApproval` checks `github_write` ratelimit to avoid double-counting. */
+  githubWriteRateLimitChecked?: boolean;
 }
 
 export const ToolResultSchema = z.object({
@@ -791,6 +804,34 @@ async function executeGithubWriteAction(
 
   const staticErr = validateGithubWritePreExecution(args, ctx.env);
   if (staticErr) return staticErr;
+
+  if (
+    !ctx.githubWriteRateLimitChecked &&
+    (isProductionEnvironment(ctx.env) ||
+      Boolean(ctx.rateLimiter) ||
+      Boolean(ctx.env.UPSTASH_REDIS_REST_URL && ctx.env.UPSTASH_REDIS_REST_TOKEN))
+  ) {
+    const ghLimit = await checkEndpointRateLimit({
+      operation: "github_write",
+      subjectId: ctx.subjectId,
+      clientIp: ctx.clientIp ?? null,
+      env: ctx.env,
+      rateLimiter: ctx.rateLimiter,
+      defaultLimiter: defaultOperationRateLimiter,
+    });
+    if (!ghLimit.allowed) {
+      return {
+        ok: false,
+        errorCode: ghLimit.serviceUnavailable ? "service_unavailable" : "rate_limited",
+        summary: ghLimit.serviceUnavailable
+          ? "خدمة تحديد المعدل الموزّعة غير متاحة لتنفيذ الكتابة على GitHub (fail-closed)"
+          : "تم تجاوز حد عمليات الكتابة على GitHub المسموح به",
+        error: ghLimit.reason ?? "GitHub write rate limited or unavailable",
+        retryable: false,
+        ...(ghLimit.retryAfterSec > 0 ? { retryAfterMs: ghLimit.retryAfterSec * 1000 } : {}),
+      };
+    }
+  }
 
   const gated = prepareGithubWritePayload(args, ctx.env);
   if (!gated.ok) {

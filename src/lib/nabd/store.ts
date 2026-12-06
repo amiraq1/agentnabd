@@ -117,7 +117,6 @@ const DEFAULT_SETTINGS: Settings = {
   temperature: 0.4,
   systemPrompt: "أجب بالعربية بدقة هندسية ووضوح، واستعمل الجداول والأمثلة عند الحاجة.",
   endpoint: "/api/chat",
-  firecrawlApiKey: "",
   parallelMcpUrl: DEFAULT_PARALLEL_MCP_URL,
 };
 
@@ -279,10 +278,7 @@ async function* streamChatEvents(
     project: project?.name ?? null,
     systemPrompt: project?.prompt || state.settings.systemPrompt,
     temperature: state.settings.temperature,
-    // يُرسل مفتاح Firecrawl مع طلبات وضع الوكيل فقط؛ وضع المحادثة لا يستدعي أدوات.
-    firecrawlApiKey:
-      effectiveMode === "agent" ? state.settings.firecrawlApiKey?.trim() || undefined : undefined,
-    // رابط MCP كذلك — وضع الوكيل فقط؛ القيمة الفارغة تعني تعطيل بحث Parallel.
+    // رابط MCP يُمرّر لوضع الوكيل فقط؛ القيمة الفارغة تعني تعطيل بحث Parallel.
     parallelMcpUrl:
       effectiveMode === "agent"
         ? (state.settings.parallelMcpUrl ?? DEFAULT_PARALLEL_MCP_URL).trim() || undefined
@@ -773,6 +769,26 @@ export function purgeLegacyApprovalsFromLocalStorage(): void {
   }
 }
 
+function sanitizePersistedSettings(raw: unknown): Record<string, unknown> | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const copy: Record<string, unknown> = { ...(raw as Record<string, unknown>) };
+  delete copy.firecrawlApiKey;
+  return copy;
+}
+
+function sanitizePersistedStateForMigration(raw: unknown): Record<string, unknown> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const copy: Record<string, unknown> = { ...(raw as Record<string, unknown>) };
+  delete copy.firecrawlApiKey;
+  if (copy.settings !== undefined) {
+    copy.settings = sanitizePersistedSettings(copy.settings) ?? {};
+  }
+  if (copy.conversations !== undefined) {
+    copy.conversations = stripPendingApprovalsInConversations(copy.conversations).conversations;
+  }
+  return copy;
+}
+
 const resilientStorage: StateStorage = {
   getItem: (name) => {
     if (typeof localStorage === "undefined") return null;
@@ -783,7 +799,7 @@ const resilientStorage: StateStorage = {
     if (!legacy) return null;
     try {
       const parsed = JSON.parse(legacy) as Record<string, unknown>;
-      return JSON.stringify({ state: parsed, version: 1 });
+      return JSON.stringify({ state: sanitizePersistedStateForMigration(parsed), version: 1 });
     } catch {
       return null;
     }
@@ -1048,7 +1064,6 @@ export const useNabd = create<NabdState>()(
             temperature: Math.min(2, Math.max(0, Number(next.temperature) || 0)),
             systemPrompt: trimmedPrompt,
             endpoint: endpoint.value,
-            firecrawlApiKey: (next.firecrawlApiKey ?? "").trim().slice(0, 200),
             parallelMcpUrl: parallelMcp.value,
           },
           dialog: null,
@@ -1223,8 +1238,10 @@ export const useNabd = create<NabdState>()(
     }),
     {
       name: STORAGE_NAME,
+      version: 2,
       skipHydration: true,
       storage: createJSONStorage(() => resilientStorage),
+      migrate: (persisted) => sanitizePersistedStateForMigration(persisted),
       partialize: (state) => ({
         theme: state.theme,
         mode: state.mode,
@@ -1243,11 +1260,20 @@ export const useNabd = create<NabdState>()(
           content: file.content.slice(0, MAX_PERSISTED_FILE_CHARS),
         })),
         conversations: reconcileConversations(state.conversations.slice(0, 50)),
-        settings: state.settings,
+        settings: {
+          streamSpeed: state.settings.streamSpeed,
+          temperature: state.settings.temperature,
+          systemPrompt: state.settings.systemPrompt,
+          endpoint: state.settings.endpoint,
+          parallelMcpUrl: state.settings.parallelMcpUrl,
+        },
       }),
       merge: (persisted, current) => {
         if (!persisted || typeof persisted !== "object") return current;
         const data = persisted as Partial<NabdState>;
+        const cleanSettings = sanitizePersistedSettings(data.settings) as
+          | Partial<Settings>
+          | undefined;
         const mode: Mode = data.mode === "agent" || data.mode === "chat" ? data.mode : current.mode;
         const selectedModel =
           typeof data.selectedModel === "string" && isModelKnown(data.selectedModel)
@@ -1277,13 +1303,13 @@ export const useNabd = create<NabdState>()(
           conversations: reconcileConversations(data.conversations ?? current.conversations),
           settings: {
             ...current.settings,
-            ...(data.settings ?? {}),
+            ...(cleanSettings ?? {}),
             // ترحيل لمرة واحدة: من ترك العنوان فارغًا (وضع المعاينة) قبل
             // وجود الباكند، ينتقل إلى /api/chat. من يفرغه لاحقًا من
             // الإعدادات يبقى فارغًا خلال الجلسة، ويعود للباكند عند إعادة
             // التحميل — وضع المعاينة المحلي لم يعد خيارًا محفوظًا.
-            endpoint: (data.settings?.endpoint ?? "").trim()
-              ? data.settings!.endpoint
+            endpoint: (cleanSettings?.endpoint ?? "").trim()
+              ? cleanSettings!.endpoint!
               : current.settings.endpoint,
           },
           pendingAttachments: [],
