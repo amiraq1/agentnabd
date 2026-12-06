@@ -154,8 +154,6 @@ export interface Settings {
   temperature: number;
   systemPrompt: string;
   endpoint: string;
-  /** Firecrawl API key, entered by the user in Settings; stored only in this browser. */
-  firecrawlApiKey: string;
   /** Parallel MCP server URL; empty disables MCP search. */
   parallelMcpUrl: string;
 }

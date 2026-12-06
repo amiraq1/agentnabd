@@ -1944,26 +1944,6 @@ function SettingsDialog() {
           <span className="field-label">الافتراضي /api/chat. النطاقات الخارجية تتطلب HTTPS، ومهلة الخمول 45 ثانية.</span>
         </label>
         <label>
-          <span className="field-label">مفتاح Firecrawl (اختياري)</span>
-          <input
-            className="field ltr"
-            dir="ltr"
-            type="password"
-            autoCapitalize="none"
-            autoCorrect="off"
-            spellCheck={false}
-            autoComplete="off"
-            placeholder="fc-…"
-            value={draft.firecrawlApiKey ?? ""}
-            onChange={(e) => setDraft({ ...draft, firecrawlApiKey: e.target.value })}
-          />
-          <span className="field-label">
-            يُحفظ في متصفحك فقط، ويُرسل للخادم مع طلبات وضع الوكيل فقط. عند ضبطه يجلب الوكيل الصفحات عبر
-            Firecrawl بصيغة Markdown (ينفع مع صفحات JavaScript)؛ وبدونه يبقى الجلب المباشر. الخطة المجانية
-            1,000 صفحة شهرياً وبلا بطاقة.
-          </span>
-        </label>
-        <label>
           <span className="field-label">رابط خادم MCP — Parallel</span>
           <input
             className="field ltr"

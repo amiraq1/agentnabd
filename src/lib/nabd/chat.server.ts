@@ -83,7 +83,7 @@ export const ChatPayloadSchema = z
     toolPolicies: z.record(z.string().trim().max(32), ToolPolicySchema).optional(),
     systemPrompt: z.string().max(MAX_SYSTEM_PROMPT_CHARS).optional(),
     temperature: z.number().finite().min(0).max(2).optional(),
-    firecrawlApiKey: z.string().trim().max(200).optional(),
+    firecrawlApiKey: z.never().optional(),
     parallelMcpUrl: z
       .string()
       .trim()
@@ -262,17 +262,25 @@ export function extractClientIp(
   return null;
 }
 
+export type RateLimitOperation =
+  | "chat"
+  | "agent_approve"
+  | "github_write"
+  | "approve"
+  | "login";
+
 /**
- * مفتاح حصة لا يتداخل بين نقطة وأخرى، ولا بين هويتين، ولا بين IP موثوق وآخر
- * غير موثوق. الجزء الأخير صريح (`ip:untrusted`) بدل قيمة تشبه عنوان IP.
+ * مفتاح حصة غير متصادم يجمع العملية والهوية المصادق عليها والـ IP الموثوق.
+ * عند غياب IP موثوق يُسجَّل `:ip:untrusted` صراحةً دون الثقة بترويسات قابلة للتزوير.
  */
 export function buildRateLimitKey(
-  scope: "chat" | "approve" | "login",
+  scope: RateLimitOperation,
   identity: string,
   clientIp: string | null,
 ): string {
-  const subject = identity.trim() || "anonymous";
-  return `${scope}:${subject}:${clientIp ? `ip:${clientIp}` : "ip:untrusted"}`;
+  const op = scope.trim() || "chat";
+  const subject = encodeURIComponent(identity.trim() || "anonymous");
+  return `op:${op}:user:${subject}:${clientIp ? `ip:${clientIp}` : "ip:untrusted"}`;
 }
 
 export interface RateLimitResult {

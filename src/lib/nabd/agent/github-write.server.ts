@@ -67,6 +67,7 @@ export type GithubErrorCode =
   | "rate_limited"
   | "not_found_or_no_access"
   | "validation_failed"
+  | "service_unavailable"
   | "write_outcome_unknown";
 
 const GITHUB_WRITE_ACTION_SET: ReadonlySet<string> = new Set(GITHUB_WRITE_ACTIONS);
@@ -437,6 +438,14 @@ function writeFail(
   };
 }
 
+export function isProductionEnvironment(env: NodeJS.ProcessEnv = process.env): boolean {
+  return (
+    env.NODE_ENV === "production" ||
+    env.VERCEL === "1" ||
+    env.VERCEL_ENV === "production"
+  );
+}
+
 export function checkGithubWriteAllowlistForRepo(
   owner: string,
   repo: string,
@@ -448,6 +457,14 @@ export function checkGithubWriteAllowlistForRepo(
       "write_allowlist_misconfigured",
       "إعداد قائمة السماح لـ GitHub غير صالح",
       allowlist.error,
+      env,
+    );
+  }
+  if (!allowlist.configured && isProductionEnvironment(env)) {
+    return writeFail(
+      "write_allowlist_misconfigured",
+      "قائمة السماح للكتابة على GitHub غير مضبوطة في بيئة الإنتاج",
+      "في بيئة الإنتاج، يجب ضبط NABD_GITHUB_WRITE_ALLOWLIST بقائمة المستودعات المصرّح بها (owner/repo)؛ الكتابة معطّلة تلقائياً (fail-closed).",
       env,
     );
   }
@@ -476,7 +493,7 @@ export function protectedBranchError(
 
 /**
  * Validate a parsed GitHub write call before approval and again before execution.
- * Follows the strict order: token present -> allowlist -> protected branch -> single secret & path gate.
+ * Follows the strict order: production allowlist -> token present -> allowlist -> protected branch -> single secret & path gate.
  */
 export function validateGithubWritePreExecution(
   args: GitHubInput,
@@ -484,6 +501,12 @@ export function validateGithubWritePreExecution(
 ): GithubWriteCheckFailure | null {
   if (!isGithubWriteAction(args)) return null;
   const writeArgs = args as GitHubWriteInput;
+
+  // Fail closed in production before approval/network if allowlist is missing or malformed.
+  const prodAllowErr = isProductionEnvironment(env)
+    ? checkGithubWriteAllowlistForRepo(writeArgs.owner, writeArgs.repo, env)
+    : null;
+  if (prodAllowErr) return prodAllowErr;
 
   const token = env.GITHUB_TOKEN?.trim();
   if (!token) {
@@ -795,7 +818,14 @@ export function buildGithubApprovalDisplay(
   baseReason: string,
 ): GithubApprovalDisplay | null {
   if (!isGithubWriteAction(args)) return null;
-  const gated = prepareGithubWritePayload(args as GitHubWriteInput, env);
+  const writeArgs = args as GitHubWriteInput;
+  if (isProductionEnvironment(env)) {
+    const allowErr = checkGithubWriteAllowlistForRepo(writeArgs.owner, writeArgs.repo, env);
+    if (allowErr) {
+      throw new SecretGateBlockedError("invalid_args", allowErr.errorCode, allowErr.summary);
+    }
+  }
+  const gated = prepareGithubWritePayload(writeArgs, env);
   if (!gated.ok) {
     throw new SecretGateBlockedError(
       gated.failure.errorCode,

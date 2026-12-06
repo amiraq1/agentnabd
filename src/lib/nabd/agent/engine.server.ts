@@ -2,8 +2,14 @@ import { randomUUID } from "node:crypto";
 import { modelById, type PlanStep, type Policy } from "../catalog.ts";
 import {
   sanitizeErrorText,
+  type RateLimiter,
   type UpstreamMessage,
 } from "../chat.server.ts";
+import {
+  checkEndpointRateLimit,
+  defaultOperationRateLimiter,
+  type OperationRateLimiter,
+} from "../ratelimit.server.ts";
 import {
   resolveProviderUpstreamTargets,
 } from "../providers.server.ts";
@@ -92,6 +98,10 @@ export interface AgentEngineDeps {
   pinnedRequestImpl?: PinnedRequest;
   /** Optional server-side policy overrides checked on resume (e.g. policy flipped to off). */
   toolPolicies?: Record<string, Policy>;
+  /** Verified client IP forwarded from HTTP handler for ratelimit key isolation. */
+  clientIp?: string | null;
+  /** Optional distributed/operation ratelimiter override. */
+  rateLimiter?: RateLimiter | OperationRateLimiter;
 }
 
 interface RawToolCallAcc {
@@ -2465,6 +2475,30 @@ export async function resumeAgentApproval(options: {
     };
   }
 
+  let githubWriteRateLimitChecked = false;
+  if (record.toolId === "github" && isGithubWriteAction(validatedArgs)) {
+    const ghLimit = await checkEndpointRateLimit({
+      operation: "github_write",
+      subjectId: record.subjectId,
+      clientIp: deps.clientIp ?? null,
+      env,
+      rateLimiter: deps.rateLimiter,
+      defaultLimiter: defaultOperationRateLimiter,
+    });
+    if (!ghLimit.allowed) {
+      return {
+        ok: false,
+        status: ghLimit.serviceUnavailable ? 503 : 429,
+        errorCode: ghLimit.serviceUnavailable ? "service_unavailable" : "rate_limited",
+        message: `${
+          ghLimit.reason ??
+          "تم تجاوز حد عمليات الكتابة على GitHub المسموح به."
+        } تم استهلاك الموافقة وتلزم موافقة جديدة.`,
+      };
+    }
+    githubWriteRateLimitChecked = true;
+  }
+
   const startedAt = clockNow();
   const executionId = `ex_${idGenerator().slice(0, 12)}`;
   const effectiveTimeoutMs =
@@ -2491,6 +2525,9 @@ export async function resumeAgentApproval(options: {
       workspaceRoot: deps.workspaceRoot,
       dnsLookup: deps.dnsLookup,
       pinnedRequestImpl: deps.pinnedRequestImpl,
+      clientIp: deps.clientIp ?? null,
+      rateLimiter: deps.rateLimiter,
+      githubWriteRateLimitChecked,
     });
     const checkedOut = tool.resultSchema.safeParse(rawOut);
     if (!checkedOut.success) {
