@@ -93,13 +93,23 @@ export async function applyMigrationsWithClient(
 }
 
 async function main() {
-  const databaseUrl = process.env.DATABASE_URL;
-  if (!databaseUrl) {
+  const dbEnvKeys = ["DATABASE_URL", "POSTGRES_URL", "NEON_DATABASE_URL"];
+  const configured = dbEnvKeys
+    .map((key) => ({ key, value: process.env[key]?.trim() }))
+    .filter((entry) => Boolean(entry.value));
+  if (configured.length === 0) {
     console.log(
       "[migrate] DATABASE_URL not set — skipping (the PGLite fallback migrates itself).",
     );
     return;
   }
+  const distinct = new Set(configured.map((entry) => entry.value));
+  if (distinct.size > 1) {
+    throw new Error(
+      `Conflicting database URLs configured (${configured.map((e) => e.key).join(", ")}); configure exactly one.`,
+    );
+  }
+  const databaseUrl = configured[0].value;
 
   const entries = await listMigrationFiles(migrationsDir);
   // An app with no schema of its own must not pay for a database connection.

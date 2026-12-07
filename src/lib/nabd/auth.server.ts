@@ -1,4 +1,6 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { getSql, type Sql } from "../db.ts";
+import { resolveDbConfig } from "./db-config.server.ts";
 import {
   getPublicProviderCapabilities,
   type PublicProviderCapabilities,
@@ -23,7 +25,7 @@ export type AuthResolution =
       ok: false;
       status: 401 | 503;
       mode: AuthMode;
-      code: "unauthorized" | "auth_not_configured";
+      code: "unauthorized" | "auth_not_configured" | "security_unavailable";
       message: string;
     };
 
@@ -41,6 +43,252 @@ interface SessionPayload {
   iat: number;
   exp: number;
   nonce: string;
+  sid: string;
+}
+
+export interface AccessTokenEntry {
+  name: string;
+  token: string;
+}
+
+export interface AccessTokenConfig {
+  ok: true;
+  entries: AccessTokenEntry[];
+  /** True for legacy single-operator `NABD_ACCESS_TOKEN`. */
+  singleUser: boolean;
+  /** Stable material used to sign session cookies across instances. */
+  signingMaterial: string;
+}
+
+export type AccessTokenConfigResult =
+  | AccessTokenConfig
+  | { ok: false; reason: string };
+
+const ACCESS_TOKEN_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
+const MIN_MULTI_USER_TOKEN_CHARS = 16;
+
+function parseMultiUserTokenList(
+  raw: string,
+): { ok: true; pairs: Array<[string, string]> } | { ok: false; reason: string } {
+  if (raw.trimStart().startsWith("{")) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return { ok: false, reason: "NABD_ACCESS_TOKENS is not valid JSON" };
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { ok: false, reason: "NABD_ACCESS_TOKENS must be a JSON object" };
+    }
+    return {
+      ok: true,
+      pairs: Object.entries(parsed as Record<string, unknown>).map(([name, value]) => [
+        name,
+        typeof value === "string" ? value : "",
+      ]),
+    };
+  }
+  const pairs: Array<[string, string]> = [];
+  for (const item of raw.split(",")) {
+    const sep = item.indexOf(":");
+    if (sep <= 0) {
+      return { ok: false, reason: "NABD_ACCESS_TOKENS entries must be name:token" };
+    }
+    pairs.push([item.slice(0, sep).trim(), item.slice(sep + 1).trim()]);
+  }
+  return { ok: true, pairs };
+}
+
+/**
+ * Resolve configured access tokens into stable per-user identities (F-03).
+ *
+ * - `NABD_ACCESS_TOKENS` (multi-user): JSON `{"alice":"...","bob":"..."}` or
+ *   comma-separated `alice:...,bob:...`. Invalid multi-user configuration fails closed.
+ * - `NABD_ACCESS_TOKEN` (legacy single-operator mode).
+ */
+export function parseAccessTokenConfig(
+  env: NodeJS.ProcessEnv = process.env,
+): AccessTokenConfigResult {
+  const rawMulti = env.NABD_ACCESS_TOKENS?.trim();
+  const legacy = env.NABD_ACCESS_TOKEN?.trim();
+  const sessionSecret = env.NABD_SESSION_SECRET?.trim();
+
+  if (rawMulti) {
+    const parsed = parseMultiUserTokenList(rawMulti);
+    if (!parsed.ok) return { ok: false, reason: parsed.reason };
+    if (parsed.pairs.length === 0) {
+      return { ok: false, reason: "NABD_ACCESS_TOKENS is empty" };
+    }
+    const names = new Set<string>();
+    const tokens = new Set<string>();
+    const entries: AccessTokenEntry[] = [];
+    for (const [rawName, rawToken] of parsed.pairs) {
+      const name = rawName.trim();
+      const token = rawToken.trim();
+      if (!ACCESS_TOKEN_NAME_RE.test(name)) {
+        return { ok: false, reason: `invalid user name in NABD_ACCESS_TOKENS: ${name || "(empty)"}` };
+      }
+      if (token.length < MIN_MULTI_USER_TOKEN_CHARS) {
+        return {
+          ok: false,
+          reason: `token for user "${name}" is shorter than ${MIN_MULTI_USER_TOKEN_CHARS} characters`,
+        };
+      }
+      if (names.has(name.toLowerCase())) {
+        return { ok: false, reason: `duplicate user name in NABD_ACCESS_TOKENS: ${name}` };
+      }
+      if (tokens.has(token)) {
+        return { ok: false, reason: "duplicate token value in NABD_ACCESS_TOKENS" };
+      }
+      names.add(name.toLowerCase());
+      tokens.add(token);
+      entries.push({ name, token });
+    }
+    const material =
+      sessionSecret || entries.map((entry) => entry.token).sort().join("\n");
+    return { ok: true, entries, singleUser: false, signingMaterial: material };
+  }
+
+  if (legacy) {
+    return {
+      ok: true,
+      entries: [{ name: "nabd-user", token: legacy }],
+      singleUser: true,
+      signingMaterial: sessionSecret || legacy,
+    };
+  }
+
+  return { ok: false, reason: "no access token configured" };
+}
+
+export function matchAccessToken(
+  config: AccessTokenConfig,
+  candidate: string,
+): AccessTokenEntry | null {
+  let found: AccessTokenEntry | null = null;
+  for (const entry of config.entries) {
+    if (constantTimeTokenMatch(entry.token, candidate)) found = entry;
+  }
+  return found;
+}
+
+export function accessTokenSubject(name: string): string {
+  return `user:${name}`;
+}
+
+export interface SessionRevocationStore {
+  revoke(sid: string, expiresAtMs: number): Promise<void>;
+  isRevoked(sid: string, nowMs?: number): Promise<boolean>;
+}
+
+const localRevokedSessions = new Map<string, number>();
+
+function pruneLocalRevokedSessions(nowMs: number): void {
+  for (const [sid, expMs] of localRevokedSessions) {
+    if (expMs <= nowMs) localRevokedSessions.delete(sid);
+  }
+  if (localRevokedSessions.size > 5_000) {
+    const excess = localRevokedSessions.size - 5_000;
+    let i = 0;
+    for (const k of localRevokedSessions.keys()) {
+      localRevokedSessions.delete(k);
+      i += 1;
+      if (i >= excess) break;
+    }
+  }
+}
+
+export function createSessionRevocationStore(options?: {
+  sql?: Sql | (() => Promise<Sql>);
+}): SessionRevocationStore {
+  const resolveSql = async (): Promise<Sql> => {
+    if (!options?.sql) return getSql();
+    if (typeof options.sql === "function" && !("query" in options.sql)) {
+      return (options.sql as () => Promise<Sql>)();
+    }
+    return options.sql as Sql;
+  };
+
+  return {
+    async revoke(sid, expiresAtMs) {
+      if (!sid) return;
+      const sql = await resolveSql();
+      await sql.query(
+        `DELETE FROM session_revocations WHERE expires_at < now()`,
+      ).catch(() => {});
+      await sql.query(
+        `INSERT INTO session_revocations (sid, expires_at)
+         VALUES ($1, $2::timestamptz)
+         ON CONFLICT (sid) DO UPDATE SET expires_at = GREATEST(session_revocations.expires_at, EXCLUDED.expires_at)`,
+        [sid, new Date(expiresAtMs).toISOString()],
+      );
+    },
+    async isRevoked(sid, nowMs = Date.now()) {
+      if (!sid) return false;
+      const sql = await resolveSql();
+      const rows = await sql.query<{ sid: string }>(
+        `SELECT sid FROM session_revocations WHERE sid = $1 AND expires_at > $2::timestamptz LIMIT 1`,
+        [sid, new Date(nowMs).toISOString()],
+      );
+      return rows.length > 0;
+    },
+  };
+}
+
+export const defaultSessionRevocationStore = createSessionRevocationStore();
+
+export async function revokeSession(
+  sid: string,
+  expiresAtMs: number,
+  options?: { revocationStore?: SessionRevocationStore; env?: NodeJS.ProcessEnv; nowMs?: number },
+): Promise<void> {
+  if (!sid) return;
+  const nowMs = options?.nowMs ?? Date.now();
+  if (options?.revocationStore) {
+    await options.revocationStore.revoke(sid, expiresAtMs);
+    return;
+  }
+  const dbCfg = resolveDbConfig(options?.env ?? process.env);
+  if (dbCfg.errors.length > 0) {
+    throw new Error(`Invalid database configuration: ${dbCfg.errors.join("; ")}`);
+  }
+  if (dbCfg.backend === "postgres") {
+    await defaultSessionRevocationStore.revoke(sid, expiresAtMs);
+    return;
+  }
+  pruneLocalRevokedSessions(nowMs);
+  localRevokedSessions.set(sid, expiresAtMs);
+}
+
+export async function checkSessionRevocation(
+  sid: string,
+  options?: { revocationStore?: SessionRevocationStore; env?: NodeJS.ProcessEnv; nowMs?: number },
+): Promise<"active" | "revoked" | "unavailable"> {
+  if (!sid) return "active";
+  const nowMs = options?.nowMs ?? Date.now();
+  if (options?.revocationStore) {
+    try {
+      const revoked = await options.revocationStore.isRevoked(sid, nowMs);
+      return revoked ? "revoked" : "active";
+    } catch {
+      return "unavailable";
+    }
+  }
+  const dbCfg = resolveDbConfig(options?.env ?? process.env);
+  if (dbCfg.errors.length > 0) {
+    return "unavailable";
+  }
+  if (dbCfg.backend === "postgres") {
+    try {
+      const revoked = await defaultSessionRevocationStore.isRevoked(sid, nowMs);
+      return revoked ? "revoked" : "active";
+    } catch {
+      return "unavailable";
+    }
+  }
+  pruneLocalRevokedSessions(nowMs);
+  const exp = localRevokedSessions.get(sid);
+  return exp !== undefined && exp > nowMs ? "revoked" : "active";
 }
 
 export function constantTimeTokenMatch(expected: string, actual: string): boolean {
@@ -80,6 +328,7 @@ export function createSignedSessionToken(
     nowMs?: number;
     ttlSeconds?: number;
     sessionSecret?: string;
+    sid?: string;
   },
 ): string {
   const nowSec = Math.floor((options?.nowMs ?? Date.now()) / 1000);
@@ -89,6 +338,7 @@ export function createSignedSessionToken(
     iat: nowSec,
     exp: nowSec + ttl,
     nonce: randomBytes(12).toString("base64url"),
+    sid: options?.sid ?? randomBytes(18).toString("base64url"),
   };
   const encodedPayload = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
   const key = deriveSigningKey(configuredToken, options?.sessionSecret);
@@ -145,6 +395,7 @@ export function verifySignedSessionToken(
       iat: decoded.iat,
       exp: decoded.exp,
       nonce: typeof decoded.nonce === "string" ? decoded.nonce : "",
+      sid: typeof decoded.sid === "string" ? decoded.sid : "",
     };
   } catch {
     return null;
@@ -252,21 +503,51 @@ export function isAuthorizedAccess(
  */
 export async function authorizeApiRequest(
   request: Request,
-  options?: { env?: NodeJS.ProcessEnv; nowMs?: number },
+  options?: {
+    env?: NodeJS.ProcessEnv;
+    nowMs?: number;
+    revocationStore?: SessionRevocationStore;
+  },
 ): Promise<AuthResolution> {
   const env = options?.env ?? process.env;
-  const configuredToken = env.NABD_ACCESS_TOKEN?.trim();
   const sessionSecret = env.NABD_SESSION_SECRET?.trim();
 
-  if (configuredToken) {
+  const dbCfg = resolveDbConfig(env);
+  if (dbCfg.errors.length > 0) {
+    console.error(`[auth] invalid database configuration: ${dbCfg.errors.join("; ")}`);
+    return {
+      ok: false,
+      status: 503,
+      mode: "unconfigured",
+      code: "security_unavailable",
+      message: "الخدمة غير متاحة: إعداد قاعدة البيانات على الخادم غير صالح.",
+    };
+  }
+
+  const tokenConfig = parseAccessTokenConfig(env);
+  if (!tokenConfig.ok && env.NABD_ACCESS_TOKENS?.trim()) {
+    console.error(
+      `[auth] NABD_ACCESS_TOKENS is invalid (${tokenConfig.reason}); refusing token authentication (fail-closed).`,
+    );
+    return {
+      ok: false,
+      status: 503,
+      mode: "unconfigured",
+      code: "auth_not_configured",
+      message: "نقطة المحادثة محمية: إعداد رموز الوصول متعدد المستخدمين غير صالح على الخادم.",
+    };
+  }
+
+  if (tokenConfig.ok) {
     const authHeader = request.headers.get("authorization")?.trim() ?? "";
     const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
     const bearerCandidate = bearerMatch?.[1]?.trim();
     if (bearerCandidate) {
-      if (constantTimeTokenMatch(configuredToken, bearerCandidate)) {
+      const entry = matchAccessToken(tokenConfig, bearerCandidate);
+      if (entry) {
         return {
           ok: true,
-          subjectId: "token:bearer",
+          subjectId: tokenConfig.singleUser ? "token:bearer" : accessTokenSubject(entry.name),
           mode: "token",
           method: "bearer",
         };
@@ -282,14 +563,45 @@ export async function authorizeApiRequest(
 
     const cookieVal = readCookieValue(request.headers.get("cookie"), NABD_SESSION_COOKIE);
     if (cookieVal) {
-      const payload = verifySignedSessionToken(cookieVal, configuredToken, {
+      const payload = verifySignedSessionToken(cookieVal, tokenConfig.signingMaterial, {
         nowMs: options?.nowMs,
         sessionSecret,
       });
-      if (payload) {
+      const stillConfigured =
+        payload !== null &&
+        (tokenConfig.singleUser ||
+          tokenConfig.entries.some(
+            (entry) => entry.name.toLowerCase() === payload.sub.toLowerCase(),
+          ));
+      if (payload && stillConfigured) {
+        const revocation = await checkSessionRevocation(payload.sid, {
+          revocationStore: options?.revocationStore,
+          env,
+          nowMs: options?.nowMs,
+        });
+        if (revocation === "unavailable") {
+          return {
+            ok: false,
+            status: 503,
+            mode: "token",
+            code: "security_unavailable",
+            message: "الخدمة غير متاحة مؤقتاً: تعذّر التحقق من حالة الجلسة.",
+          };
+        }
+        if (revocation === "revoked") {
+          return {
+            ok: false,
+            status: 401,
+            mode: "token",
+            code: "unauthorized",
+            message: "غير مصرح: تم إبطال هذه الجلسة. سجّل الدخول من جديد.",
+          };
+        }
         return {
           ok: true,
-          subjectId: `session:${payload.sub}`,
+          subjectId: tokenConfig.singleUser
+            ? `session:${payload.sub}`
+            : accessTokenSubject(payload.sub),
           mode: "token",
           method: "session_cookie",
         };
@@ -371,10 +683,14 @@ export async function authorizeApiRequest(
 
 export async function getSessionStatus(
   request: Request,
-  options?: { env?: NodeJS.ProcessEnv; nowMs?: number },
+  options?: {
+    env?: NodeJS.ProcessEnv;
+    nowMs?: number;
+    revocationStore?: SessionRevocationStore;
+  },
 ): Promise<SessionStatus> {
   const env = options?.env ?? process.env;
-  const configuredToken = env.NABD_ACCESS_TOKEN?.trim();
+  const configuredToken = parseAccessTokenConfig(env).ok;
   const res = await authorizeApiRequest(request, options);
   if (res.ok) {
     return {

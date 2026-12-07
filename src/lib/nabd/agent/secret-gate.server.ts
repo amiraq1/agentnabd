@@ -10,7 +10,7 @@ export const GATE_MAX_PR_BODY_BYTES = 16 * 1024;
 export const MIN_ENV_SECRET_LENGTH = 8;
 
 const SENSITIVE_ENV_KEY_RE =
-  /(?:^|_)(?:KEY|TOKEN|SECRET|PASSWORD|PASS|AUTH_TOKEN|AUTH_KEY|AUTH_SECRET|CREDENTIAL|CREDENTIALS|PRIVATE_KEY|API_KEY)$|^DATABASE_URL$/i;
+  /(?:^|_)(?:KEY|TOKEN|TOKENS|SECRET|PASSWORD|PASS|AUTH_TOKEN|AUTH_KEY|AUTH_SECRET|CREDENTIAL|CREDENTIALS|PRIVATE_KEY|API_KEY)$|^(?:DATABASE_URL|POSTGRES_URL|NEON_DATABASE_URL)$/i;
 const PUBLIC_ENV_PREFIX_RE = /^(?:VITE_|NEXT_PUBLIC_|PUBLIC_)/i;
 const BENIGN_NON_SECRET_VALUES = new Set([
   "true",
@@ -34,7 +34,10 @@ const EXPLICIT_SECRET_ENV_KEYS: ReadonlySet<string> = new Set([
   "UPSTASH_REDIS_REST_TOKEN",
   "KV_REST_API_TOKEN",
   "UNOROUTER_API_KEY",
+  "NABD_ACCESS_TOKENS",
   "DATABASE_URL",
+  "POSTGRES_URL",
+  "NEON_DATABASE_URL",
 ]);
 
 const PEM_PRIVATE_KEY_RE = /-----BEGIN\s+(?:[A-Z0-9]+\s+)*PRIVATE\s+KEY-----/i;
@@ -188,6 +191,34 @@ export interface SecretEnvEntry {
   value: string;
 }
 
+export function extractMultiUserAccessTokens(raw: string): string[] {
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  const out: string[] = [];
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        for (const v of Object.values(parsed as Record<string, unknown>)) {
+          if (typeof v === "string" && v.trim().length >= MIN_ENV_SECRET_LENGTH) {
+            out.push(v.trim());
+          }
+        }
+      }
+    } catch {
+      /* ignore malformed JSON */
+    }
+    return out;
+  }
+  for (const item of trimmed.split(",")) {
+    const sep = item.indexOf(":");
+    if (sep <= 0) continue;
+    const tok = item.slice(sep + 1).trim();
+    if (tok.length >= MIN_ENV_SECRET_LENGTH) out.push(tok);
+  }
+  return out;
+}
+
 export function collectActiveEnvSecrets(
   env: NodeJS.ProcessEnv = process.env,
 ): SecretEnvEntry[] {
@@ -205,11 +236,21 @@ export function collectActiveEnvSecrets(
 
   for (const [key, val] of Object.entries(env)) {
     if (!val || !isSensitiveSecretEnvKey(key)) continue;
-    if (key.toUpperCase() === "DATABASE_URL") {
+    const upper = key.toUpperCase();
+    if (
+      upper === "DATABASE_URL" ||
+      upper === "POSTGRES_URL" ||
+      upper === "NEON_DATABASE_URL"
+    ) {
       const fullTrimmed = val.trim();
-      push("env:DATABASE_URL", fullTrimmed);
+      push(`env:${upper}`, fullTrimmed);
       for (const piece of extractDatabaseUrlSecrets(fullTrimmed)) {
-        push("env:DATABASE_URL_COMPONENT", piece);
+        push(`env:${upper}_COMPONENT`, piece);
+      }
+    } else if (upper === "NABD_ACCESS_TOKENS") {
+      push("env:NABD_ACCESS_TOKENS", val);
+      for (const tok of extractMultiUserAccessTokens(val)) {
+        push("env:NABD_ACCESS_TOKENS_ENTRY", tok);
       }
     } else {
       push(`env:${key}`, val);

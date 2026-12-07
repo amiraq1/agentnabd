@@ -1,10 +1,16 @@
 import { z } from "zod";
 import {
+  NABD_SESSION_COOKIE,
   buildClearSessionCookieHeader,
   buildSessionCookieHeader,
-  constantTimeTokenMatch,
   createSignedSessionToken,
   getSessionStatus,
+  matchAccessToken,
+  parseAccessTokenConfig,
+  readCookieValue,
+  revokeSession,
+  verifySignedSessionToken,
+  type SessionRevocationStore,
 } from "./auth.server.ts";
 import {
   extractClientIp,
@@ -62,12 +68,14 @@ export async function handleSessionPost(
     });
   }
 
-  const configuredToken = env.NABD_ACCESS_TOKEN?.trim();
-  if (!configuredToken) {
+  const tokenConfig = parseAccessTokenConfig(env);
+  if (!tokenConfig.ok) {
     return new Response(
       JSON.stringify({
         ok: false,
-        error: "رمز الوصول (NABD_ACCESS_TOKEN) غير مهيأ على الخادم.",
+        error: env.NABD_ACCESS_TOKENS?.trim()
+          ? "إعداد رموز الوصول متعدد المستخدمين (NABD_ACCESS_TOKENS) غير صالح على الخادم."
+          : "رمز الوصول (NABD_ACCESS_TOKEN) غير مهيأ على الخادم.",
       }),
       { status: 503, headers: JSON_HEADERS },
     );
@@ -115,15 +123,16 @@ export async function handleSessionPost(
     });
   }
 
-  if (!constantTimeTokenMatch(configuredToken, validated.data.token)) {
+  const entry = matchAccessToken(tokenConfig, validated.data.token);
+  if (!entry) {
     return new Response(JSON.stringify({ ok: false, error: "رمز الوصول غير صحيح." }), {
       status: 401,
       headers: JSON_HEADERS,
     });
   }
 
-  const signedToken = createSignedSessionToken(configuredToken, {
-    subjectId: "nabd-user",
+  const signedToken = createSignedSessionToken(tokenConfig.signingMaterial, {
+    subjectId: entry.name,
     sessionSecret: env.NABD_SESSION_SECRET,
   });
   const setCookie = buildSessionCookieHeader(signedToken, request, { env });
@@ -147,12 +156,33 @@ export async function handleSessionPost(
 export async function handleSessionDelete(
   request: Request,
   env: NodeJS.ProcessEnv = process.env,
+  options?: { revocationStore?: SessionRevocationStore },
 ): Promise<Response> {
   if (!isSameOriginRequest(request, env)) {
     return new Response(JSON.stringify({ ok: false, error: "غير مسموح بالطلبات عبر النطاقات." }), {
       status: 403,
       headers: JSON_HEADERS,
     });
+  }
+
+  const tokenConfig = parseAccessTokenConfig(env);
+  if (tokenConfig.ok) {
+    const cookieVal = readCookieValue(request.headers.get("cookie"), NABD_SESSION_COOKIE);
+    if (cookieVal) {
+      const payload = verifySignedSessionToken(cookieVal, tokenConfig.signingMaterial, {
+        sessionSecret: env.NABD_SESSION_SECRET,
+      });
+      if (payload?.sid) {
+        try {
+          await revokeSession(payload.sid, payload.exp * 1000, {
+            revocationStore: options?.revocationStore,
+            env,
+          });
+        } catch (err) {
+          console.error("[session] failed to revoke session:", err);
+        }
+      }
+    }
   }
 
   return new Response(JSON.stringify({ ok: true, authenticated: false }), {

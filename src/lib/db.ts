@@ -1,22 +1,25 @@
 import { pendingMigrations } from "../../scripts/migration-plan.mjs";
+import { resolveDbConfig } from "./nabd/db-config.server.ts";
 
 /** Which database backend is active. */
 export type DbSource = "neon" | "pglite";
 
-// An empty/whitespace DATABASE_URL (an easy misconfig in deploy UIs) must mean
-// "unset" — otherwise production would silently run on the PGLite fallback.
-const rawDatabaseUrl =
-  typeof process !== "undefined" ? process.env.DATABASE_URL : undefined;
-const databaseUrl =
-  rawDatabaseUrl && rawDatabaseUrl.trim() ? rawDatabaseUrl : undefined;
+// Authoritative resolver shared with the security layer (P3-02).
+// An empty/whitespace URL means "unset"; conflicting or malformed URLs are
+// retained as errors and every query fails closed instead of silently picking one.
+const dbConfig = resolveDbConfig(
+  typeof process !== "undefined" ? process.env : {},
+);
+const databaseUrl = dbConfig.databaseUrl;
 
 /**
- * Active backend: real **Neon** when `DATABASE_URL` is set (deployed / configured
- * sandbox), otherwise a local embedded **PGLite** (Postgres compiled to WASM) so
- * the app has a working database even with nothing configured — the live preview
- * included. Swap in Neon later by just setting `DATABASE_URL`; no code changes.
+ * Active backend: real **Neon/Postgres** when a DB URL is set (deployed /
+ * configured sandbox), otherwise a local embedded **PGLite** (Postgres compiled
+ * to WASM) so the app has a working database even with nothing configured — the
+ * live preview included. Swap in Neon later by just setting `DATABASE_URL`; no
+ * code changes.
  */
-export const dbSource: DbSource = databaseUrl ? "neon" : "pglite";
+export const dbSource: DbSource = dbConfig.backend === "postgres" ? "neon" : "pglite";
 
 /**
  * Minimal shared SQL surface, satisfied by both Neon and PGLite. Both the
@@ -93,7 +96,12 @@ function createNeonSql(): Promise<Sql> {
     types.setTypeParser(OID_INT8, Number);
     types.setTypeParser(OID_DATE, identity);
     types.setTypeParser(OID_INTERVAL, identity);
-    const pool = new Pool({ connectionString: databaseUrl });
+    const pool = new Pool({
+      connectionString: databaseUrl,
+      connectionTimeoutMillis: 5_000,
+      idleTimeoutMillis: 30_000,
+      max: 10,
+    });
     return toSql(async <T>(text: string, params: unknown[]) => {
       const res = await pool.query(text, params);
       return res.rows as T[];
@@ -199,6 +207,11 @@ async function createSql(): Promise<Sql> {
     throw new Error(
       "@/lib/db is server-only — call getSql() from a createServerFn handler " +
         "or a server route loader, never from client code.",
+    );
+  }
+  if (dbConfig.errors.length > 0) {
+    throw new Error(
+      `[db] invalid database configuration: ${dbConfig.errors.join("; ")}`,
     );
   }
   return dbSource === "neon" ? createNeonSql() : createPgliteSql();
