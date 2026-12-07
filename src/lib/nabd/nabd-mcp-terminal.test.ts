@@ -273,7 +273,7 @@ describe("Phase 5 (PR #5) — Hardened MCP & Terminal Security Controls", () => 
 
       const env: NodeJS.ProcessEnv = {
         NODE_ENV: "production",
-        NABD_ACCESS_TOKEN: "nabd-tok-12345678",
+        NABD_ACCESS_TOKEN: "test-access-token",
         OPENAI_API_KEY: "sk-proj-top-secret-openai-998877",
         UPSTASH_REDIS_REST_URL: "https://upstash.invalid",
         UPSTASH_REDIS_REST_TOKEN: "upstash_secret_token_998877",
@@ -915,7 +915,7 @@ describe("Phase 5 (PR #5) — Hardened MCP & Terminal Security Controls", () => 
         PATH: process.env.PATH,
         LANG: "C.UTF-8",
         TZ: "UTC",
-        NABD_ACCESS_TOKEN: "nabd-term-access-1234",
+        NABD_ACCESS_TOKEN: "test-terminal-token",
         DATABASE_URL: "postgres://u:secret_pg_pass_7788@db.local:5432/app",
         OPENAI_API_KEY: "sk-proj-terminal-secret-112233",
         FIRECRAWL_API_KEY: "fc-terminal-secret-445566",
@@ -943,7 +943,9 @@ describe("Phase 5 (PR #5) — Hardened MCP & Terminal Security Controls", () => 
         { input: { command: "echo", args: ["`id`"] }, code: "shell_injection_blocked" },
         { input: { command: "node", args: [".env"] }, code: "sensitive_path" },
         { input: { command: "node", args: ["../outside"] }, code: "invalid_args" },
+        { input: { command: "node", args: ["--file=../outside"] }, code: "invalid_args" },
         { input: { command: "node", args: [".github/workflows/ci.yml"] }, code: "sensitive_path" },
+        { input: { command: "node", args: ["--config=.github/workflows/ci.yml"] }, code: "sensitive_path" },
         { input: { command: "node", args: ["/etc/passwd"] }, code: "invalid_args" },
         { input: { command: "echo", args: ["ok"], cwd: "../outside" }, code: "invalid_args" },
         { input: { command: "echo", args: ["ok"], cwd: ".env" }, code: "sensitive_path" },
@@ -1145,9 +1147,32 @@ describe("Phase 5 (PR #5) — Hardened MCP & Terminal Security Controls", () => 
       assert.equal(childOut.oai, null);
       assert.equal(childOut.upstash, null);
       assert.equal(childOut.fc, null);
+      const allowedChildKeys =
+        process.platform === "win32"
+          ? new Set([
+              "PATH",
+              "LANG",
+              "LC_ALL",
+              "TZ",
+              "HOMEDRIVE",
+              "HOMEPATH",
+              "LOGONSERVER",
+              "SYSTEMDRIVE",
+              "SYSTEMROOT",
+              "TEMP",
+              "TMP",
+              "USERDOMAIN",
+              "USERNAME",
+              "USERPROFILE",
+              "WINDIR",
+              "PATHEXT",
+              "COMSPEC",
+              "OS",
+            ])
+          : new Set(["PATH", "LANG", "LC_ALL", "TZ"]);
       for (const k of childOut.keys) {
         assert.equal(
-          ["PATH", "LANG", "LC_ALL", "TZ"].includes(k),
+          allowedChildKeys.has(k),
           true,
           `Unexpected env var leaked to child process: ${k}`,
         );

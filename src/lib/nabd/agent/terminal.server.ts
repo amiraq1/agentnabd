@@ -235,14 +235,14 @@ function isSensitiveOrUnsafeArg(arg: string): { code: "invalid_args" | "sensitiv
   if (arg.startsWith("/") || arg === "~" || arg.startsWith("~/") || /^[a-zA-Z]:/.test(arg)) {
     return { code: "invalid_args", reason: "المسارات المطلقة أو مسارات المنزل (~/) مرفوضة في الطرفية" };
   }
-  if (arg === ".." || /(?:^|\/)\.\.(?:$|\/)/.test(arg)) {
+  if (arg === ".." || /(?:^|[/:=])\.\.(?:$|\/)/.test(arg)) {
     return { code: "invalid_args", reason: "ممنوع استخدام مقطع التجاوز (..) في معاملات الطرفية" };
   }
   if (
     /(?:^|[/:=])(?:\.\/)?\.env(?:\.[a-z0-9_-]+)?$/i.test(arg) ||
-    /(?:^|\/)\.env(?:\.|\/|$)/i.test(arg) ||
-    /(?:^|\/)\.github\/workflows(?:$|\/)/i.test(arg) ||
-    /(?:^|\/)\.git(?:$|\/)/i.test(arg)
+    /(?:^|[/:=])\.env(?:\.|\/|$)/i.test(arg) ||
+    /(?:^|[/:=])\.github\/workflows(?:$|\/)/i.test(arg) ||
+    /(?:^|[/:=])\.git(?:$|\/)/i.test(arg)
   ) {
     return {
       code: "sensitive_path",
