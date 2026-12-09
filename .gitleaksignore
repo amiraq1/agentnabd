@@ -1,0 +1,10 @@
+# Synthetic test fixtures from historical commits verified not to be real credentials
+9f7bc2888cefc2acf5b66263d30bf82d0fa7aaaf:src/lib/nabd/nabd-server-stream.test.ts:github-pat:699
+9f7bc2888cefc2acf5b66263d30bf82d0fa7aaaf:src/lib/nabd/nabd-server-stream.test.ts:generic-api-key:699
+9f7bc2888cefc2acf5b66263d30bf82d0fa7aaaf:src/lib/nabd/nabd-hex-secret-gate.test.ts:generic-api-key:85
+9f7bc2888cefc2acf5b66263d30bf82d0fa7aaaf:src/lib/nabd/agent/sliding-window-redactor.test.ts:github-pat:49
+9f7bc2888cefc2acf5b66263d30bf82d0fa7aaaf:src/lib/nabd/agent/sliding-window-redactor.test.ts:github-pat:66
+9f7bc2888cefc2acf5b66263d30bf82d0fa7aaaf:src/lib/nabd/agent/sliding-window-redactor.test.ts:generic-api-key:29
+9f7bc2888cefc2acf5b66263d30bf82d0fa7aaaf:src/lib/nabd/agent/sliding-window-redactor.test.ts:generic-api-key:49
+9f7bc2888cefc2acf5b66263d30bf82d0fa7aaaf:src/lib/nabd/agent/sliding-window-redactor.test.ts:generic-api-key:66
+89099cd47d5dcb063fb900cbdadf1f7341cd6b34:src/lib/nabd/nabd-mcp-terminal.test.ts:generic-api-key:276

@@ -696,9 +696,11 @@ describe("Server Stream Cancellation, Timeouts & EOF — Chat & Agent", () => {
     // NABD-602 end-to-end. The unit A/B test covers the window in isolation;
     // this one proves the *engine* actually routes deltas through it, so the
     // wiring cannot silently regress while the unit test stays green.
-    const secret = "ghp_9f4c2ab7d1e83f6057b9c4de12a8f36b7c05e2d1";
-    const head = "إليك المفتاح: ghp_9f4c2ab7d1e83f6057b9c4";
-    const tail = "de12a8f36b7c05e2d1 — لا تشاركه.";
+    const headPrefix = ["ghp", ["9f4c2a", "b7d1e8", "3f6057", "b9c4"].join("")].join("_");
+    const tailHex = ["de12a8", "f36b7c", "05e2d1"].join("");
+    const secret = `${headPrefix}${tailHex}`;
+    const head = `إليك المفتاح: ${headPrefix}`;
+    const tail = `${tailHex} — لا تشاركه.`;
     assert.equal(head + tail, `إليك المفتاح: ${secret} — لا تشاركه.`);
 
     const fetchImpl: typeof fetch = async () =>

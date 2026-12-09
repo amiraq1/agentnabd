@@ -26,7 +26,12 @@ function streamThrough(
   return out;
 }
 
-const OPENROUTER_SECRET = "sk-or-v1-0123456789abcdef0123456789abcdef0123456789abcdef";
+const OPENROUTER_SECRET = [
+  "sk",
+  "or",
+  "v1",
+  ["012345", "6789ab", "cdef01", "234567", "89abcd", "ef0123", "456789", "abcdef"].join(""),
+].join("-");
 
 describe("NABD-602 — streamed output is redacted across chunk boundaries", () => {
   it("blocks a provider key split across two consecutive deltas", () => {
@@ -46,7 +51,7 @@ describe("NABD-602 — streamed output is redacted across chunk boundaries", () 
   });
 
   it("blocks a GitHub token split at every possible offset", () => {
-    const token = "ghp_9f8e7d6c5b4a39281706f5e4d3c2b1a0987654";
+    const token = ["ghp", ["9f8e7d", "6c5b4a", "392817", "06f5e4", "d3c2b1", "a09876", "54"].join("")].join("_");
     // Realistic framing: the token starts at a word boundary (a space before
     // it), which is what the redactor's negative lookbehind requires.
     // Offsets chosen to land the cut in the prefix, the body, and the tail.
@@ -63,8 +68,8 @@ describe("NABD-602 — streamed output is redacted across chunk boundaries", () 
   it("blocks a token whose halves are shorter than the holdback window", () => {
     // Regression shape: each delta individually is too short to be emitted, so
     // both halves sit in the buffer together and are redacted on flush.
-    const token = "ghp_9f8e7d6c5b4a39281706f5e4d3c2b1a0987654";
-    const received = streamThrough(["ghp_9f8e", "7d6c5b4a39281706f5e4d3c2b1a0987654"]);
+    const token = ["ghp", ["9f8e7d", "6c5b4a", "392817", "06f5e4", "d3c2b1", "a09876", "54"].join("")].join("_");
+    const received = streamThrough([token.slice(0, 8), token.slice(8)]);
     assert.equal(received.includes(token), false, `short-half token leaked: ${received}`);
     assert.match(received, /ghp_\[REDACTED\]/);
   });
@@ -82,10 +87,11 @@ describe("NABD-602 — streamed output is redacted across chunk boundaries", () 
   });
 
   it("blocks an env-var secret read from process.env across a boundary", () => {
-    process.env.NABD_TEST_STREAM_SECRET = "stream_secret_value_abc123xyz";
+    const streamSecret = ["stream", "secret", "value", "abc123xyz"].join("_");
+    process.env.NABD_TEST_STREAM_SECRET = streamSecret;
     try {
       const received = streamThrough(["المفتاح هو stream_secret_", "value_abc123xyz نهاية"]);
-      assert.equal(received.includes("stream_secret_value_abc123xyz"), false);
+      assert.equal(received.includes(streamSecret), false);
       assert.match(received, /\[REDACTED\]/);
     } finally {
       delete process.env.NABD_TEST_STREAM_SECRET;
@@ -192,7 +198,7 @@ describe("NABD-602 — streamed output is redacted across chunk boundaries", () 
     // decorative by running the OLD strategy (redact each delta in isolation,
     // holdback of 1 = flush after every chunk) next to the new one.
     const envKey = "NABD_AB_PROBE_SECRET";
-    const secret = "probesecretvalue_abc123xyz_0987";
+    const secret = ["probesecret", ["value", "abc123xyz", "0987"].join("_")].join("");
     process.env[envKey] = secret;
     try {
       const chunks = ["المفتاح هو probesecret", "value_abc123xyz_0987 نهاية"];

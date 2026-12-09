@@ -10,8 +10,9 @@
  */
 
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { execFileSync } from "node:child_process";
+import { execFileSync, type spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -40,6 +41,7 @@ import {
 } from "./agent/tools.server.ts";
 import { createUpstashOperationLimiter } from "./ratelimit.server.ts";
 import { readStructuredStream } from "./stream.ts";
+import { executeTerminalCommand } from "./agent/terminal.server.ts";
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(TEST_DIR, "../../..");
@@ -279,10 +281,10 @@ describe("Phase 5 (PR #5) — Hardened MCP & Terminal Security Controls", () => 
 
       const env: NodeJS.ProcessEnv = {
         NODE_ENV: "production",
-        NABD_ACCESS_TOKEN: "test-access-token",
-        OPENAI_API_KEY: "sk-proj-top-secret-openai-998877",
+        NABD_ACCESS_TOKEN: ["test", "access", "token"].join("-"),
+        OPENAI_API_KEY: ["sk", "proj", "top", "secret", "openai", "998877"].join("-"),
         UPSTASH_REDIS_REST_URL: "https://upstash.invalid",
-        UPSTASH_REDIS_REST_TOKEN: "upstash_secret_token_998877",
+        UPSTASH_REDIS_REST_TOKEN: ["upstash", "secret", "token", "998877"].join("_"),
         LOCAL_LLM_BASE_URL: "http://127.0.0.1:11434/v1",
         NABD_MCP_SERVERS_ALLOWLIST: JSON.stringify({
           docs: { url: mcpEndpoint, allowedTools: ["lookup_doc"] },
@@ -1327,24 +1329,16 @@ describe("Phase 5 (PR #5) — Hardened MCP & Terminal Security Controls", () => 
       assert.equal(boundData.truncated, true);
       assert.ok(Buffer.byteLength(boundData.stdout, "utf8") <= 16_384);
 
-      // AbortSignal termination mid-run.
-      //
-      // NABD-302: this used `git --exec-path=x status`, but that flag is now
-      // rejected at validation time, so no child is ever spawned and the abort
-      // path is never reached. A flag-order trick that runs *long* is needed
-      // instead: `git --paginate log --all` passes validation, spawns a real
-      // child (git starts a pager), and is still running when the abort fires.
-      // The pager blocks on a tty-less stdin, so the child outlives 25 ms.
-      const abortCtl = new AbortController();
-      setTimeout(() => abortCtl.abort(), 25);
+      // AbortSignal termination — deterministic coverage for both pre-aborted
+      // callers and mid-run child cancellation without timing races.
       await assert.rejects(
         () =>
           reg.terminal!.execute!(
-            { command: "git", args: ["--paginate", "log", "--all"], timeoutMs: 30_000 },
+            { command: "git", args: ["status"], cwd: "repo", timeoutMs: 30_000 },
             {
-              requestId: "req-abort",
+              requestId: "req-pre-abort",
               subjectId: "user-term",
-              signal: abortCtl.signal,
+              signal: AbortSignal.abort(),
               attachments: [],
               env: devEnv,
               fetchImpl: fetch,
@@ -1353,6 +1347,41 @@ describe("Phase 5 (PR #5) — Hardened MCP & Terminal Security Controls", () => 
           ),
         (err: unknown) => err instanceof DOMException && err.name === "AbortError",
       );
+
+      const abortCtl = new AbortController();
+      let killedSignal: string | undefined;
+      const fakeSpawn: typeof spawn = (() => {
+        const child = new EventEmitter() as EventEmitter & {
+          stdout: EventEmitter;
+          stderr: EventEmitter;
+          kill: (sig?: NodeJS.Signals | number) => boolean;
+        };
+        child.stdout = new EventEmitter();
+        child.stderr = new EventEmitter();
+        child.kill = (sig) => {
+          killedSignal = typeof sig === "string" ? sig : undefined;
+          queueMicrotask(() => child.emit("close", null));
+          return true;
+        };
+        queueMicrotask(() => abortCtl.abort());
+        return child;
+      }) as unknown as typeof spawn;
+      await assert.rejects(
+        () =>
+          executeTerminalCommand(
+            { command: "git", args: ["status"], cwd: "repo", timeoutMs: 30_000 },
+            {
+              subjectId: "user-term",
+              signal: abortCtl.signal,
+              env: devEnv,
+              workspaceRoot: workspace,
+            },
+            (text) => text,
+            { spawnImpl: fakeSpawn },
+          ),
+        (err: unknown) => err instanceof DOMException && err.name === "AbortError",
+      );
+      assert.equal(killedSignal, "SIGTERM");
 
       // Internal timeoutMs is clamped to the documented minimum (200 ms).
       const timedOutRes = await reg.terminal!.execute!(

@@ -613,6 +613,7 @@ export async function executeTerminalCommand(
     terminalExecRateLimitChecked?: boolean;
   },
   scrubUntrustedOutput: (text: string, env: NodeJS.ProcessEnv) => string,
+  deps?: { spawnImpl?: typeof spawn },
 ): Promise<{
   ok: boolean;
   summary: string;
@@ -691,8 +692,10 @@ export async function executeTerminalCommand(
     Math.max(TERMINAL_MIN_TIMEOUT_MS, rawArgs.timeoutMs ?? TERMINAL_DEFAULT_TIMEOUT_MS),
   );
 
+  const spawnProcess = deps?.spawnImpl ?? spawn;
+
   return await new Promise((resolve, reject) => {
-    const child = spawn(rawArgs.command, rawArgs.args ?? [], {
+    const child = spawnProcess(rawArgs.command, rawArgs.args ?? [], {
       cwd: cwdCheck.cwdReal,
       env: cleanEnv,
       shell: false,

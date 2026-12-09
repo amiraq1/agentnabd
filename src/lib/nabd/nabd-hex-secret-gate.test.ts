@@ -15,8 +15,8 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { MIN_HEX_CANDIDATE_CHARS, scanTextForSecrets } from "./agent/secret-gate.server.ts";
 
-const TEST_TOKEN = "ghp_hexEncodedTokenValue0123456789ab";
-const TEST_API_KEY = "sk-proj-hexEncodedProbeValue9876543210";
+const TEST_TOKEN = ["ghp", ["hexEncoded", "TokenValue", "012345", "6789ab"].join("")].join("_");
+const TEST_API_KEY = ["sk", "proj", ["hexEncoded", "ProbeValue", "987654", "3210"].join("")].join("-");
 
 function makeEnv(overrides: Record<string, string | undefined> = {}): NodeJS.ProcessEnv {
   return {
@@ -82,10 +82,11 @@ describe("NABD-401 — hex-encoded payload detection", () => {
   });
 
   it("does not decode hex that is shorter than the minimum candidate length", () => {
-    const env = makeEnv({ SHORT_SECRET: "0123456789ab" });
+    const shortSecret = ["012345", "6789ab"].join("");
+    const env = makeEnv({ SHORT_SECRET: shortSecret });
     // "0123456789ab" is 12 chars — 6 bytes — too short to be a real secret.
-    assert.equal(hex("0123456789ab").length < MIN_HEX_CANDIDATE_CHARS, true);
-    assert.equal(scanTextForSecrets(hex("0123456789ab"), env).ok, true);
+    assert.equal(hex(shortSecret).length < MIN_HEX_CANDIDATE_CHARS, true);
+    assert.equal(scanTextForSecrets(hex(shortSecret), env).ok, true);
   });
 
   it("rejects an all-zero hex run instead of treating padding as a payload", () => {

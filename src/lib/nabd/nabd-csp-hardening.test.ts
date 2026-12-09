@@ -106,7 +106,8 @@ describe("NABD-601 / G7 — vercel.json CSP is narrowed", () => {
     );
 
     // The hash must correspond to a real inline <script> in the install page.
-    const page = readFileSync(INSTALL_PAGE_PATH, "utf8");
+    // Normalize CRLF -> LF because Git on Windows checks out *.html with CRLF while Vercel/Linux serves LF.
+    const page = readFileSync(INSTALL_PAGE_PATH, "utf8").replace(/\r\n/g, "\n");
     const inlineBodies = [...page.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map(
       (m) => m[1],
     );
