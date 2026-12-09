@@ -25,37 +25,55 @@
   --color-amber-soft: var(--c-amber-soft);
 }
 
+/* ScreenBench matcha (2026-12-09, `screenbench context --style matcha`):
+   the accent slot below is still named `--c-teal` — `Tone = "teal"` in
+   catalog.ts and `.dot.tone-teal` reference it, so the name stays for
+   compatibility — but it now carries matcha forest green #1b4d3e. Light
+   tokens are matcha's own: bg #f4f6f4, ink #13231d, muted #687a72,
+   line #e1e8e3, surface-2 #e9efe9 as the sidebar, tag-bg #e5f0ea as the
+   soft accent tint, badge caramel #d96b38 as the warning amber, and
+   matcha's shadow / shadow-lg for the page and composer shadows.
+   Radius 18px and section gap 24px already matched matcha. Buttons and
+   single-line inputs are capsules (matcha --btn-radius / --input-radius
+   999px); textareas keep 12px. The dark theme is derived from the same
+   matcha hues — matcha ships no dark variant (see the dark block). */
 :root {
-  --c-bg: #e7efec;
-  --c-sidebar: #f6faf8;
+  --c-bg: #f4f6f4;
+  --c-sidebar: #e9efe9;
   --c-surface: #ffffff;
-  --c-fg: #13211e;
-  --c-muted: #5b726c;
-  --c-line: #d3e2dc;
-  --c-teal: #0f766e;
-  --c-teal-ink: #f3fffc;
-  --c-teal-soft: #d5f3ee;
-  --c-amber: #9a5b12;
+  --c-fg: #13231d;
+  --c-muted: #687a72;
+  --c-line: #e1e8e3;
+  --c-teal: #1b4d3e;
+  --c-teal-ink: #ffffff;
+  --c-teal-soft: #e5f0ea;
+  --c-amber: #d96b38;
   --c-amber-soft: #f8ecda;
   --c-overlay: rgb(10 22 20 / 0.48);
-  --c-shadow: 0 16px 40px rgb(16 40 36 / 0.1);
+  --c-shadow: 0 2px 6px rgba(19, 35, 29, 0.04), 0 10px 26px rgba(19, 35, 29, 0.06);
   --c-radius: 18px;
   --c-section-gap: 24px;
   --c-line-soft: rgba(19,35,29,.07);
-  --c-composer-shadow: 0 12px 28px -12px rgba(0,0,0,.14);
+  --c-composer-shadow: 0 12px 28px rgba(27, 77, 62, 0.32);
   color-scheme: light;
 }
 
+/* Derived dark palette — matcha ships no dark variant, so this is a
+   derivation from the same hues, not a ScreenBench token set: page
+   #0f1512, sidebar #16211b, surface #1b2a23, accent lightened to #7fbfa3
+   so it stays legible on dark, soft tint #1d332a. Text, muted, line,
+   amber, overlay and shadows are unchanged from the previous dark
+   theme (matcha is silent there). */
 html[data-theme="dark"] {
-  --c-bg: #0c1211;
-  --c-sidebar: #111a18;
-  --c-surface: #182421;
+  --c-bg: #0f1512;
+  --c-sidebar: #16211b;
+  --c-surface: #1b2a23;
   --c-fg: #e8f4f0;
   --c-muted: #93ada6;
   --c-line: #2b3c38;
-  --c-teal: #2dd4bf;
+  --c-teal: #7fbfa3;
   --c-teal-ink: #06221e;
-  --c-teal-soft: #14332f;
+  --c-teal-soft: #1d332a;
   --c-amber: #f0b45a;
   --c-amber-soft: #3a2c16;
   --c-overlay: rgb(0 0 0 / 0.58);
@@ -69,15 +87,15 @@ html[data-theme="dark"] {
 
 @media (prefers-color-scheme: dark) {
   html[data-theme="auto"] {
-    --c-bg: #0c1211;
-    --c-sidebar: #111a18;
-    --c-surface: #182421;
+    --c-bg: #0f1512;
+    --c-sidebar: #16211b;
+    --c-surface: #1b2a23;
     --c-fg: #e8f4f0;
     --c-muted: #93ada6;
     --c-line: #2b3c38;
-    --c-teal: #2dd4bf;
+    --c-teal: #7fbfa3;
     --c-teal-ink: #06221e;
-    --c-teal-soft: #14332f;
+    --c-teal-soft: #1d332a;
     --c-amber: #f0b45a;
     --c-amber-soft: #3a2c16;
     --c-overlay: rgb(0 0 0 / 0.58);
@@ -390,12 +408,13 @@ button,
   height: 2.75rem;
 }
 
+/* matcha --btn-radius: 999px (capsule buttons). */
 .primary,
 .ghost,
 .danger {
   min-height: 2.75rem;
   padding: 0.45rem 0.9rem;
-  border-radius: 0.8rem;
+  border-radius: 999px;
   border: 1px solid transparent;
   font-weight: 600;
 }
@@ -492,7 +511,7 @@ button,
 .search {
   width: 100%;
   min-height: 2.75rem;
-  border-radius: 0.75rem;
+  border-radius: 999px;
   padding: 0.4rem 0.75rem;
 }
 
@@ -2105,17 +2124,19 @@ html[data-theme="auto"] .stop-btn {
   gap: 0.7rem;
 }
 
+/* matcha --input-radius: 999px (capsule inputs); textareas keep 12px. */
 .field,
 .select,
 .policy {
   width: 100%;
   min-height: 2.75rem;
-  border-radius: 0.75rem;
+  border-radius: 999px;
   padding: 0.45rem 0.7rem;
 }
 
 textarea.field {
   min-height: 5.5rem;
+  border-radius: 0.75rem;
   resize: vertical;
 }
 

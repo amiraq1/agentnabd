@@ -23,7 +23,7 @@ export const Route = createRootRoute({
       },
       { property: "og:url", content: "https://agent.amiraq.org/" },
       { name: "twitter:image", content: "https://agent.amiraq.org/og.jpg" },
-      { name: "theme-color", content: "#0f766e" },
+      { name: "theme-color", content: "#1b4d3e" },
     ],
     links: [
       { rel: "icon", type: "image/svg+xml", href: "/favicon.svg" },
