@@ -215,8 +215,17 @@ export interface ApprovalStore {
     decision: "approve" | "deny";
   }): Promise<VerifyApprovalResult>;
   get(approvalId: string): Promise<ApprovalRecord | undefined>;
-  /** Invalidate all pending approvals belonging to a cancelled/disconnected run. */
-  invalidateRun(requestId: string): Promise<number>;
+  /**
+   * Invalidate all pending approvals belonging to a cancelled/disconnected run.
+   *
+   * NABD-204: `requestId` alone is not a unique key across subjects — two users
+   * can (in principle) produce the same run id, and the previous implementation
+   * scanned *every* pending row for *every* user before filtering in JS. Pass
+   * `subjectId` to scope the invalidation to one user via a single indexed
+   * UPDATE. Callers that omit it keep the old, broader behaviour, but they also
+   * cross user boundaries.
+   */
+  invalidateRun(requestId: string, subjectId?: string): Promise<number>;
   /** Delete expired or aged consumed approvals from the database. */
   cleanup(options?: { consumedRetentionMs?: number }): Promise<number>;
   clear(): Promise<void>;
@@ -349,9 +358,16 @@ export function createApprovalStore(options: ApprovalStoreOptions = {}): Approva
       };
 
       await sql.query(
-        `INSERT INTO approvals (id, user_id, args_hash, state, expires_at)
-         VALUES ($1, $2, $3, $4, $5::timestamptz)`,
-        [approvalId, input.subjectId, argsHash, JSON.stringify(statePayload), expiresIso],
+        `INSERT INTO approvals (id, user_id, request_id, args_hash, state, expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6::timestamptz)`,
+        [
+          approvalId,
+          input.subjectId,
+          input.requestId,
+          argsHash,
+          JSON.stringify(statePayload),
+          expiresIso,
+        ],
       );
 
       return {
@@ -515,35 +531,35 @@ export function createApprovalStore(options: ApprovalStoreOptions = {}): Approva
       };
     },
 
-    async invalidateRun(requestId) {
+    async invalidateRun(requestId, subjectId) {
       const sql = await resolveSql();
-      const pendingRows = await sql.query<{ id: string; state: unknown }>(
-        `SELECT id, state
-         FROM approvals
-         WHERE consumed_at IS NULL
-           AND expires_at > now()`,
-      );
-      const matchingIds: string[] = [];
-      for (const r of pendingRows) {
-        const parsed = parseStoredState(r.state);
-        if (parsed?.requestId === requestId) {
-          matchingIds.push(r.id);
-        }
-      }
-      if (matchingIds.length === 0) return 0;
-      let updated = 0;
-      for (const id of matchingIds) {
-        const res = await sql.query<{ id: string }>(
+      // NABD-204/G6: single indexed UPDATE scoped by (request_id, user_id).
+      // The partial index approvals_request_id_user_id_pending_idx covers this
+      // predicate exactly, so no row outside the run is ever read.
+      if (subjectId) {
+        const updated = await sql.query<{ id: string }>(
           `UPDATE approvals
            SET consumed_at = now()
-           WHERE id = $1
+           WHERE request_id = $1
+             AND user_id = $2
              AND consumed_at IS NULL
            RETURNING id`,
-          [id],
+          [requestId, subjectId],
         );
-        updated += res.length;
+        return updated.length;
       }
-      return updated;
+
+      // Legacy path: no subject supplied, so every subject's rows with this run
+      // id are invalidated. Still indexed on request_id — never a full scan.
+      const updated = await sql.query<{ id: string }>(
+        `UPDATE approvals
+         SET consumed_at = now()
+         WHERE request_id = $1
+           AND consumed_at IS NULL
+         RETURNING id`,
+        [requestId],
+      );
+      return updated.length;
     },
 
     async cleanup(cleanupOpts) {

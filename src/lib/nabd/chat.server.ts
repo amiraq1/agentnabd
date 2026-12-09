@@ -167,7 +167,11 @@ function parseAllowedOriginsEnv(raw: string | undefined): string[] {
 }
 
 function isProductionRuntime(env: NodeJS.ProcessEnv): boolean {
-  return env.NODE_ENV === "production" || env.VERCEL === "1";
+  return (
+    env.NODE_ENV === "production" ||
+    env.VERCEL === "1" ||
+    env.VERCEL_ENV === "production"
+  );
 }
 
 function platformOrigins(env: NodeJS.ProcessEnv): string[] {

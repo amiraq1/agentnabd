@@ -183,18 +183,23 @@ export interface SessionRevocationStore {
 
 const localRevokedSessions = new Map<string, number>();
 
+const LOCAL_REVOKED_SESSIONS_MAX = 5_000;
+
 function pruneLocalRevokedSessions(nowMs: number): void {
   for (const [sid, expMs] of localRevokedSessions) {
     if (expMs <= nowMs) localRevokedSessions.delete(sid);
   }
-  if (localRevokedSessions.size > 5_000) {
-    const excess = localRevokedSessions.size - 5_000;
-    let i = 0;
-    for (const k of localRevokedSessions.keys()) {
-      localRevokedSessions.delete(k);
-      i += 1;
-      if (i >= excess) break;
-    }
+  if (localRevokedSessions.size <= LOCAL_REVOKED_SESSIONS_MAX) return;
+
+  // NABD-504: evict by nearest expiry, not insertion order. Evicting in
+  // insertion order can drop a session that is still valid for up to 12 hours
+  // while keeping one that expires in a minute — i.e. it can un-revoke a live
+  // session. Sorting by expiresAt first guarantees the entries discarded are
+  // the ones that would have aged out of the registry soonest anyway.
+  const byExpiryAsc = [...localRevokedSessions.entries()].sort((a, b) => a[1] - b[1]);
+  const excess = localRevokedSessions.size - LOCAL_REVOKED_SESSIONS_MAX;
+  for (let i = 0; i < excess; i += 1) {
+    localRevokedSessions.delete(byExpiryAsc[i]![0]);
   }
 }
 
@@ -236,6 +241,19 @@ export function createSessionRevocationStore(options?: {
 }
 
 export const defaultSessionRevocationStore = createSessionRevocationStore();
+
+/**
+ * Production runtime detection shared by the revocation gate (NABD-501).
+ * Mirrors the fail-closed gate in `authorizeApiRequest` so both agree on what
+ * "production" means.
+ */
+function isProductionRuntime(env: NodeJS.ProcessEnv): boolean {
+  return (
+    env.NODE_ENV === "production" ||
+    env.VERCEL === "1" ||
+    env.VERCEL_ENV === "production"
+  );
+}
 
 export async function revokeSession(
   sid: string,
@@ -285,6 +303,15 @@ export async function checkSessionRevocation(
     } catch {
       return "unavailable";
     }
+  }
+  // NABD-501: the PGlite fallback keeps revocations in an in-process Map, which
+  // cannot see other serverless instances and is lost on cold start. In
+  // production that is a silent fail-OPEN: a cookie revoked on one instance is
+  // still accepted by the next one, so logout would appear to succeed while the
+  // session stays valid for the full 12h TTL. Refuse instead of trusting it.
+  // Dev/test keep the local map (single process, no cross-instance exposure).
+  if (isProductionRuntime(options?.env ?? process.env)) {
+    return "unavailable";
   }
   pruneLocalRevokedSessions(nowMs);
   const exp = localRevokedSessions.get(sid);
@@ -413,7 +440,7 @@ export function isHttpsRequest(request: Request, env: NodeJS.ProcessEnv = proces
     const xfProto = request.headers.get("x-forwarded-proto")?.split(",")[0]?.trim().toLowerCase();
     if (xfProto === "https") return true;
   }
-  return env.NODE_ENV === "production" || env.VERCEL === "1";
+  return isProductionRuntime(env);
 }
 
 /**
@@ -455,13 +482,79 @@ export function buildClearSessionCookieHeader(
   return parts.join("; ");
 }
 
-function isLoopbackRequest(request: Request): boolean {
+/**
+ * Proxy headers that mean "this request reached us through something else".
+ * `request.url` is built from the `Host` header, so a client can claim
+ * `Host: 127.0.0.1` and make any request look local (NABD-502). If any of these
+ * is present the request is being forwarded and the loopback claim is worthless.
+ */
+const PROXY_FORWARDING_HEADERS = [
+  "x-forwarded-for",
+  "x-forwarded-host",
+  "x-forwarded-proto",
+  "x-forwarded-port",
+  "forwarded",
+  "x-real-ip",
+] as const;
+
+/**
+ * Development-only loopback lock (NABD-502/G5).
+ *
+ * `request.url` is derived from the client-supplied `Host` header, so hostname
+ * matching alone is spoofable: a remote client sending `Host: 127.0.0.1` would
+ * unlock unauthenticated access. We therefore require *all* of:
+ *   1. no forwarding header of any kind (forwarded requests are never "local"),
+ *   2. a loopback hostname *and* a loopback socket address when the runtime
+ *      exposes one (Node/Vercel expose `request.socket`/`request.ip` variants).
+ * Anything we cannot positively establish is treated as remote — fail closed.
+ */
+function getPeerAddress(request: Request): string | null {
+  // Node's Request (`undici`) and several serverless runtimes attach the real
+  // peer to a non-standard property; TypeScript needs a narrow cast for it.
+  const carrier = request as unknown as {
+    socket?: { remoteAddress?: string };
+    ip?: string;
+    connection?: { remoteAddress?: string };
+    headers?: Headers;
+  };
+  const runtimeIp = carrier.headers?.get("x-vercel-forwarded-for") ?? null;
+  return carrier.socket?.remoteAddress ?? carrier.connection?.remoteAddress ?? carrier.ip ?? runtimeIp;
+}
+
+function isLoopbackAddress(addr: string | null | undefined): boolean {
+  if (!addr) return false;
+  const normalized = addr.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (normalized === "::1" || normalized === "localhost") return true;
+  // IPv4-mapped IPv6 peer (`::ffff:127.0.0.1`) is a loopback connection too.
+  if (normalized === "::ffff:127.0.0.1") return true;
+  return /^127(?:\.\d{1,3}){3}$/.test(normalized);
+}
+
+export function isLoopbackRequest(request: Request): boolean {
+  // 1. Forwarded ⇒ not local, regardless of what the Host header claims.
+  for (const header of PROXY_FORWARDING_HEADERS) {
+    if (request.headers.has(header)) return false;
+  }
+
+  // 2. Hostname must be literally loopback (not "localhost.evil.com").
+  let hostname: string;
   try {
-    const hostname = new URL(request.url).hostname.toLowerCase();
-    return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "::1" || hostname === "[::1]";
+    hostname = new URL(request.url).hostname.toLowerCase();
   } catch {
     return false;
   }
+  const hostIsLoopback =
+    hostname === "localhost" ||
+    hostname === "127.0.0.1" ||
+    hostname === "::1" ||
+    hostname === "[::1]";
+  if (!hostIsLoopback) return false;
+
+  // 3. If the runtime exposes the peer address, it must ALSO be loopback.
+  //    A spoofed Host with a genuinely remote socket is rejected here.
+  const peer = getPeerAddress(request);
+  if (peer && !isLoopbackAddress(peer)) return false;
+  return true;
 }
 
 /**
@@ -650,7 +743,7 @@ export async function authorizeApiRequest(
     };
   }
 
-  const isProd = env.NODE_ENV === "production" || env.VERCEL === "1";
+  const isProd = isProductionRuntime(env);
   if (!isProd && env.NABD_DEV_ALLOW_NO_AUTH === "true" && isLoopbackRequest(request)) {
     return {
       ok: true,

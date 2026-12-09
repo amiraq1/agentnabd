@@ -15,7 +15,7 @@ In scope for `amiraq1/agentnabd`:
 
 - Server API endpoints (`/api/chat`, `/api/agent/approve`, `/api/nabd/session`, `/api/nabd/tools`)
 - Authentication, session cookies, same-origin checks, and rate limiting
-- Stateless HMAC-SHA256 tool approval tokens and replay/binding validation
+- Server-side tool approval records in the database: single-use atomic consumption (`consumed_at IS NULL`), canonical `args_hash` binding, and `user_id` subject binding
 - Agent tool execution boundaries (SSRF protections, DNS IP pinning, workspace path allowlisting, and untrusted tool output framing)
 - Client XSS, Markdown sanitization, and HTTP security headers (`vercel.json`)
 

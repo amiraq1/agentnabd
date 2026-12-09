@@ -1,6 +1,7 @@
 import { z } from "zod";
 import {
   NABD_SESSION_COOKIE,
+  authorizeApiRequest,
   buildClearSessionCookieHeader,
   buildSessionCookieHeader,
   createSignedSessionToken,
@@ -12,6 +13,7 @@ import {
   verifySignedSessionToken,
   type SessionRevocationStore,
 } from "./auth.server.ts";
+import { createToolRegistry, getPublicToolCatalog } from "./agent/tools.server.ts";
 import {
   extractClientIp,
   isJsonContentType,
@@ -43,6 +45,39 @@ export async function handleSessionGet(
     status: 200,
     headers: JSON_HEADERS,
   });
+}
+
+export async function handleToolsGet(
+  request: Request,
+  options?: {
+    env?: NodeJS.ProcessEnv;
+    revocationStore?: SessionRevocationStore;
+  },
+): Promise<Response> {
+  const env = options?.env ?? process.env;
+  const auth = await authorizeApiRequest(request, {
+    env,
+    revocationStore: options?.revocationStore,
+  });
+  if (!auth.ok) {
+    return new Response(
+      JSON.stringify({ ok: false, code: auth.code, error: auth.message }),
+      {
+        status: auth.status,
+        headers:
+          auth.status === 401
+            ? { ...JSON_HEADERS, "www-authenticate": "Bearer" }
+            : JSON_HEADERS,
+      },
+    );
+  }
+  return new Response(
+    JSON.stringify({ tools: getPublicToolCatalog(createToolRegistry({ env })) }),
+    {
+      status: 200,
+      headers: JSON_HEADERS,
+    },
+  );
 }
 
 export async function handleSessionPost(
@@ -165,6 +200,14 @@ export async function handleSessionDelete(
     });
   }
 
+  // NABD-503: a failed server-side revocation must NOT be reported as a clean
+  // logout. The cookie is still cleared locally, but if the sid was not recorded
+  // the cookie remains replayable until its TTL expires, so the caller needs to
+  // know. `ok: false` + `revocation: "failed"` keeps the response shape stable
+  // while making the partial failure visible and actionable.
+  let revocation: "none" | "revoked" | "failed" = "none";
+  let revocationError: string | undefined;
+
   const tokenConfig = parseAccessTokenConfig(env);
   if (tokenConfig.ok) {
     const cookieVal = readCookieValue(request.headers.get("cookie"), NABD_SESSION_COOKIE);
@@ -178,18 +221,29 @@ export async function handleSessionDelete(
             revocationStore: options?.revocationStore,
             env,
           });
+          revocation = "revoked";
         } catch (err) {
           console.error("[session] failed to revoke session:", err);
+          revocation = "failed";
+          revocationError = "session_revocation_failed";
         }
       }
     }
   }
 
-  return new Response(JSON.stringify({ ok: true, authenticated: false }), {
-    status: 200,
-    headers: {
-      ...JSON_HEADERS,
-      "set-cookie": buildClearSessionCookieHeader(request, env),
+  return new Response(
+    JSON.stringify({
+      ok: revocation !== "failed",
+      authenticated: false,
+      revocation,
+      ...(revocationError ? { error: revocationError } : {}),
+    }),
+    {
+      status: 200,
+      headers: {
+        ...JSON_HEADERS,
+        "set-cookie": buildClearSessionCookieHeader(request, env),
+      },
     },
-  });
+  );
 }

@@ -2,9 +2,15 @@
 /**
  * Deploy-time database migrator (node-postgres, `pg`).
  *
- * Runs during `npm run build` — on every Vercel deploy — applying pending files
- * in ../migrations to DATABASE_URL. Each file is applied in one transaction and
- * recorded in a `_migrations` table, so it runs once and is safe to re-run.
+ * Runs during `npm run release` (`db:migrate`) as a standalone release step — applying pending files
+ * in ../migrations to DATABASE_URL. All pending files are applied inside ONE
+ * transaction, together with their `_migrations` bookkeeping rows, so either the
+ * whole batch lands or none of it does; `pg_advisory_xact_lock` keeps concurrent
+ * deployers from interleaving. Each file is recorded in `_migrations` once it
+ * succeeds, so re-runs skip it.
+ *
+ * The connection is borrowed from a `pg.Pool` of size 1 and released in a
+ * `finally` block; `pool.end()` follows in the caller.
  *
  * The read is RECURSIVE (migrations/**), so the auth schema shipped in
  * migrations/auth/0001_auth.sql is applied without being moved into the top

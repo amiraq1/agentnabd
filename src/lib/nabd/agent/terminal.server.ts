@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { lstat, realpath } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
+import { clipWithMarker, renderArgvForDisplay } from "../approval-preview.ts";
 import { redactSecretsInText, sanitizeErrorText, type RateLimiter } from "../chat.server.ts";
 import { truncateUtf8Safe, utf8ByteLength } from "../context.ts";
 import {
@@ -28,7 +29,16 @@ const TERMINAL_KILL_GRACE_MS = 250;
 export const TERMINAL_ENV_ALLOWLIST = ["PATH", "LANG", "LC_ALL", "TZ"] as const;
 
 const TERMINAL_COMMAND_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
+/**
+ * Binaries that must never be allowlisted (NABD-302). Two families:
+ * - shells: interpret metacharacters, so `shell: false` no longer protects us;
+ * - command launchers / interpreters: they execute other programs from their
+ *   own arguments, so an innocent-looking allowlist entry (`env`, `xargs`,
+ *   `find`, `node`) silently becomes arbitrary code execution.
+ * Allowlisting any of these is rejected at parse time and again per call.
+ */
 const FORBIDDEN_SHELL_BINARIES = new Set([
+  // shells
   "sh",
   "bash",
   "zsh",
@@ -44,7 +54,52 @@ const FORBIDDEN_SHELL_BINARIES = new Set([
   "powershell.exe",
   "pwsh",
   "pwsh.exe",
+  // command launchers
+  "env",
+  "xargs",
+  "nohup",
+  "timeout",
+  "stdbuf",
+  "chroot",
+  "ssh",
+  "scp",
+  "nc",
+  "ncat",
+  "netcat",
+  "socat",
+  // interpreters
+  "node",
+  "nodejs",
+  "python",
+  "python2",
+  "python3",
+  "perl",
+  "ruby",
+  "php",
+  "lua",
+  "deno",
+  "bun",
+  // programs that execute or rewrite through flags
+  "find",
+  "awk",
+  "gawk",
+  "sed",
+  "tar",
+  "make",
+  "docker",
+  "podman",
+  "kubectl",
 ]);
+
+/**
+ * git is allowed (read-only workflows) but these flags either execute another
+ * program (`-c alias.x=!cmd`, `--exec-path`, `--ext-diff`, `--upload-pack`) or
+ * relocate the repository root outside the confined cwd (`-C`, `--git-dir`,
+ * `--work-tree`, `--namespace`). Each is matched with its `=` form *and* its
+ * glued form (`-cfoo`, `-C..`), so neither spelling can slip through.
+ */
+const FORBIDDEN_GIT_FLAG_RE =
+  /^(-c|--exec|--exec-path|--ext-diff|--upload-pack|--receive-pack|--git-dir|--work-tree|--namespace|-C)(=|$)/;
 
 export const TerminalInputSchema = z
   .object({
@@ -322,6 +377,19 @@ export function validateTerminalStatic(
     }
   }
 
+  if (cmd === "git") {
+    for (const arg of input.args ?? []) {
+      if (FORBIDDEN_GIT_FLAG_RE.test(arg)) {
+        return failValidation(
+          "command_not_allowed",
+          "علم git محظور: قد ينفّذ أمراً فرعياً أو يغيّر جذر المستودع",
+          `العلم "${arg}" غير مسموح مع git في الطرفية (يمنع -c و--exec و--git-dir و--work-tree و-C).`,
+          env,
+        );
+      }
+    }
+  }
+
   if (input.cwd !== undefined) {
     const cwd = input.cwd.trim();
     if (
@@ -394,7 +462,12 @@ async function validateTerminalArgDiskPaths(
   cwdReal: string,
 ): Promise<TerminalValidationFailure | null> {
   for (const arg of args) {
-    if (!arg || arg.startsWith("-") || /\s/.test(arg)) continue;
+    // NABD-303: never skip an argument just because it contains whitespace.
+    // A real file may legitimately be named "config backup.json", and skipping
+    // it left a hole: such a path was never resolved, never checked for escape
+    // from the workspace, and never lstat'd for a .git/.env/symlink hop.
+    // Flags are still skipped (they are not paths), and NUL is rejected upstream.
+    if (!arg || arg.startsWith("-")) continue;
     const candidate = path.resolve(cwdReal, arg);
     try {
       await lstat(candidate);
@@ -468,22 +541,34 @@ export function buildTerminalApprovalDisplay(
   validatedArgs: Record<string, unknown>;
   preview: Record<string, unknown>;
 } {
-  const safeCmd = neutralizeControlAndBidiChars(redactSecretsInText(args.command, env), {
-    preserveNewlines: false,
-  }).slice(0, 64);
+  // NABD-301: every clip in this preview is visible. A silent slice here would
+  // show the approver a shortened argument that reads as the complete one.
+  const safeCmd = clipWithMarker(
+    neutralizeControlAndBidiChars(redactSecretsInText(args.command, env), {
+      preserveNewlines: false,
+    }),
+    64,
+  );
   const safeArgs = (args.args ?? []).map((a) =>
-    neutralizeControlAndBidiChars(redactSecretsInText(a, env), { preserveNewlines: false }).slice(
-      0,
+    clipWithMarker(
+      neutralizeControlAndBidiChars(redactSecretsInText(a, env), { preserveNewlines: false }),
       200,
     ),
   );
   const safeCwd = args.cwd
-    ? neutralizeControlAndBidiChars(redactSecretsInText(args.cwd, env), {
-        preserveNewlines: false,
-      }).slice(0, 200)
+    ? clipWithMarker(
+        neutralizeControlAndBidiChars(redactSecretsInText(args.cwd, env), {
+          preserveNewlines: false,
+        }),
+        200,
+      )
     : ".";
-  const commandSummary = `${safeCmd}${safeArgs.length > 0 ? ` ${safeArgs.join(" ")}` : ""}`.slice(
-    0,
+  // NABD-301: show the argv as an unambiguous, individually quoted list. Joining
+  // with a space renders ["a","b"] and ["a b"] identically, yet they are two
+  // different executions — the user must be able to tell them apart.
+  const argvDisplay = renderArgvForDisplay(safeArgs);
+  const commandSummary = clipWithMarker(
+    `${safeCmd}${safeArgs.length > 0 ? ` ${argvDisplay}` : ""}`,
     240,
   );
   return {
@@ -498,7 +583,10 @@ export function buildTerminalApprovalDisplay(
     preview: {
       action: "terminal_exec",
       command: safeCmd,
-      args: safeArgs.join(" ").slice(0, 300),
+      // The exact argv vector, so the approver sees the same boundaries the
+      // executor will; clipped with a visible marker rather than silently cut.
+      args: clipWithMarker(argvDisplay, 300),
+      argsCount: safeArgs.length,
       cwd: safeCwd,
       allowlist: "configured (matched)",
     },

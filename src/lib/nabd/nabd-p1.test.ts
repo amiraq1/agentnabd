@@ -310,31 +310,41 @@ describe("NABD-005 & NABD-006 — Auth, CSRF/Origin, Sessions & Rate Limiting", 
 
     const cookiePair = setCookie.split(";")[0]!;
 
-    // Session status check returns authenticated=true
+    // Session status check: NABD-501 makes production without Postgres
+    // unverifiable, so the status endpoint reports unauthenticated instead of
+    // claiming a session it cannot revoke. Auth still reports its mode.
     const statusReq = new Request("https://nabd.example/api/nabd/session", {
       headers: { cookie: cookiePair },
     });
     const statusRes = await handleSessionGet(statusReq, env);
     const statusBody = (await statusRes.json()) as { authenticated: boolean; mode: string };
-    assert.equal(statusBody.authenticated, true);
+    assert.equal(statusBody.authenticated, false);
     assert.equal(statusBody.mode, "token");
 
-    // Chat request authenticated via session cookie succeeds
-    const fakeFetch: typeof fetch = async () =>
-      new Response('data: {"delta":"مرحباً"}\n\ndata: [DONE]\n\n', {
-        status: 200,
-        headers: { "content-type": "text/event-stream" },
-      });
+    // NABD-501: in production without Postgres the revocation store cannot be
+    // read across restarts/instances, so session-cookie auth fails closed (503)
+    // instead of fail-open. This used to return 200.
     const chatReq = makeChatRequest(
       { model: "local", messages: [{ role: "user", content: "اختبار الجلسة" }] },
       { headers: { cookie: cookiePair } },
     );
     const chatRes = await handleChatPost(chatReq, {
       env,
-      fetchImpl: fakeFetch,
       rateLimiter: createSlidingWindowRateLimiter(),
     });
-    assert.equal(chatRes.status, 200);
+    assert.equal(chatRes.status, 503);
+
+    // With a healthy DB-backed revocation store the same cookie authorizes, so
+    // the gate blocks only the unverifiable case (behaviour tested in p6).
+    const healthyRevocationStore = {
+      revoke: async () => {},
+      isRevoked: async () => false,
+    };
+    const authorized = await authorizeApiRequest(chatReq, {
+      env,
+      revocationStore: healthyRevocationStore,
+    });
+    assert.equal(authorized.ok, true);
 
     // Sign out clears the cookie
     const logoutReq = new Request("https://nabd.example/api/nabd/session", {
@@ -377,6 +387,63 @@ describe("NABD-005 & NABD-006 — Auth, CSRF/Origin, Sessions & Rate Limiting", 
       env: { NODE_ENV: "development", NABD_DEV_ALLOW_NO_AUTH: "true" },
     });
     assert.equal(devRes.ok, true);
+  });
+
+  it("G5 (NABD-502): refuses the loopback dev lock when the request is proxied or the peer is remote", async () => {
+    const devEnv = { NODE_ENV: "development", NABD_DEV_ALLOW_NO_AUTH: "true" } satisfies NodeJS.ProcessEnv;
+
+    // Control: a genuinely local, un-forwarded request still unlocks.
+    const clean = await authorizeApiRequest(
+      new Request("http://127.0.0.1:8080/api/chat", { method: "POST" }),
+      { env: devEnv },
+    );
+    assert.equal(clean.ok, true, "Baseline loopback must still work");
+
+    // A remote client can claim `Host: 127.0.0.1`, but any forwarding header
+    // proves the request came through a proxy — that must be refused.
+    for (const header of [
+      "x-forwarded-for",
+      "x-forwarded-host",
+      "x-forwarded-proto",
+      "forwarded",
+      "x-real-ip",
+    ]) {
+      const spoofed = await authorizeApiRequest(
+        new Request("http://127.0.0.1:8080/api/chat", {
+          method: "POST",
+          headers: { host: "127.0.0.1", [header]: "203.0.113.9" },
+        }),
+        { env: devEnv },
+      );
+      assert.equal(spoofed.ok, false, `Must reject loopback claim with ${header}`);
+      assert.notEqual(spoofed.mode, "dev-open");
+    }
+
+    // A non-loopback Host is still rejected regardless of headers.
+    const remoteHost = await authorizeApiRequest(
+      new Request("http://203.0.113.9:8080/api/chat", { method: "POST" }),
+      { env: devEnv },
+    );
+    assert.equal(remoteHost.ok, false);
+
+    // When the runtime exposes a *remote* peer socket, even a pristine
+    // `Host: 127.0.0.1` request is refused: the socket is authoritative.
+    const fakeRequest = new Request("http://127.0.0.1:8080/api/chat", { method: "POST" });
+    Object.defineProperty(fakeRequest, "socket", {
+      value: { remoteAddress: "203.0.113.9" },
+      enumerable: false,
+    });
+    const remotePeer = await authorizeApiRequest(fakeRequest, { env: devEnv });
+    assert.equal(remotePeer.ok, false, "A remote peer address must defeat a spoofed Host");
+
+    // …and a loopback peer keeps working.
+    const fakeLocal = new Request("http://127.0.0.1:8080/api/chat", { method: "POST" });
+    Object.defineProperty(fakeLocal, "socket", {
+      value: { remoteAddress: "127.0.0.1" },
+      enumerable: false,
+    });
+    const localPeer = await authorizeApiRequest(fakeLocal, { env: devEnv });
+    assert.equal(localPeer.ok, true);
   });
 });
 
@@ -1694,5 +1761,50 @@ describe("NABD-001 — Server-Side Agent Loop, Approval Gates & Loop Limits", ()
     );
     assert.equal(res.ok, false);
     assert.match(res.error ?? "", /TAVILY_API_KEY/);
+  });
+});
+
+describe("NABD-504 — local revocation map evicts by nearest expiry, not insertion order", () => {
+  it("keeps long-lived revocations when the in-process cap is exceeded", async () => {
+    // The in-process Map is the PGlite / no-Postgres fallback. Insertion-order
+    // eviction could drop a session that is still valid for ~12 hours while
+    // keeping one expiring in a minute — silently un-revoking a live session.
+    // This drives the production revokeSession/checkSessionRevocation pair.
+    const { revokeSession, checkSessionRevocation } = await import("./auth.server.ts");
+    const env: NodeJS.ProcessEnv = { NODE_ENV: "test" }; // no DATABASE_URL ⇒ local map
+    const now = Date.now();
+
+    // One long-lived revocation, inserted FIRST so insertion-order eviction
+    // would discard it first.
+    const longLivedSid = "sid-long-lived-kept";
+    await revokeSession(longLivedSid, now + 12 * 60 * 60 * 1000, { env });
+
+    // Fill past the 5,000 cap with entries that expire in one minute each.
+    for (let i = 0; i < 5_100; i += 1) {
+      await revokeSession(`sid-filler-${i}`, now + 60_000, { env });
+    }
+
+    assert.equal(
+      await checkSessionRevocation(longLivedSid, { env, nowMs: now }),
+      "revoked",
+      "a revocation with the longest remaining lifetime must survive eviction",
+    );
+  });
+
+  it("does not un-revoke a session whose expiry is in the near future", async () => {
+    const { revokeSession, checkSessionRevocation } = await import("./auth.server.ts");
+    const env: NodeJS.ProcessEnv = { NODE_ENV: "test" };
+    const now = Date.now();
+
+    // Insert a near-expiry entry, then a longer-lived one, then overflow.
+    await revokeSession("sid-near", now + 1_000, { env });
+    await revokeSession("sid-far", now + 11 * 60 * 60 * 1000, { env });
+    for (let i = 0; i < 5_100; i += 1) {
+      await revokeSession(`sid-bulk-${i}`, now + 2_000, { env });
+    }
+
+    // The long-lived entry is still revoked; the near-expiry ones are the ones
+    // eligible for eviction (they would have aged out soonest anyway).
+    assert.equal(await checkSessionRevocation("sid-far", { env, nowMs: now }), "revoked");
   });
 });

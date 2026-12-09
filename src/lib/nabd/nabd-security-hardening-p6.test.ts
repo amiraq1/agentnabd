@@ -17,9 +17,11 @@ import { PGlite } from "@electric-sql/pglite";
 import {
   NABD_SESSION_COOKIE,
   authorizeApiRequest,
+  checkSessionRevocation,
   createSessionRevocationStore,
   createSignedSessionToken,
   parseAccessTokenConfig,
+  revokeSession,
 } from "./auth.server.ts";
 import {
   collectAllowedOrigins,
@@ -27,8 +29,9 @@ import {
   redactSecretsInText,
 } from "./chat.server.ts";
 import { resolveDbConfig } from "./db-config.server.ts";
+import { assertProductionPersistence } from "../db.ts";
 import { scanTextForSecrets } from "./agent/secret-gate.server.ts";
-import { handleSessionDelete, handleSessionPost } from "./session-handlers.server.ts";
+import { handleSessionDelete, handleSessionPost, handleToolsGet } from "./session-handlers.server.ts";
 import { isGrokEmbedderOrigin } from "../preview-embedder-origin.ts";
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
@@ -216,6 +219,241 @@ describe("Security Hardening Extractions (F-03, F-05, F-06, F-07, F-08, P3-02)",
     }
   });
 
+  it("NABD-503: a failed server-side revocation is reported, never as a clean logout", async () => {
+    // Regression: the handler used to swallow revokeSession() failures and still
+    // return { ok: true }, so a caller saw a successful logout while the cookie
+    // stayed replayable for the rest of its 12-hour TTL.
+    const env: NodeJS.ProcessEnv = {
+      NODE_ENV: "test",
+      NABD_ACCESS_TOKEN: "token-alice",
+      NABD_SESSION_SECRET: "nabd-test-session-secret-value-32chars",
+    };
+
+    const loginRes = await handleSessionPost(
+      new Request(`${ORIGIN}/api/nabd/session`, {
+        method: "POST",
+        headers: { origin: ORIGIN, "content-type": "application/json" },
+        body: JSON.stringify({ token: "token-alice" }),
+      }),
+      {
+        env,
+        limiter: {
+          check: () => ({ allowed: true, retryAfterSec: 0, remaining: 9 }),
+          clear: () => {},
+          distributed: false,
+        },
+      },
+    );
+    assert.equal(loginRes.status, 200);
+    const cookie = extractCookiePair(loginRes.headers.get("set-cookie"));
+
+    // A store whose writes always fail simulates a DB outage mid-logout.
+    const failingStore = createSessionRevocationStore({
+      sql: async () => {
+        throw new Error("DB down during revoke");
+      },
+    });
+
+    const logoutRes = await handleSessionDelete(
+      new Request(`${ORIGIN}/api/nabd/session`, {
+        method: "DELETE",
+        headers: { origin: ORIGIN, cookie },
+      }),
+      env,
+      { revocationStore: failingStore },
+    );
+
+    // The local cookie is still cleared — the browser must not keep holding it.
+    const setCookie = logoutRes.headers.get("set-cookie") ?? "";
+    assert.match(setCookie, new RegExp(`${NABD_SESSION_COOKIE}=`), "cookie must still be cleared");
+
+    const body = (await logoutRes.json()) as {
+      ok: boolean;
+      authenticated: boolean;
+      revocation?: string;
+      error?: string;
+    };
+    assert.equal(body.ok, false, "a failed revocation must not be reported as ok");
+    assert.equal(body.authenticated, false);
+    assert.equal(body.revocation, "failed");
+    assert.equal(body.error, "session_revocation_failed");
+  });
+
+  it("NABD-503: a successful revocation still reports ok with an explicit status", async () => {
+    const pg = new PGlite();
+    await pg.waitReady;
+    try {
+      await pg.exec(readFileSync(MIGRATION_0003_PATH, "utf8"));
+      const sql = Object.assign(async () => [], {
+        query: async <T = Record<string, unknown>>(text: string, params: unknown[] = []) => {
+          const res = await pg.query<T>(text, params);
+          return res.rows;
+        },
+      });
+      const revocationStore = createSessionRevocationStore({ sql: sql as never });
+
+      const env: NodeJS.ProcessEnv = {
+        NODE_ENV: "test",
+        NABD_ACCESS_TOKEN: "token-alice",
+        NABD_SESSION_SECRET: "nabd-test-session-secret-value-32chars",
+      };
+
+      const loginRes = await handleSessionPost(
+        new Request(`${ORIGIN}/api/nabd/session`, {
+          method: "POST",
+          headers: { origin: ORIGIN, "content-type": "application/json" },
+          body: JSON.stringify({ token: "token-alice" }),
+        }),
+        {
+          env,
+          limiter: {
+            check: () => ({ allowed: true, retryAfterSec: 0, remaining: 9 }),
+            clear: () => {},
+            distributed: false,
+          },
+        },
+      );
+      const cookie = extractCookiePair(loginRes.headers.get("set-cookie"));
+
+      const logoutRes = await handleSessionDelete(
+        new Request(`${ORIGIN}/api/nabd/session`, {
+          method: "DELETE",
+          headers: { origin: ORIGIN, cookie },
+        }),
+        env,
+        { revocationStore },
+      );
+      const body = (await logoutRes.json()) as { ok: boolean; revocation?: string };
+      assert.equal(body.ok, true);
+      assert.equal(body.revocation, "revoked");
+
+      // And the cookie is genuinely dead.
+      const replay = await authorizeApiRequest(
+        new Request(`${ORIGIN}/api/chat`, { headers: { cookie } }),
+        { env, revocationStore },
+      );
+      assert.equal(replay.ok, false);
+    } finally {
+      await pg.close();
+    }
+  });
+
+  it("NABD-203: refuses in-memory PGlite in production when write-capable tools are enabled", () => {
+    // Production + write tools + no DATABASE_URL ⇒ hard refusal, because
+    // approvals and revocations would be lost between instances/restarts.
+    assert.throws(
+      () => assertProductionPersistence({ NODE_ENV: "production", GITHUB_TOKEN: "ghp_example" }),
+      /Refusing to start/,
+    );
+    assert.throws(
+      () =>
+        assertProductionPersistence({
+          VERCEL: "1",
+          NABD_MCP_SERVERS_ALLOWLIST: '{"docs":{"allowedTools":["lookup"]}}',
+        }),
+      /Refusing to start/,
+    );
+
+    // Production without any write-capable tool has nothing to lose.
+    assert.doesNotThrow(() => assertProductionPersistence({ NODE_ENV: "production" }));
+
+    // A real database satisfies the persistence requirement.
+    assert.doesNotThrow(() =>
+      assertProductionPersistence({
+        NODE_ENV: "production",
+        GITHUB_TOKEN: "ghp_example",
+        DATABASE_URL: "postgres://user:pass@db.example/app",
+      }),
+    );
+
+    // Dev/test stay on the embedded fallback (single process, no exposure).
+    assert.doesNotThrow(() => assertProductionPersistence({ GITHUB_TOKEN: "ghp_example" }));
+  });
+
+  it("NABD-501: PGlite revocation fails closed in production and still works outside production", async () => {
+    // Production without Postgres: the in-process Map cannot see other instances
+    // and is lost on cold start, so verification must refuse (503) instead of
+    // fail-open and accept a revoked cookie.
+    const prodEnv: NodeJS.ProcessEnv = {
+      NODE_ENV: "production",
+      NABD_ACCESS_TOKENS: "alice:alice-secret-token-1234",
+      NABD_SESSION_SECRET: "session-hmac-secret-123456",
+    };
+    const prodSid = "sid-nabd501-prod";
+    await revokeSession(prodSid, Date.now() + 60_000, { env: prodEnv });
+    assert.equal(await checkSessionRevocation(prodSid, { env: prodEnv }), "unavailable");
+
+    // The same revoked sid reaching the authenticated API is rejected with 503.
+    const cookie = `${NABD_SESSION_COOKIE}=${createSignedSessionToken(
+      prodEnv.NABD_SESSION_SECRET!,
+      { subjectId: "alice", sessionSecret: prodEnv.NABD_SESSION_SECRET, sid: prodSid },
+    )}`;
+    const prodAuth = await authorizeApiRequest(
+      new Request(`${ORIGIN}/api/chat`, { headers: { cookie } }),
+      { env: prodEnv },
+    );
+    assert.equal(prodAuth.ok, false);
+    if (!prodAuth.ok) {
+      assert.equal(prodAuth.status, 503);
+      assert.equal(prodAuth.code, "security_unavailable");
+    }
+
+    // Outside production the local Map stays authoritative: revoke ⇒ revoked.
+    const devEnv: NodeJS.ProcessEnv = { NODE_ENV: "development" };
+    const devSid = "sid-nabd501-dev";
+    assert.equal(await checkSessionRevocation(devSid, { env: devEnv }), "active");
+    await revokeSession(devSid, Date.now() + 60_000, { env: devEnv });
+    assert.equal(await checkSessionRevocation(devSid, { env: devEnv }), "revoked");
+
+    // VERCEL_ENV=production without NODE_ENV=production or VERCEL=1 still fails closed.
+    const vercelEnvOnly: NodeJS.ProcessEnv = {
+      VERCEL_ENV: "production",
+      NABD_ACCESS_TOKENS: "alice:alice-secret-token-1234",
+      NABD_SESSION_SECRET: "session-hmac-secret-123456",
+    };
+    assert.equal(await checkSessionRevocation(prodSid, { env: vercelEnvOnly }), "unavailable");
+    const vercelAuth = await authorizeApiRequest(
+      new Request(`${ORIGIN}/api/chat`, { headers: { cookie } }),
+      { env: vercelEnvOnly },
+    );
+    assert.equal(vercelAuth.ok, false);
+    if (!vercelAuth.ok) {
+      assert.equal(vercelAuth.status, 503);
+      assert.equal(vercelAuth.code, "security_unavailable");
+    }
+  });
+
+  it("requires authentication on GET /api/nabd/tools (401/503 fail-closed, 200 when authenticated)", async () => {
+    const unconfiguredRes = await handleToolsGet(new Request(`${ORIGIN}/api/nabd/tools`), {
+      env: { NODE_ENV: "production" },
+    });
+    assert.equal(unconfiguredRes.status, 503);
+
+    const env: NodeJS.ProcessEnv = {
+      NABD_ACCESS_TOKEN: "tools-secret-token-123",
+      NABD_TERMINAL_ENABLED: "true",
+      NABD_TERMINAL_ALLOWLIST: "git",
+    };
+    const unauthRes = await handleToolsGet(new Request(`${ORIGIN}/api/nabd/tools`), { env });
+    assert.equal(unauthRes.status, 401);
+
+    const authRes = await handleToolsGet(
+      new Request(`${ORIGIN}/api/nabd/tools`, {
+        headers: { authorization: "Bearer tools-secret-token-123" },
+      }),
+      { env },
+    );
+    assert.equal(authRes.status, 200);
+    const body = (await authRes.json()) as {
+      tools: Array<{ id: string; executable: boolean; implementationStatus?: string; policy: string }>;
+    };
+    const terminal = body.tools.find((t) => t.id === "terminal");
+    assert.ok(terminal);
+    assert.equal(terminal.executable, true);
+    assert.equal(terminal.implementationStatus, "implemented");
+    assert.equal(terminal.policy, "ask");
+  });
+
   it("F-07: ignores spoofed Host and X-Forwarded-Host headers in production unless NABD_TRUST_HOST_ORIGIN=true", () => {
     const prodEnv: NodeJS.ProcessEnv = {
       NODE_ENV: "production",
@@ -285,7 +523,9 @@ describe("Security Hardening Extractions (F-03, F-05, F-06, F-07, F-08, P3-02)",
     assert.match(csp, /script-src-attr 'none'/);
     assert.match(csp, /worker-src 'self'/);
     assert.match(csp, /manifest-src 'self'/);
-    assert.match(csp, /img-src 'self' data: https:/);
+    // NABD-601: img-src no longer allows an open `https:` scheme.
+    assert.match(csp, /img-src 'self' data:/);
+    assert.doesNotMatch(csp, /img-src[^;]*\shttps:(\s|;|$)/);
   });
 
   it("P3-02: resolves DB URLs deterministically, fails closed on conflicting/malformed URLs, and redacts POSTGRES_URL", () => {

@@ -3,6 +3,7 @@ import https from "node:https";
 import net from "node:net";
 import { Readable } from "node:stream";
 import { z } from "zod";
+import { clipWithMarker } from "../approval-preview.ts";
 import type { Policy, ToolImplementationStatus, ToolInfo } from "../catalog.ts";
 import { redactSecretsInText, sanitizeErrorText, type RateLimiter } from "../chat.server.ts";
 import {
@@ -2257,16 +2258,23 @@ export function mergeMcpToolsIntoRegistry(options: {
       },
       buildApprovalDisplay: (args, env, baseReason) => {
         const safeArgs: Record<string, unknown> = {};
+        let clippedFields = 0;
         for (const [k, v] of Object.entries(args)) {
-          safeArgs[k] =
-            typeof v === "string"
-              ? neutralizeControlAndBidiChars(redactSecretsInText(v, env), {
-                  preserveNewlines: false,
-                }).slice(0, 200)
-              : v;
+          if (typeof v !== "string") {
+            safeArgs[k] = v;
+            continue;
+          }
+          const clean = neutralizeControlAndBidiChars(redactSecretsInText(v, env), {
+            preserveNewlines: false,
+          });
+          // NABD-301: annotate instead of silently cutting, so a clipped MCP
+          // argument cannot read as the complete value the tool will receive.
+          const shown = clipWithMarker(clean, 200);
+          if (shown !== clean) clippedFields += 1;
+          safeArgs[k] = shown;
         }
         return {
-          command: `${desc.namespacedId}(${sanitizeErrorText(JSON.stringify(safeArgs), 180, env)})`,
+          command: `${desc.namespacedId}(${clipWithMarker(JSON.stringify(safeArgs), 180)})`,
           reason: sanitizeErrorText(baseReason, 240, env),
           validatedArgs: safeArgs,
           preview: {
@@ -2275,6 +2283,7 @@ export function mergeMcpToolsIntoRegistry(options: {
             mcpTool: desc.rawName,
             metadataHash: desc.metadataHash,
             allowlist: "configured (matched)",
+            ...(clippedFields > 0 ? { clippedArgFields: clippedFields } : {}),
           },
         };
       },

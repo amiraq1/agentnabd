@@ -44,6 +44,41 @@ export function scrubClientSecrets(text: string): string {
   return out;
 }
 
+/**
+ * Visible truncation marker (NABD-301/G4). A silent `slice()` makes a clipped
+ * preview look complete, so the user approves one thing while another runs —
+ * the exact preview/execution mismatch the approval gate exists to prevent.
+ * The marker states how many characters were removed.
+ */
+export function truncationMarker(omittedChars: number): string {
+  return `… (+${Math.max(0, omittedChars)} chars omitted)`;
+}
+
+/**
+ * Clip display text to `maxChars`, appending an explicit omission marker.
+ * Trailing whitespace is dropped before the marker so it never reads as
+ * "the text ended here".
+ */
+export function clipWithMarker(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  const kept = text.slice(0, maxChars).replace(/\s+$/, "");
+  return `${kept} ${truncationMarker(text.length - kept.length)}`;
+}
+
+/**
+ * Render an argv array unambiguously. Joining with a space makes
+ * `["a","b"]` and `["a b"]` look identical, and those two argv vectors are
+ * *different executions*; each element is quoted so the boundary is visible.
+ */
+export function renderArgvForDisplay(argv: readonly string[]): string {
+  return argv
+    .map((arg) => {
+      const escaped = arg.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+      return `"${escaped}"`;
+    })
+    .join(" ");
+}
+
 export function sanitizePreviewText(
   raw: string,
   options: { singleLine?: boolean; maxChars?: number } = {},
@@ -446,6 +481,33 @@ export function buildApprovalPreviewViewModel(
         preview.contentSha256.length > 16
           ? `${preview.contentSha256.slice(0, 16)}…`
           : preview.contentSha256,
+      dir: "ltr",
+      mono: true,
+    });
+  }
+  if (preview.mcpServer) {
+    fields.push({ key: "mcpServer", label: "خادم MCP", value: preview.mcpServer, dir: "ltr", mono: true });
+  }
+  if (preview.mcpTool) {
+    fields.push({ key: "mcpTool", label: "أداة MCP", value: preview.mcpTool, dir: "ltr", mono: true });
+  }
+  if (preview.command) {
+    fields.push({ key: "command", label: "الأمر", value: preview.command, dir: "ltr", mono: true });
+  }
+  if (preview.args) {
+    fields.push({ key: "args", label: "المعاملات", value: preview.args, dir: "ltr", mono: true });
+  }
+  if (preview.cwd) {
+    fields.push({ key: "cwd", label: "مجلد العمل", value: preview.cwd, dir: "ltr", mono: true });
+  }
+  if (preview.metadataHash) {
+    fields.push({
+      key: "metadataHash",
+      label: "بصمة التعريف",
+      value:
+        preview.metadataHash.length > 16
+          ? `${preview.metadataHash.slice(0, 16)}…`
+          : preview.metadataHash,
       dir: "ltr",
       mono: true,
     });

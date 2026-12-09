@@ -202,6 +202,45 @@ async function createPgliteSql(): Promise<Sql> {
 
 let sqlPromise: Promise<Sql> | null = null;
 
+/**
+ * Tools whose safety depends on a durable, cross-instance store: approvals must
+ * survive between the request that asks and the request that approves, and
+ * revoked session ids must be visible to every instance. The embedded PGlite
+ * fallback is in-memory and per-process, so enabling these in production would
+ * silently lose approvals and re-validate logged-out cookies (NABD-203/501).
+ */
+const PERSISTENCE_REQUIRED_ENV_KEYS = [
+  // GitHub write reads GITHUB_TOKEN (github-write.server.ts, tools.server.ts);
+  // NABD_GITHUB_TOKEN is accepted as a deployment alias if a token is wired to it.
+  "GITHUB_TOKEN",
+  "NABD_GITHUB_TOKEN",
+  "NABD_TERMINAL_ENABLED",
+  "NABD_MCP_SERVERS_ALLOWLIST",
+] as const;
+
+/**
+ * Refuse to boot production on the in-memory PGlite fallback when a
+ * write-capable tool is enabled. Development and test keep working unchanged
+ * (single process, no cross-instance exposure).
+ */
+export function assertProductionPersistence(env: NodeJS.ProcessEnv = process.env): void {
+  const cfg = resolveDbConfig(env);
+  if (cfg.backend !== "pglite") return;
+  const isProduction =
+    env.NODE_ENV === "production" ||
+    env.VERCEL === "1" ||
+    env.VERCEL_ENV === "production";
+  if (!isProduction) return;
+  const enabled = PERSISTENCE_REQUIRED_ENV_KEYS.filter((key) => env[key]?.trim());
+  if (enabled.length === 0) return;
+  throw new Error(
+    "[db] Refusing to start: the in-memory PGlite fallback cannot persist approvals " +
+      "or session revocations across instances/restarts, but " +
+      `${enabled.join(", ")} is set. Configure DATABASE_URL (Postgres/Neon) ` +
+      "or disable those tools.",
+  );
+}
+
 async function createSql(): Promise<Sql> {
   if (typeof window !== "undefined") {
     throw new Error(
@@ -214,6 +253,7 @@ async function createSql(): Promise<Sql> {
       `[db] invalid database configuration: ${dbConfig.errors.join("; ")}`,
     );
   }
+  assertProductionPersistence();
   return dbSource === "neon" ? createNeonSql() : createPgliteSql();
 }
 

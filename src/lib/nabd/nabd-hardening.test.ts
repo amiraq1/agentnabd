@@ -87,6 +87,61 @@ describe("SSRF, IPv6 normalization & DNS pinning hardening", () => {
     assert.equal(isBlockedIpAddress("2606:2800:220:1:248:1893:25c8:1946"), false);
   });
 
+  it("G1: blocks numeric IPv4 notations that hide loopback and private addresses", () => {
+    // Regression: `https://2130706433/` is 127.0.0.1 written as one decimal
+    // integer, `https://0x7f000001/` the same in hex, and `https://127.1/` a
+    // short form. Browsers and Node's URL parser expand all of them, but a guard
+    // that only pattern-matched dotted quads would let them through to the
+    // fetch. Each must be rejected by the syntax check, and the reason must be
+    // the private/local-address rule rather than an incidental parse failure.
+    const loopbackForms = [
+      "2130706433", // decimal integer
+      "0x7f000001", // hex integer
+      "127.1", // short dotted form
+      "0177.0.0.1", // octal first octet
+      "0x7f.0.0.1", // hex octet
+    ];
+    for (const host of loopbackForms) {
+      const res = validateSafeHttpsUrlSyntax(`https://${host}/secret`);
+      assert.equal(res.ok, false, `loopback form ${host} must be blocked`);
+      if (!res.ok) {
+        assert.match(
+          res.reason,
+          /عناوين IP الخاصة أو المحلية/,
+          `loopback form ${host} must be rejected by the private-IP rule, not incidentally`,
+        );
+      }
+    }
+
+    // Same story for RFC1918 / link-local reachable through numeric notation.
+    const privateForms = [
+      "3232235521", // 192.168.0.1
+      "2852039166", // 169.254.169.254 (cloud metadata)
+      "0xa9fea9fe", // 169.254.169.254 in hex
+    ];
+    for (const host of privateForms) {
+      assert.equal(
+        validateSafeHttpsUrlSyntax(`https://${host}/latest/meta-data`).ok,
+        false,
+        `private form ${host} must be blocked`,
+      );
+    }
+
+    // What the parser actually normalises these to — documents the mechanism
+    // the guard relies on, so a future change to URL handling is visible here.
+    assert.equal(new URL("https://2130706433/").hostname, "127.0.0.1");
+    assert.equal(new URL("https://0x7f000001/").hostname, "127.0.0.1");
+    assert.equal(new URL("https://127.1/").hostname, "127.0.0.1");
+
+    // And a genuine public IP in decimal must still be allowed.
+    const publicDecimal = String(
+      (93 << 24) | (184 << 16) | (216 << 8) | 34,
+    );
+    const publicRes = validateSafeHttpsUrlSyntax(`https://${publicDecimal}/data`);
+    assert.equal(publicRes.ok, true, "a public address written in decimal must not be blocked");
+    if (publicRes.ok) assert.equal(publicRes.normalizedHost, "93.184.216.34");
+  });
+
   it("blocks trailing-dot localhost/internal suffixes and expanded mapped IPv6 URLs", async () => {
     for (const url of [
       "https://localhost./secret",

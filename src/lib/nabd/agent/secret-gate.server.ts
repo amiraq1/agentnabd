@@ -426,7 +426,62 @@ function decodeBase64Candidate(slice: string, urlSafe: boolean): Buffer | null {
 
 export type SecretScanResult =
   | { ok: true }
-  | { ok: false; rule: string; encoding: "direct" | "base64" | "base64url" };
+  | { ok: false; rule: string; encoding: "direct" | "base64" | "base64url" | "hex" };
+
+/**
+ * NABD-401 — hex-encoded payload detection.
+ *
+ * A secret can leave the workspace hex-encoded just as easily as Base64-encoded
+ * (`echo -n "$TOKEN" | xxd -p`). The Base64 pass cannot see these: a hex string
+ * of even length is alphabet-disjoint from Base64 only by accident, and decoding
+ * it as Base64 yields binary noise. This helper collects candidate hex runs so
+ * the scanner can decode and re-scan them.
+ *
+ * Thresholds are deliberately strict to avoid flagging ordinary hex-looking text
+ * (commit SHAs, colour codes, UUID fragments):
+ *  - even length only (odd-length hex cannot be a byte string),
+ *  - at least 32 hex chars = 16 decoded bytes, which is the shortest plausible
+ *    secret (a 128-bit token); shorter runs are overwhelmingly identifiers,
+ *  - must decode to mostly-printable text, checked by the caller.
+ */
+const HEX_CANDIDATE_RE = /(?<![0-9a-fA-F])[0-9a-fA-F]{32,}(?![0-9a-fA-F])/g;
+
+export const MIN_HEX_CANDIDATE_CHARS = 32;
+
+function extractHexCandidates(text: string): string[] {
+  const candidates = new Set<string>();
+  HEX_CANDIDATE_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = HEX_CANDIDATE_RE.exec(text)) !== null) {
+    const tok = m[0];
+    if (tok.length < MIN_HEX_CANDIDATE_CHARS) continue;
+    if (tok.length % 2 !== 0) continue;
+    candidates.add(tok);
+  }
+  return [...candidates];
+}
+
+/**
+ * Rejects hex runs that decode to something no secret would look like: all-zero
+ * padding, pure identifier-ish lowercase, or high-entropy binary noise. A real
+ * encoded secret decodes to printable text (a token, a key, a JSON blob).
+ */
+function isPlausibleHexPayload(buf: Buffer, utf8: string): boolean {
+  if (buf.length < 16) return false;
+  if (!isDecodedTextPlausible(buf, utf8)) return false;
+  // All one byte value (e.g. "00" repeated) is padding, not a secret.
+  const first = buf[0]!;
+  let uniform = true;
+  for (const byte of buf) {
+    if (byte !== first) {
+      uniform = false;
+      break;
+    }
+  }
+  if (uniform) return false;
+  return true;
+}
+
 
 /**
  * Scan arbitrary text for configured environment secrets (including decomposed
@@ -446,7 +501,7 @@ export function scanTextForSecrets(
   const scanRecursive = (
     input: string,
     depth: number,
-    encoding: "direct" | "base64" | "base64url",
+    encoding: "direct" | "base64" | "base64url" | "hex",
     decodedBuf?: Buffer,
   ): SecretScanResult => {
     const directHit = scanDirectText(input, envEntries, depth > 0, decodedBuf);
@@ -454,6 +509,31 @@ export function scanTextForSecrets(
       return { ok: false, rule: directHit, encoding };
     }
     if (depth >= 2) return { ok: true };
+
+    // NABD-401: hex-encoded payloads. Tried before Base64 because a hex run is
+    // alphabet-exclusive — running it through the Base64 pass would only produce
+    // noise and waste the decode budget.
+    for (const cand of extractHexCandidates(input)) {
+      const buf = Buffer.from(cand, "hex");
+      if (buf.length * 2 !== cand.length) continue;
+      const utf8 = buf.toString("utf8");
+      if (utf8.includes("\ufffd")) continue;
+      if (visited.has(utf8)) continue;
+      if (!isPlausibleHexPayload(buf, utf8)) continue;
+      visited.add(utf8);
+
+      // `utf8` as a substring is deliberately NOT scanned for the raw secret:
+      // the decoded value is the payload, and re-scanning it directly is what
+      // makes `hex(token)` equivalent to `token`.
+      const hexHit = scanDirectText(utf8, envEntries, true, buf);
+      if (hexHit) {
+        return { ok: false, rule: hexHit, encoding: "hex" };
+      }
+      if (depth + 1 < 2 && utf8.length >= 12) {
+        const deeper = scanRecursive(utf8, depth + 1, "hex", buf);
+        if (!deeper.ok) return deeper;
+      }
+    }
 
     const candidates = extractBase64Candidates(input);
     for (const cand of candidates) {

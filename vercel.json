@@ -6,7 +6,7 @@
       "headers": [
         {
           "key": "Content-Security-Policy",
-          "value": "default-src 'self'; script-src 'self' 'unsafe-inline' https://grok.com; script-src-attr 'none'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: https:; connect-src 'self' https:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; worker-src 'self'; manifest-src 'self'"
+          "value": "default-src 'self'; script-src 'self' 'sha256-HDBLsBoaD8JW6jTcvx5uJcrX/POqP6fvgcPKLltZ3ZI=' https://grok.com; script-src-attr 'none'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: https://agent.amiraq.org; connect-src 'self' https://api.openai.com https://api.unorouter.com https://openrouter.ai https://mcp.parallel.ai https://api.firecrawl.dev https://api.tavily.com https://api.github.com https://gate.app-builder-testing.com; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; worker-src 'self'; manifest-src 'self'; upgrade-insecure-requests"
         },
         {
           "key": "Strict-Transport-Security",
