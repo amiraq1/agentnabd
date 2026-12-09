@@ -2285,7 +2285,7 @@ export function Workspace() {
         meta.name = "theme-color";
         document.head.appendChild(meta);
       }
-      meta.content = dark ? "#0c1211" : "#e7efec";
+      meta.content = dark ? "#0f1512" : "#f4f6f4";
     };
 
     paintChrome();
