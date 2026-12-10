@@ -138,7 +138,9 @@ function exportChat() {
   link.href = url;
   link.download = `nabd-${conv.id}.md`;
   link.click();
-  URL.revokeObjectURL(url);
+  window.setTimeout(() => {
+    URL.revokeObjectURL(url);
+  }, 1000);
   useNabd.getState().notify("تم تصدير Markdown");
 }
 
@@ -1617,15 +1619,26 @@ function Dialogs() {
         first.focus();
       }
     };
+    let focusScrollTimer: number | null = null;
     // على iOS لا تُمرَّر الحقول إلى الرؤية عند ظهور لوحة المفاتيح داخل نافذة قابلة للتمرير.
     const onFocusIn = (e: FocusEvent) => {
       const el = e.target as HTMLElement | null;
       if (!el || !el.matches("input, textarea, select")) return;
-      window.setTimeout(() => el.scrollIntoView({ block: "center", behavior: "smooth" }), 280);
+      if (focusScrollTimer !== null) {
+        window.clearTimeout(focusScrollTimer);
+      }
+      focusScrollTimer = window.setTimeout(() => {
+        focusScrollTimer = null;
+        el.scrollIntoView({ block: "center", behavior: "smooth" });
+      }, 280);
     };
     root.addEventListener("keydown", onKey);
     root.addEventListener("focusin", onFocusIn);
     return () => {
+      if (focusScrollTimer !== null) {
+        window.clearTimeout(focusScrollTimer);
+        focusScrollTimer = null;
+      }
       root.removeEventListener("keydown", onKey);
       root.removeEventListener("focusin", onFocusIn);
       previous?.focus();

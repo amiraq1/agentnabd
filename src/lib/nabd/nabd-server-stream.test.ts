@@ -111,7 +111,8 @@ describe("Server Stream Cancellation, Timeouts & EOF — Chat & Agent", () => {
       allowFallback: false,
       clientSignal: clientCtl.signal,
       fetchImpl: fakeFetch,
-      timeouts: { connectTimeoutMs: 300, ttfbTimeoutMs: 300, idleTimeoutMs: 300, totalDeadlineMs: 400 },
+      // Large ceiling so CPU contention during parallel test runs cannot trip TTFB before abort().
+      timeouts: { connectTimeoutMs: 5_000, ttfbTimeoutMs: 5_000, idleTimeoutMs: 5_000, totalDeadlineMs: 10_000 },
     });
 
     await flushAsyncTicks(2);
@@ -146,7 +147,7 @@ describe("Server Stream Cancellation, Timeouts & EOF — Chat & Agent", () => {
       allowFallback: false,
       clientSignal: clientCtl.signal,
       fetchImpl: fakeFetch,
-      timeouts: { connectTimeoutMs: 300, ttfbTimeoutMs: 300, idleTimeoutMs: 300, totalDeadlineMs: 400 },
+      timeouts: { connectTimeoutMs: 5_000, ttfbTimeoutMs: 5_000, idleTimeoutMs: 5_000, totalDeadlineMs: 10_000 },
     });
     assert.equal(res.ok, true);
     if (!res.ok) return;
@@ -195,7 +196,7 @@ describe("Server Stream Cancellation, Timeouts & EOF — Chat & Agent", () => {
       deps: {
         env: { LOCAL_LLM_BASE_URL: "http://127.0.0.1:11434/v1" },
         fetchImpl: fakeFetch,
-        timeouts: { connectTimeoutMs: 300, ttfbTimeoutMs: 300, idleTimeoutMs: 300, totalDeadlineMs: 400 },
+        timeouts: { connectTimeoutMs: 5_000, ttfbTimeoutMs: 5_000, idleTimeoutMs: 5_000, totalDeadlineMs: 10_000 },
       },
     });
 

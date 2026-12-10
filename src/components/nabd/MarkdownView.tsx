@@ -89,14 +89,14 @@ export const MarkdownView = memo(function MarkdownView({ text }: { text: string 
 
   const nodes: ReactNode[] = [];
   let list: { tag: "ul" | "ol"; items: ReactNode[] } | null = null;
-  let table: string[][] = [];
+  let table: { raw: string; cells: string[] }[] = [];
   let key = 0;
 
   const closeList = () => {
     if (!list) return;
     const Tag = list.tag;
     nodes.push(
-      <Tag key={key++} className="md-list">
+      <Tag key={`list-${key++}`} className="md-list">
         {list.items}
       </Tag>,
     );
@@ -104,13 +104,18 @@ export const MarkdownView = memo(function MarkdownView({ text }: { text: string 
   };
 
   const flushTable = () => {
-    if (table.length >= 2) {
-      const sep = String(table[1]?.[0] ?? "").trim();
-      const hasSep = /^:?-{2,}:?$/.test(sep);
-      const head = table[0] ?? [];
-      const body = table.slice(hasSep ? 2 : 1);
+    if (table.length === 0) return;
+    const firstRow = table[0];
+    const secondRow = table[1];
+    const hasSep =
+      table.length >= 2 &&
+      Boolean(secondRow && secondRow.cells.length > 0) &&
+      secondRow!.cells.every((cell) => /^:?-{2,}:?$/.test(cell.trim()));
+    if (hasSep && firstRow) {
+      const head = firstRow.cells;
+      const body = table.slice(2).map((row) => row.cells);
       nodes.push(
-        <div key={key++} className="md-table-wrap">
+        <div key={`table-${key++}`} className="md-table-wrap">
           <table className="md-table">
             <thead>
               <tr>
@@ -135,6 +140,14 @@ export const MarkdownView = memo(function MarkdownView({ text }: { text: string 
           </table>
         </div>,
       );
+    } else {
+      for (const row of table) {
+        nodes.push(
+          <p key={`p-${key++}`}>
+            <Inline text={row.raw} />
+          </p>,
+        );
+      }
     }
     table = [];
   };
@@ -145,18 +158,22 @@ export const MarkdownView = memo(function MarkdownView({ text }: { text: string 
     if (code) {
       closeList();
       flushTable();
-      const blk = blocks[Number(code[1])];
-      if (blk) nodes.push(<CodeBlock key={key++} lang={blk.lang} code={blk.code} />);
+      const blockIdx = Number(code[1]);
+      const blk = blocks[blockIdx];
+      if (blk) {
+        nodes.push(<CodeBlock key={`code-${blockIdx}-${blk.lang}`} lang={blk.lang} code={blk.code} />);
+      }
       continue;
     }
     if (t.startsWith("|") && t.endsWith("|")) {
       closeList();
-      table.push(
-        t
+      table.push({
+        raw: t,
+        cells: t
           .slice(1, -1)
           .split("|")
           .map((cell) => cell.trim()),
-      );
+      });
       continue;
     }
     if (table.length) flushTable();
@@ -166,7 +183,7 @@ export const MarkdownView = memo(function MarkdownView({ text }: { text: string 
     }
     if (/^(-{3,}|\*{3,}|_{3,})$/.test(t)) {
       closeList();
-      nodes.push(<hr key={key++} className="md-hr" />);
+      nodes.push(<hr key={`hr-${key++}`} className="md-hr" />);
       continue;
     }
     const heading = t.match(/^(#{1,3})\s+(.+)$/);
@@ -175,7 +192,7 @@ export const MarkdownView = memo(function MarkdownView({ text }: { text: string 
       const level = heading[1]?.length ?? 1;
       const Tag = (["h3", "h4", "h5"] as const)[level - 1] ?? "h5";
       nodes.push(
-        <Tag key={key++}>
+        <Tag key={`h-${level}-${key++}`}>
           <Inline text={heading[2] ?? ""} />
         </Tag>,
       );
@@ -184,7 +201,7 @@ export const MarkdownView = memo(function MarkdownView({ text }: { text: string 
     if (t.startsWith("> ")) {
       closeList();
       nodes.push(
-        <blockquote key={key++} className="md-quote">
+        <blockquote key={`quote-${key++}`} className="md-quote">
           <Inline text={t.slice(2)} />
         </blockquote>,
       );
@@ -212,7 +229,7 @@ export const MarkdownView = memo(function MarkdownView({ text }: { text: string 
     }
     closeList();
     nodes.push(
-      <p key={key++}>
+      <p key={`p-${key++}`}>
         <Inline text={t} />
       </p>,
     );
