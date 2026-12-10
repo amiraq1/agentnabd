@@ -29,6 +29,7 @@ import {
   redactSecretsInText,
 } from "./chat.server.ts";
 import { resolveDbConfig } from "./db-config.server.ts";
+import { buildCsp } from "./csp.ts";
 import { assertProductionPersistence } from "../db.ts";
 import { scanTextForSecrets } from "./agent/secret-gate.server.ts";
 import { handleSessionDelete, handleSessionPost, handleToolsGet } from "./session-handlers.server.ts";
@@ -516,10 +517,12 @@ describe("Security Hardening Extractions (F-03, F-05, F-06, F-07, F-08, P3-02)",
 
     const vercel = JSON.parse(readFileSync(VERCEL_JSON_PATH, "utf8")) as {
       installCommand: string;
-      headers: Array<{ headers: Array<{ key: string; value: string }> }>;
     };
     assert.match(vercel.installCommand, /--ignore-scripts/);
-    const csp = vercel.headers[0]?.headers.find((h) => h.key === "Content-Security-Policy")?.value ?? "";
+    // The policy no longer lives in vercel.json (a per-request nonce cannot be
+    // expressed in static headers); it is built by src/lib/nabd/csp.ts and
+    // stamped per request by the Nitro middleware.
+    const csp = buildCsp("dGVzdG5vbmNlZml4ZWR2YWx1ZTEyMw==");
     assert.match(csp, /script-src-attr 'none'/);
     assert.match(csp, /worker-src 'self'/);
     assert.match(csp, /manifest-src 'self'/);

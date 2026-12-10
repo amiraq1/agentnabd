@@ -16,6 +16,8 @@
  */
 import installPageTemplate from "../../scripts/install-page.html?raw";
 import { grokOgIdentity } from "virtual:grok-og-identity";
+import { buildCsp } from "../../src/lib/nabd/csp.ts";
+import { randomNonce } from "../../src/lib/nabd/csp-nonce.server.ts";
 import {
   acceptsHtml,
   createHeadInjector,
@@ -75,6 +77,10 @@ export default async function grokPwaMiddleware(
       headers: {
         "content-type": "application/manifest+json; charset=utf-8",
         "cache-control": "no-cache",
+        // This response returns before the CSP middleware's next() chain, so
+        // it stamps the header itself (same builder; the nonce is unused here
+        // — the manifest carries no scripts — but keeps one policy everywhere).
+        "Content-Security-Policy": buildCsp(randomNonce()),
       },
     });
   }
@@ -92,6 +98,11 @@ export default async function grokPwaMiddleware(
       headers: {
         "content-type": "text/html; charset=utf-8",
         "cache-control": "no-cache",
+        // Direct response: the CSP middleware never sees it, so the header is
+        // stamped here. The install page's inline script is covered by the
+        // sha256 hash in the policy (it cannot carry the per-request nonce —
+        // it is rendered outside the TanStack render that owns the nonce).
+        "Content-Security-Policy": buildCsp(randomNonce()),
       },
     });
   }
