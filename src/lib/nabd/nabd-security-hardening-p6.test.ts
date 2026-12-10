@@ -371,57 +371,62 @@ describe("Security Hardening Extractions (F-03, F-05, F-06, F-07, F-08, P3-02)",
     assert.doesNotThrow(() => assertProductionPersistence({ GITHUB_TOKEN: "ghp_example" }));
   });
 
-  it("NABD-501: PGlite revocation fails closed in production and still works outside production", async () => {
-    // Production without Postgres: the in-process Map cannot see other instances
-    // and is lost on cold start, so verification must refuse (503) instead of
-    // fail-open and accept a revoked cookie.
+  it("NABD-501 (relaxed): without Postgres the local revocation map is authoritative in production too", async () => {
+    // No-DB deployment (operator decision 2026-12-10): with no Postgres URL
+    // the in-process Map answers revocation checks in production as well as
+    // dev. A revoked cookie is rejected with 401 (not 503); an active one
+    // authorizes. The trade-off is documented on checkSessionRevocation:
+    // revocation is per-process, so a logout on one serverless instance may
+    // not be honored by another within the 12h TTL.
     const prodEnv: NodeJS.ProcessEnv = {
       NODE_ENV: "production",
       NABD_ACCESS_TOKENS: "alice:alice-secret-token-1234",
-      NABD_SESSION_SECRET: "session-hmac-secret-123456",
+      NABD_SESSION_SECRET: "test-session-secret-that-is-long-enough",
     };
     const prodSid = "sid-nabd501-prod";
+    assert.equal(await checkSessionRevocation(prodSid, { env: prodEnv }), "active");
     await revokeSession(prodSid, Date.now() + 60_000, { env: prodEnv });
-    assert.equal(await checkSessionRevocation(prodSid, { env: prodEnv }), "unavailable");
+    assert.equal(await checkSessionRevocation(prodSid, { env: prodEnv }), "revoked");
 
-    // The same revoked sid reaching the authenticated API is rejected with 503.
+    // The revoked sid reaching the authenticated API is rejected with 401.
     const cookie = `${NABD_SESSION_COOKIE}=${createSignedSessionToken(
       prodEnv.NABD_SESSION_SECRET!,
       { subjectId: "alice", sessionSecret: prodEnv.NABD_SESSION_SECRET, sid: prodSid },
     )}`;
-    const prodAuth = await authorizeApiRequest(
+    const revokedAuth = await authorizeApiRequest(
       new Request(`${ORIGIN}/api/chat`, { headers: { cookie } }),
       { env: prodEnv },
     );
-    assert.equal(prodAuth.ok, false);
-    if (!prodAuth.ok) {
-      assert.equal(prodAuth.status, 503);
-      assert.equal(prodAuth.code, "security_unavailable");
+    assert.equal(revokedAuth.ok, false);
+    if (!revokedAuth.ok) {
+      assert.equal(revokedAuth.status, 401);
+      assert.equal(revokedAuth.code, "unauthorized");
     }
 
-    // Outside production the local Map stays authoritative: revoke ⇒ revoked.
-    const devEnv: NodeJS.ProcessEnv = { NODE_ENV: "development" };
-    const devSid = "sid-nabd501-dev";
-    assert.equal(await checkSessionRevocation(devSid, { env: devEnv }), "active");
-    await revokeSession(devSid, Date.now() + 60_000, { env: devEnv });
-    assert.equal(await checkSessionRevocation(devSid, { env: devEnv }), "revoked");
+    // An active (never revoked) sid authorizes in production without Postgres.
+    const activeSid = "sid-nabd501-prod-active";
+    const activeCookie = `${NABD_SESSION_COOKIE}=${createSignedSessionToken(
+      prodEnv.NABD_SESSION_SECRET!,
+      { subjectId: "alice", sessionSecret: prodEnv.NABD_SESSION_SECRET, sid: activeSid },
+    )}`;
+    const activeAuth = await authorizeApiRequest(
+      new Request(`${ORIGIN}/api/chat`, { headers: { cookie: activeCookie } }),
+      { env: prodEnv },
+    );
+    assert.equal(activeAuth.ok, true);
 
-    // VERCEL_ENV=production without NODE_ENV=production or VERCEL=1 still fails closed.
+    // VERCEL_ENV=production without NODE_ENV=production behaves the same.
     const vercelEnvOnly: NodeJS.ProcessEnv = {
       VERCEL_ENV: "production",
       NABD_ACCESS_TOKENS: "alice:alice-secret-token-1234",
-      NABD_SESSION_SECRET: "session-hmac-secret-123456",
+      NABD_SESSION_SECRET: "test-session-secret-that-is-long-enough",
     };
-    assert.equal(await checkSessionRevocation(prodSid, { env: vercelEnvOnly }), "unavailable");
+    assert.equal(await checkSessionRevocation(activeSid, { env: vercelEnvOnly }), "active");
     const vercelAuth = await authorizeApiRequest(
-      new Request(`${ORIGIN}/api/chat`, { headers: { cookie } }),
+      new Request(`${ORIGIN}/api/chat`, { headers: { cookie: activeCookie } }),
       { env: vercelEnvOnly },
     );
-    assert.equal(vercelAuth.ok, false);
-    if (!vercelAuth.ok) {
-      assert.equal(vercelAuth.status, 503);
-      assert.equal(vercelAuth.code, "security_unavailable");
-    }
+    assert.equal(vercelAuth.ok, true);
   });
 
   it("requires authentication on GET /api/nabd/tools (401/503 fail-closed, 200 when authenticated)", async () => {

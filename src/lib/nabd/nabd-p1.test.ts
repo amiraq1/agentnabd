@@ -310,36 +310,35 @@ describe("NABD-005 & NABD-006 — Auth, CSRF/Origin, Sessions & Rate Limiting", 
 
     const cookiePair = setCookie.split(";")[0]!;
 
-    // Session status check: NABD-501 makes production without Postgres
-    // unverifiable, so the status endpoint reports unauthenticated instead of
-    // claiming a session it cannot revoke. Auth still reports its mode.
+    // Session status check: NABD-501 (relaxed) — without Postgres the local
+    // revocation map is authoritative, so the status endpoint reports the
+    // session authenticated in production too.
     const statusReq = new Request("https://nabd.example/api/nabd/session", {
       headers: { cookie: cookiePair },
     });
     const statusRes = await handleSessionGet(statusReq, env);
     const statusBody = (await statusRes.json()) as { authenticated: boolean; mode: string };
-    assert.equal(statusBody.authenticated, false);
+    assert.equal(statusBody.authenticated, true);
     assert.equal(statusBody.mode, "token");
 
-    // NABD-501: in production without Postgres the revocation store cannot be
-    // read across restarts/instances, so session-cookie auth fails closed (503)
-    // instead of fail-open. This used to return 200.
-    const chatReq = makeChatRequest(
-      { model: "local", messages: [{ role: "user", content: "اختبار الجلسة" }] },
-      { headers: { cookie: cookiePair } },
+    // NABD-501 (relaxed): in production without Postgres the same cookie
+    // authorizes /api/chat via the local revocation map — no 503. The full
+    // chat round-trip is not asserted here (it needs a live model); the gate
+    // itself is covered by authorizeApiRequest below and in p6.
+    const authorizedGate = await authorizeApiRequest(
+      new Request("https://nabd.example/api/chat", { headers: { cookie: cookiePair } }),
+      { env },
     );
-    const chatRes = await handleChatPost(chatReq, {
-      env,
-      rateLimiter: createSlidingWindowRateLimiter(),
-    });
-    assert.equal(chatRes.status, 503);
+    assert.equal(authorizedGate.ok, true);
 
-    // With a healthy DB-backed revocation store the same cookie authorizes, so
-    // the gate blocks only the unverifiable case (behaviour tested in p6).
+    // With a healthy DB-backed revocation store the same cookie authorizes too.
     const healthyRevocationStore = {
       revoke: async () => {},
       isRevoked: async () => false,
     };
+    const chatReq = new Request("https://nabd.example/api/chat", {
+      headers: { cookie: cookiePair },
+    });
     const authorized = await authorizeApiRequest(chatReq, {
       env,
       revocationStore: healthyRevocationStore,

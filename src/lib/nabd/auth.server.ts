@@ -304,15 +304,15 @@ export async function checkSessionRevocation(
       return "unavailable";
     }
   }
-  // NABD-501: the PGlite fallback keeps revocations in an in-process Map, which
-  // cannot see other serverless instances and is lost on cold start. In
-  // production that is a silent fail-OPEN: a cookie revoked on one instance is
-  // still accepted by the next one, so logout would appear to succeed while the
-  // session stays valid for the full 12h TTL. Refuse instead of trusting it.
-  // Dev/test keep the local map (single process, no cross-instance exposure).
-  if (isProductionRuntime(options?.env ?? process.env)) {
-    return "unavailable";
-  }
+  // NABD-501 (relaxed 2026-12-10, operator decision: this single-user
+  // deployment runs without a database): with no Postgres configured the
+  // revocation registry is the in-process Map, in production too. It cannot
+  // see other serverless instances and is lost on cold start, so a logout on
+  // one instance may not be honored by another within the 12h TTL — the
+  // session stays valid there until it expires. That fail-open is accepted
+  // here because the deployment has one user and no shared sessions;
+  // configuring a Postgres URL restores the durable cross-instance store
+  // automatically (the `postgres` branch above).
   pruneLocalRevokedSessions(nowMs);
   const exp = localRevokedSessions.get(sid);
   return exp !== undefined && exp > nowMs ? "revoked" : "active";
