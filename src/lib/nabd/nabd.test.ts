@@ -579,7 +579,11 @@ describe("mobile reliability helpers (M-03, M-08, M-09)", () => {
     const listeners = new Map<string, Set<() => void>>();
 
     try {
+      // Wait for any background db.ts PGLite bootstrap kicked off by earlier
+      // auth.server.ts imports before temporarily stubbing globalThis.window.
+      await (globalThis as { __pgBootstrapPromise__?: Promise<void> }).__pgBootstrapPromise__;
       g.window = {
+        location: { pathname: "/", href: "https://app.example/", origin: "https://app.example" },
         matchMedia: (q: string) => ({ matches: q.includes("960px") ? false : true }),
         addEventListener: (ev: string, fn: () => void) => {
           if (!listeners.has(ev)) listeners.set(ev, new Set());
