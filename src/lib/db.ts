@@ -313,6 +313,10 @@ if (typeof window === "undefined" && dbSource === "pglite") {
   globalBoot.__pgBootstrapPromise__ ??= ensureDbReady().catch((err) => {
     globalBoot.__pgBootstrapPromise__ = undefined;
     console.error("[db] PGLite bootstrap failed:", err);
-    throw err;
+    // Deliberately NOT rethrown: a failed embedded-DB bootstrap must not
+    // crash requests that never touch the DB (plain chat runs without one —
+    // the no-DB deployment relies on this). Callers that do need the DB
+    // still fail loudly at call time: getSql() retries the bootstrap and
+    // surfaces the error there instead of killing the process.
   });
 }
