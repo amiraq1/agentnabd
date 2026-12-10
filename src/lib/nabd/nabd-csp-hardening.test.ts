@@ -148,7 +148,12 @@ describe("NABD-601 / G7 — vercel.json CSP is narrowed", () => {
     // connect-src (the app never fetches it via XHR/fetch).
     const { directives } = readCsp();
     const connectSrc = directives.get("connect-src") ?? [];
-    assert.equal(connectSrc.includes("https://grok.com"), false);
+    const hasGrokConnectSource = connectSrc.some((token) => {
+      if (!token.startsWith("https://") && !token.startsWith("http://")) return false;
+      const host = new URL(token).hostname.toLowerCase();
+      return host === "grok.com" || host.endsWith(".grok.com");
+    });
+    assert.equal(hasGrokConnectSource, false);
     assert.doesNotMatch(raw, /https:\/\/\*\.grok\.com/);
   });
 });
