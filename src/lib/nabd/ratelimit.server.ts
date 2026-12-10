@@ -51,6 +51,8 @@ const DEFAULT_OPERATION_LIMITS: Record<RateLimitOperation, { maxRequests: number
   agent_approve: { maxRequests: 30, windowSec: 60 },
   approve: { maxRequests: 30, windowSec: 60 },
   github_write: { maxRequests: 15, windowSec: 60 },
+  mcp_call: { maxRequests: 20, windowSec: 60 },
+  terminal_exec: { maxRequests: 10, windowSec: 60 },
   login: { maxRequests: 10, windowSec: 60 },
 };
 
@@ -58,6 +60,8 @@ const DEFAULT_UPSTASH_TIMEOUT_MS = 2_500;
 const FAIL_CLOSED_OPERATIONS: ReadonlySet<RateLimitOperation> = new Set([
   "agent_approve",
   "github_write",
+  "mcp_call",
+  "terminal_exec",
   "approve",
 ]);
 
@@ -146,6 +150,8 @@ export function createUpstashOperationLimiter(
     agent_approve: options.limits?.agent_approve ?? DEFAULT_OPERATION_LIMITS.agent_approve,
     approve: options.limits?.approve ?? DEFAULT_OPERATION_LIMITS.approve,
     github_write: options.limits?.github_write ?? DEFAULT_OPERATION_LIMITS.github_write,
+    mcp_call: options.limits?.mcp_call ?? DEFAULT_OPERATION_LIMITS.mcp_call,
+    terminal_exec: options.limits?.terminal_exec ?? DEFAULT_OPERATION_LIMITS.terminal_exec,
     login: options.limits?.login ?? DEFAULT_OPERATION_LIMITS.login,
   };
 

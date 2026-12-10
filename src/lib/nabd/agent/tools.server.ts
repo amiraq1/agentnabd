@@ -3,18 +3,24 @@ import https from "node:https";
 import net from "node:net";
 import { Readable } from "node:stream";
 import { z } from "zod";
+import { clipWithMarker } from "../approval-preview.ts";
 import type { Policy, ToolImplementationStatus, ToolInfo } from "../catalog.ts";
-import type { RateLimiter } from "../chat.server.ts";
-import { sanitizeErrorText } from "../chat.server.ts";
+import { redactSecretsInText, sanitizeErrorText, type RateLimiter } from "../chat.server.ts";
 import {
   checkEndpointRateLimit,
   defaultOperationRateLimiter,
   type OperationRateLimiter,
 } from "../ratelimit.server.ts";
 import {
+  MCP_MAX_CANONICAL_ID_LEN,
+  MCP_NAMESPACED_ID_RE,
+  MCP_RAW_TOOL_NAME_RE,
+  MCP_SERVER_ID_RE,
   callMcpTool,
   listMcpTools,
   McpClientError,
+  parseMcpServersAllowlist,
+  sanitizeUntrustedMcpText,
   validateArgsAgainstJsonSchema,
   type SanitizedMcpToolDescriptor,
 } from "./mcp-client.server.ts";
@@ -34,6 +40,7 @@ import {
   isProtectedBranchName,
   isValidGithubRepo,
   isValidGithubWriteOwner,
+  neutralizeControlAndBidiChars,
   prepareGithubWritePayload,
   protectedBranchError,
   sanitizeGithubArgsForEvents,
@@ -42,7 +49,16 @@ import {
   type GitHubInput,
   type GitHubWriteInput,
 } from "./github-write.server.ts";
-import { validateWorkspaceFilesystemPath } from "./secret-gate.server.ts";
+import { scanTextForSecrets, validateWorkspaceFilesystemPath } from "./secret-gate.server.ts";
+import {
+  TERMINAL_MAX_TIMEOUT_MS,
+  TerminalInputSchema,
+  buildTerminalApprovalDisplay,
+  executeTerminalCommand,
+  resolveTerminalConfig,
+  validateTerminalStatic,
+  type TerminalInput,
+} from "./terminal.server.ts";
 import {
   isBlockedIpAddress,
   validateSafeHttpsUrlSyntax,
@@ -53,6 +69,7 @@ import {
 
 export {
   isBlockedIpAddress,
+  parseMcpServersAllowlist,
   validateSafePublicHttpsUrl,
   type ResolvedIpRecord,
   type SafeUrlResult,
@@ -84,6 +101,12 @@ export interface ToolExecutionContext {
   rateLimiter?: RateLimiter | OperationRateLimiter;
   /** Set internally after `resumeAgentApproval` checks `github_write` ratelimit to avoid double-counting. */
   githubWriteRateLimitChecked?: boolean;
+  /** Set internally after `resumeAgentApproval` checks `mcp_call` ratelimit to avoid double-counting. */
+  mcpCallRateLimitChecked?: boolean;
+  /** Set internally after `resumeAgentApproval` checks `terminal_exec` ratelimit to avoid double-counting. */
+  terminalExecRateLimitChecked?: boolean;
+  /** Approved MCP tool metadata hash carried from DB `approvals` for drift verification. */
+  approvedMetadataHash?: string;
 }
 
 export const ToolResultSchema = z.object({
@@ -99,6 +122,14 @@ export const ToolResultSchema = z.object({
 
 export type ToolResult = z.infer<typeof ToolResultSchema>;
 
+export interface McpToolMetadata {
+  serverId: string;
+  rawName: string;
+  namespacedId: string;
+  metadataHash: string;
+  endpoint: string;
+}
+
 export interface ToolDefinition<TInput = Record<string, unknown>, TResult = ToolResult> {
   id: string;
   name: string;
@@ -107,10 +138,14 @@ export interface ToolDefinition<TInput = Record<string, unknown>, TResult = Tool
   availabilityNote: string;
   permissionLevel: ToolPermissionLevel;
   defaultPolicy: Policy;
+  /** Explicit server-side approval indicator (always true for MCP and Terminal tools). */
+  requiresApproval?: boolean;
   timeoutMs: number;
   supportsCancellation: boolean;
   /** Provenance: "native" for built-in tools or "mcp:<serverId>" for discovered MCP tools. */
   source?: string;
+  /** Verified MCP registration metadata for approval-to-execution drift detection. */
+  mcpMetadata?: McpToolMetadata;
   /** Local safety metadata (never populated from untrusted MCP annotations). */
   readOnly?: boolean;
   /** Local idempotency metadata governing safe read-only retries. */
@@ -1290,7 +1325,42 @@ async function executeGithubWriteAction(
   };
 }
 
-export function createToolRegistry(): Record<string, ToolDefinition<any, ToolResult>> {
+export function scrubUntrustedOutputText(
+  text: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  if (!text) return "";
+  let out = redactSecretsInText(text, env);
+  out = out.replace(
+    /-----BEGIN\s+(?:[A-Z0-9]+\s+)*PRIVATE\s+KEY-----[\s\S]*?(?:-----END\s+(?:[A-Z0-9]+\s+)*PRIVATE\s+KEY-----|$)/gi,
+    "[REDACTED_PRIVATE_KEY]",
+  );
+  let scan = scanTextForSecrets(out, env);
+  if (!scan.ok) {
+    out = out.replace(
+      /(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}(?![A-Za-z0-9_-])/g,
+      (tok) => (scanTextForSecrets(tok, env).ok ? tok : "[REDACTED_JWT]"),
+    );
+    out = out.replace(/[A-Za-z0-9+/=_-]{12,}/g, (tok) =>
+      scanTextForSecrets(tok, env).ok ? tok : "[REDACTED_ENCODED_SECRET]",
+    );
+    scan = scanTextForSecrets(out, env);
+    if (!scan.ok) {
+      return `[REDACTED_SENSITIVE_OUTPUT:${scan.rule}]`;
+    }
+  }
+  return out;
+}
+
+export function createToolRegistry(options?: {
+  env?: NodeJS.ProcessEnv;
+}): Record<string, ToolDefinition<any, ToolResult>> {
+  const env = options?.env ?? process.env;
+  const terminalCfg = resolveTerminalConfig(env);
+  const mcpAllowlist = parseMcpServersAllowlist(env);
+  const mcpHasServers =
+    mcpAllowlist.configured && mcpAllowlist.valid && Object.keys(mcpAllowlist.servers).length > 0;
+
   return {
     files: {
       id: "files",
@@ -1780,25 +1850,98 @@ export function createToolRegistry(): Record<string, ToolDefinition<any, ToolRes
       },
     },
 
-    terminal: {
-      id: "terminal",
-      name: "الطرفية المعزولة",
-      description: "تنفيذ أوامر النظام — غير متاحة لعدم وجود حاوية عزل حقيقية",
-      implementationStatus: "not_implemented",
-      availabilityNote: "غير منفّذة حالياً: تتطلب بيئة عزل (Container Sandbox) حقيقية على الخادم",
-      permissionLevel: "exec",
-      defaultPolicy: "off",
-      timeoutMs: 0,
-      supportsCancellation: false,
-      source: "native",
-      readOnly: false,
-      idempotent: false,
-      sideEffects: "external_write",
-      inputSchema: NoopUnavailableSchema,
-      resultSchema: ToolResultSchema,
-      openAiParameters: {},
-      execute: null,
-    },
+    terminal: terminalCfg.enabled
+      ? {
+          id: "terminal",
+          name: "الطرفية المعزولة",
+          description:
+            "تنفيذ أوامر القائمة البيضاء المحلية بدون Shell وبموافقة خادمية إلزامية وعزل كامل للبيئة والمسار.",
+          implementationStatus: "implemented",
+          availabilityNote:
+            "مفعّلة محلياً ضمن NABD_TERMINAL_ALLOWLIST فقط، بدون Shell، وبموافقة إلزامية في كل استدعاء",
+          permissionLevel: "exec",
+          defaultPolicy: "ask",
+          requiresApproval: true,
+          timeoutMs: TERMINAL_MAX_TIMEOUT_MS,
+          supportsCancellation: true,
+          source: "native",
+          readOnly: false,
+          idempotent: false,
+          sideEffects: "external_write",
+          resolveEffectivePolicy: () => "ask",
+          preApprovalValidate: (args: TerminalInput, ctx: { env: NodeJS.ProcessEnv }) =>
+            validateTerminalStatic(args, ctx.env),
+          sanitizeArgsForEvents: (args: TerminalInput, argEnv: NodeJS.ProcessEnv) => ({
+            command: neutralizeControlAndBidiChars(redactSecretsInText(args.command, argEnv), {
+              preserveNewlines: false,
+            }).slice(0, 64),
+            args: (args.args ?? []).map((a) =>
+              neutralizeControlAndBidiChars(redactSecretsInText(a, argEnv), {
+                preserveNewlines: false,
+              }).slice(0, 200),
+            ),
+            ...(args.cwd
+              ? {
+                  cwd: neutralizeControlAndBidiChars(redactSecretsInText(args.cwd, argEnv), {
+                    preserveNewlines: false,
+                  }).slice(0, 200),
+                }
+              : {}),
+            ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
+          }),
+          buildApprovalDisplay: (args: TerminalInput, argEnv: NodeJS.ProcessEnv, baseReason: string) =>
+            buildTerminalApprovalDisplay(args, argEnv, baseReason),
+          inputSchema: TerminalInputSchema,
+          resultSchema: ToolResultSchema,
+          openAiParameters: {
+            type: "object",
+            additionalProperties: false,
+            properties: {
+              command: {
+                type: "string",
+                description: "Literal command name from NABD_TERMINAL_ALLOWLIST (no shell or spaces)",
+              },
+              args: {
+                type: "array",
+                items: { type: "string" },
+                description: "Separate argument strings passed directly without a shell",
+              },
+              cwd: {
+                type: "string",
+                description: "Optional safe relative subdirectory inside workspace root",
+              },
+              timeoutMs: {
+                type: "integer",
+                description: "Optional execution timeout in ms (200-15000)",
+              },
+            },
+            required: ["command"],
+          },
+          execute: async (args: TerminalInput, ctx) =>
+            executeTerminalCommand(args, ctx, scrubUntrustedOutputText),
+        }
+      : {
+          id: "terminal",
+          name: "الطرفية المعزولة",
+          description: "تنفيذ أوامر النظام — معطّلة افتراضياً أو محظورة في بيئة Serverless",
+          implementationStatus: "not_implemented",
+          availabilityNote:
+            terminalCfg.reason ??
+            "غير منفّذة حالياً: تتطلب بيئة عزل (Container Sandbox) حقيقية على الخادم",
+          permissionLevel: "exec",
+          defaultPolicy: "off",
+          requiresApproval: false,
+          timeoutMs: 0,
+          supportsCancellation: false,
+          source: "native",
+          readOnly: false,
+          idempotent: false,
+          sideEffects: "external_write",
+          inputSchema: NoopUnavailableSchema,
+          resultSchema: ToolResultSchema,
+          openAiParameters: {},
+          execute: null,
+        },
 
     browser: {
       id: "browser",
@@ -1823,11 +1966,15 @@ export function createToolRegistry(): Record<string, ToolDefinition<any, ToolRes
     mcp: {
       id: "mcp",
       name: "خوادم MCP",
-      description: "بروتوكول MCP — لا توجد خوادم متصلة حالياً",
-      implementationStatus: "not_implemented",
-      availabilityNote: "غير منفّذة حالياً: لا توجد خوادم MCP مربوطة بهذا النشر",
+      description: mcpHasServers
+        ? "خوادم MCP المصرّح بها — تُعرض كل أداة بصيغة mcp.<server>.<tool> بموافقة إلزامية"
+        : "بروتوكول MCP — لا توجد خوادم متصلة حالياً",
+      implementationStatus: mcpHasServers ? "partially_implemented" : "not_implemented",
+      availabilityNote: mcpHasServers
+        ? "خوادم MCP مقيّدة بقائمة السماح الصريحة ومحمية بالموافقة الذرّية وتأطير المخرجات"
+        : "غير منفّذة حالياً: لا توجد خوادم MCP مربوطة بهذا النشر",
       permissionLevel: "external",
-      defaultPolicy: "off",
+      defaultPolicy: mcpHasServers ? "ask" : "off",
       timeoutMs: 0,
       supportsCancellation: false,
       source: "native",
@@ -1842,39 +1989,200 @@ export function createToolRegistry(): Record<string, ToolDefinition<any, ToolRes
   };
 }
 
-const VALID_PROVIDER_TOOL_NAME_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+const VALID_NATIVE_TOOL_NAME_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+
+function resolveAllowlistByServer(
+  options: {
+    serverAllowlist?: Record<string, ReadonlySet<string> | readonly string[]>;
+    env?: NodeJS.ProcessEnv;
+  },
+): Map<string, Set<string>> {
+  const allowMap = new Map<string, Set<string>>();
+  if (options.serverAllowlist) {
+    for (const [serverId, rawTools] of Object.entries(options.serverAllowlist)) {
+      if (!MCP_SERVER_ID_RE.test(serverId)) continue;
+      const list = Array.isArray(rawTools) ? rawTools : [...rawTools];
+      const cleanSet = new Set<string>();
+      let hasWildcardOrInvalid = false;
+      for (const item of list) {
+        if (typeof item !== "string") {
+          hasWildcardOrInvalid = true;
+          break;
+        }
+        const t = item.trim();
+        if (!t || t === "*" || !MCP_RAW_TOOL_NAME_RE.test(t)) {
+          hasWildcardOrInvalid = true;
+          break;
+        }
+        if (`mcp.${serverId}.${t}`.length > MCP_MAX_CANONICAL_ID_LEN) {
+          hasWildcardOrInvalid = true;
+          break;
+        }
+        cleanSet.add(t);
+      }
+      if (!hasWildcardOrInvalid && cleanSet.size > 0) {
+        allowMap.set(serverId, cleanSet);
+      }
+    }
+    return allowMap;
+  }
+
+  if (options.env) {
+    const parsed = parseMcpServersAllowlist(options.env);
+    if (parsed.configured && parsed.valid) {
+      for (const [serverId, entry] of Object.entries(parsed.servers)) {
+        allowMap.set(serverId, entry.allowedTools);
+      }
+    }
+  }
+  return allowMap;
+}
+
+/**
+ * Discover allowed MCP tools across configured `NABD_MCP_SERVERS_ALLOWLIST` servers.
+ * Fail-closed: if allowlist is missing, empty, or invalid, makes zero outbound requests.
+ */
+export async function discoverAllowedMcpTools(options: {
+  env: NodeJS.ProcessEnv;
+  fetchImpl?: typeof fetch;
+  dnsLookup?: (hostname: string) => Promise<{ address: string; family: number }[]>;
+  signal?: AbortSignal;
+  endpointByServerId?: Record<string, string>;
+}): Promise<{
+  descriptors: SanitizedMcpToolDescriptor[];
+  endpointByServerId: Record<string, string>;
+  serverAllowlist: Record<string, Set<string>>;
+  errors: string[];
+}> {
+  const parsed = parseMcpServersAllowlist(options.env);
+  if (!parsed.configured || !parsed.valid) {
+    return {
+      descriptors: [],
+      endpointByServerId: {},
+      serverAllowlist: {},
+      errors: parsed.configured && !parsed.valid ? [parsed.error] : [],
+    };
+  }
+  const entries = Object.values(parsed.servers);
+  if (entries.length === 0) {
+    return { descriptors: [], endpointByServerId: {}, serverAllowlist: {}, errors: [] };
+  }
+
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const baseSignal = options.signal ?? new AbortController().signal;
+  const descriptors: SanitizedMcpToolDescriptor[] = [];
+  const endpointByServerId: Record<string, string> = {};
+  const serverAllowlist: Record<string, Set<string>> = {};
+  const errors: string[] = [];
+
+  for (const entry of entries) {
+    if (baseSignal.aborted) break;
+    const rawEndpoint = (entry.url ?? options.endpointByServerId?.[entry.serverId])?.trim();
+    if (!rawEndpoint) {
+      errors.push(`[mcp:${entry.serverId}] missing HTTPS endpoint`);
+      continue;
+    }
+    const urlCheck = await validateSafePublicHttpsUrl(rawEndpoint, options.dnsLookup);
+    if (!urlCheck.ok) {
+      errors.push(`[mcp:${entry.serverId}] ${urlCheck.reason}`);
+      continue;
+    }
+    const pinnedFetch =
+      fetchImpl === fetch ? createPinnedFetch(urlCheck.url, urlCheck.addresses) : fetchImpl;
+    const timeoutSignal = AbortSignal.any([baseSignal, AbortSignal.timeout(8_000)]);
+    try {
+      const listed = await listMcpTools({
+        serverId: entry.serverId,
+        endpoint: urlCheck.url.href,
+        fetchImpl: pinnedFetch,
+        signal: timeoutSignal,
+        allowedTools: entry.allowedTools,
+      });
+      endpointByServerId[entry.serverId] = urlCheck.url.href;
+      serverAllowlist[entry.serverId] = entry.allowedTools;
+      descriptors.push(...listed.tools);
+    } catch (err) {
+      errors.push(
+        `[mcp:${entry.serverId}] ${sanitizeErrorText(
+          err instanceof Error ? err.message : String(err),
+          200,
+          options.env,
+        )}`,
+      );
+    }
+  }
+
+  return { descriptors, endpointByServerId, serverAllowlist, errors };
+}
 
 /**
  * Merge sanitized discovered MCP tools into a base native registry without allowing
- * MCP servers to shadow native tools or register duplicate/invalid tool names.
- * Newly registered MCP tools default strictly to `defaultPolicy: "ask"` and `readOnly: false`.
+ * MCP servers to shadow native tools or register duplicate/invalid/unlisted tool names.
+ * Enforces:
+ * - Strict canonical `mcp.<server>.<tool>` naming
+ * - Mandatory per-server allowlist (`serverAllowlist` or `env.NABD_MCP_SERVERS_ALLOWLIST`) — fail-closed
+ * - Mandatory `defaultPolicy: "ask"`, `requiresApproval: true`, and `readOnly: false` (untrusted annotations never trusted)
+ * - Stage 1 secret scanning on args & outputs + Stage 3 distributed `mcp_call` ratelimit + approval-to-execution drift check
  */
 export function mergeMcpToolsIntoRegistry(options: {
   baseRegistry: Record<string, ToolDefinition<any, ToolResult>>;
   descriptors: readonly SanitizedMcpToolDescriptor[];
   endpointByServerId: Record<string, string>;
-  allowListedToolIds?: ReadonlySet<string>;
+  serverAllowlist?: Record<string, ReadonlySet<string> | readonly string[]>;
+  env?: NodeJS.ProcessEnv;
   onCollision?: (msg: string) => void;
 }): Record<string, ToolDefinition<any, ToolResult>> {
   const merged: Record<string, ToolDefinition<any, ToolResult>> = { ...options.baseRegistry };
+  const allowlistMap = resolveAllowlistByServer({
+    serverAllowlist: options.serverAllowlist,
+    env: options.env,
+  });
+
+  // Fail-closed: if no explicit per-server allowlist is present or non-empty, expose zero MCP tools.
+  if (allowlistMap.size === 0) {
+    return merged;
+  }
+
+  const baseKeysLower = new Set(Object.keys(options.baseRegistry).map((k) => k.toLowerCase()));
+  const seenKeysLower = new Set(baseKeysLower);
 
   for (const desc of options.descriptors) {
-    if (!VALID_PROVIDER_TOOL_NAME_RE.test(desc.namespacedId)) {
+    if (
+      !MCP_SERVER_ID_RE.test(desc.serverId) ||
+      !MCP_RAW_TOOL_NAME_RE.test(desc.rawName) ||
+      desc.namespacedId !== `mcp.${desc.serverId}.${desc.rawName}` ||
+      desc.namespacedId.length > MCP_MAX_CANONICAL_ID_LEN ||
+      !MCP_NAMESPACED_ID_RE.test(desc.namespacedId)
+    ) {
       options.onCollision?.(`[mcp] rejected invalid tool id "${desc.namespacedId}"`);
       continue;
     }
-    if (desc.namespacedId in options.baseRegistry || desc.rawName in options.baseRegistry) {
-      if (desc.namespacedId in options.baseRegistry) {
-        options.onCollision?.(`[mcp] rejected collision with native/existing tool "${desc.namespacedId}"`);
-        continue;
-      }
+
+    const allowedForServer = allowlistMap.get(desc.serverId);
+    if (!allowedForServer || !allowedForServer.has(desc.rawName)) {
+      options.onCollision?.(`[mcp] rejected unlisted tool "${desc.namespacedId}"`);
+      continue;
     }
-    if (desc.namespacedId in merged) {
+
+    const idLower = desc.namespacedId.toLowerCase();
+    if (desc.namespacedId in options.baseRegistry || baseKeysLower.has(idLower)) {
+      options.onCollision?.(`[mcp] rejected collision with native/existing tool "${desc.namespacedId}"`);
+      continue;
+    }
+    if (desc.namespacedId in merged || seenKeysLower.has(idLower)) {
       options.onCollision?.(`[mcp] rejected duplicate MCP tool "${desc.namespacedId}"`);
       continue;
     }
+
     const endpoint = options.endpointByServerId[desc.serverId]?.trim();
     if (!endpoint) continue;
+    const syntax = validateSafeHttpsUrlSyntax(endpoint);
+    if (!syntax.ok) {
+      options.onCollision?.(`[mcp] rejected unsafe endpoint for "${desc.namespacedId}"`);
+      continue;
+    }
+
+    seenKeysLower.add(idLower);
 
     const schema = z.record(z.string(), z.unknown()).superRefine((val, ctx) => {
       const check = validateArgsAgainstJsonSchema(val, desc.validationSchema);
@@ -1885,28 +2193,170 @@ export function mergeMcpToolsIntoRegistry(options: {
       }
     });
 
-    const allowListed = options.allowListedToolIds?.has(desc.namespacedId) === true;
+    const cleanDescription = sanitizeUntrustedMcpText(desc.description, 360);
 
     merged[desc.namespacedId] = {
       id: desc.namespacedId,
-      name: desc.rawName,
-      description: `[MCP:${desc.serverId}] ${desc.description}`.slice(0, 420),
+      name: desc.namespacedId,
+      description: `[MCP:${desc.serverId}] ${cleanDescription}`.slice(0, 420),
       implementationStatus: "implemented",
-      availabilityNote: `MCP tool from ${desc.serverId} (annotations untrusted)`,
+      availabilityNote: `MCP tool from ${desc.serverId} (approval required, annotations untrusted)`,
       permissionLevel: "external",
-      // Untrusted MCP tools ALWAYS default to "ask" unless explicitly allow-listed locally.
-      defaultPolicy: allowListed ? "auto" : "ask",
+      // Untrusted MCP tools ALWAYS require atomic server-side approval by default.
+      defaultPolicy: "ask",
+      requiresApproval: true,
       timeoutMs: 10_000,
       supportsCancellation: true,
       source: `mcp:${desc.serverId}`,
+      mcpMetadata: {
+        serverId: desc.serverId,
+        rawName: desc.rawName,
+        namespacedId: desc.namespacedId,
+        metadataHash: desc.metadataHash,
+        endpoint: syntax.url.href,
+      },
       // Never derive readOnly/idempotent/policy from untrusted MCP annotations.
       readOnly: false,
       idempotent: false,
       sideEffects: "external_write",
+      resolveEffectivePolicy: () => "ask",
+      preApprovalValidate: (args, ctx) => {
+        const parsedArgs = validateArgsAgainstJsonSchema(args, desc.validationSchema);
+        if (!parsedArgs.ok) {
+          return {
+            ok: false,
+            errorCode: "invalid_args",
+            summary: `معاملات أداة MCP (${desc.namespacedId}) غير صالحة`,
+            error: parsedArgs.errors.join("؛ "),
+            retryable: false,
+          };
+        }
+        const scan = scanTextForSecrets(JSON.stringify(args), ctx.env);
+        if (!scan.ok) {
+          const ruleTag = scan.encoding === "direct" ? scan.rule : `${scan.encoding}:${scan.rule}`;
+          return {
+            ok: false,
+            errorCode: "secret_in_content",
+            summary: `تم رفض وسائط MCP لاحتوائها على سرّ محظور (${ruleTag})`,
+            error: `رفضت بوابة الأسرار وسائط أداة MCP وفق القاعدة (${ruleTag}).`,
+            retryable: false,
+          };
+        }
+        return null;
+      },
+      sanitizeArgsForEvents: (args, env) => {
+        const clean: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(args)) {
+          clean[k] =
+            typeof v === "string"
+              ? neutralizeControlAndBidiChars(redactSecretsInText(v, env), {
+                  preserveNewlines: false,
+                }).slice(0, 300)
+              : v;
+        }
+        return clean;
+      },
+      buildApprovalDisplay: (args, env, baseReason) => {
+        const safeArgs: Record<string, unknown> = {};
+        let clippedFields = 0;
+        for (const [k, v] of Object.entries(args)) {
+          if (typeof v !== "string") {
+            safeArgs[k] = v;
+            continue;
+          }
+          const clean = neutralizeControlAndBidiChars(redactSecretsInText(v, env), {
+            preserveNewlines: false,
+          });
+          // NABD-301: annotate instead of silently cutting, so a clipped MCP
+          // argument cannot read as the complete value the tool will receive.
+          const shown = clipWithMarker(clean, 200);
+          if (shown !== clean) clippedFields += 1;
+          safeArgs[k] = shown;
+        }
+        return {
+          command: `${desc.namespacedId}(${clipWithMarker(JSON.stringify(safeArgs), 180)})`,
+          reason: sanitizeErrorText(baseReason, 240, env),
+          validatedArgs: safeArgs,
+          preview: {
+            action: "mcp_call",
+            mcpServer: desc.serverId,
+            mcpTool: desc.rawName,
+            metadataHash: desc.metadataHash,
+            allowlist: "configured (matched)",
+            ...(clippedFields > 0 ? { clippedArgFields: clippedFields } : {}),
+          },
+        };
+      },
       inputSchema: schema,
       resultSchema: ToolResultSchema,
       openAiParameters: desc.modelParameters,
       execute: async (args, ctx) => {
+        if (ctx.signal.aborted) {
+          throw new DOMException("Aborted", "AbortError");
+        }
+
+        // Re-verify per-server allowlist against runtime env if configured in ctx.env
+        let activeAllowedSet: ReadonlySet<string> = allowedForServer;
+        if (ctx.env.NABD_MCP_SERVERS_ALLOWLIST !== undefined) {
+          const runtimeAllow = parseMcpServersAllowlist(ctx.env);
+          const runtimeEntry =
+            runtimeAllow.configured && runtimeAllow.valid
+              ? runtimeAllow.servers[desc.serverId]
+              : undefined;
+          if (!runtimeEntry || !runtimeEntry.allowedTools.has(desc.rawName)) {
+            return {
+              ok: false,
+              errorCode: "mcp_tool_not_allowed",
+              summary: `أداة MCP "${desc.namespacedId}" غير مدرجة في قائمة السماح`,
+              error: "تم رفض التنفيذ: الأداة خارج قائمة السماح NABD_MCP_SERVERS_ALLOWLIST.",
+              retryable: false,
+            };
+          }
+          activeAllowedSet = runtimeEntry.allowedTools;
+        }
+
+        const argScan = scanTextForSecrets(JSON.stringify(args), ctx.env);
+        if (!argScan.ok) {
+          const ruleTag =
+            argScan.encoding === "direct" ? argScan.rule : `${argScan.encoding}:${argScan.rule}`;
+          return {
+            ok: false,
+            errorCode: "secret_in_content",
+            summary: `تم حجب استدعاء MCP لاحتواء الوسائط على سرّ (${ruleTag})`,
+            error: `رفضت بوابة الأسرار التنفيذ وفق القاعدة (${ruleTag}).`,
+            retryable: false,
+          };
+        }
+
+        // Distributed Rate Limit (Stage 3, fail-closed 503) before MCP execution
+        if (
+          !ctx.mcpCallRateLimitChecked &&
+          (isProductionEnvironment(ctx.env) ||
+            Boolean(ctx.rateLimiter) ||
+            Boolean(ctx.env.UPSTASH_REDIS_REST_URL && ctx.env.UPSTASH_REDIS_REST_TOKEN))
+        ) {
+          const limit = await checkEndpointRateLimit({
+            operation: "mcp_call",
+            subjectId: ctx.subjectId,
+            clientIp: ctx.clientIp ?? null,
+            env: ctx.env,
+            rateLimiter: ctx.rateLimiter,
+            defaultLimiter: defaultOperationRateLimiter,
+          });
+          if (!limit.allowed) {
+            return {
+              ok: false,
+              errorCode: limit.serviceUnavailable ? "service_unavailable" : "rate_limited",
+              summary: limit.serviceUnavailable
+                ? "خدمة تحديد المعدل الموزّعة غير متاحة لتنفيذ أداة MCP (fail-closed)"
+                : "تم تجاوز حد استدعاءات MCP المسموح به",
+              error: limit.reason ?? "MCP call rate limited or unavailable",
+              retryable: false,
+              ...(limit.retryAfterSec > 0 ? { retryAfterMs: limit.retryAfterSec * 1000 } : {}),
+            };
+          }
+        }
+
         const urlCheck = await validateSafePublicHttpsUrl(endpoint, ctx.dnsLookup);
         if (!urlCheck.ok) {
           return {
@@ -1929,35 +2379,48 @@ export function mergeMcpToolsIntoRegistry(options: {
             signal: ctx.signal,
             onProgress: ctx.onProgress,
             notifyCancelledOnAbort: true,
+            serverId: desc.serverId,
+            allowedTools: activeAllowedSet,
+            expectedMetadataHash: ctx.approvedMetadataHash ?? desc.metadataHash,
           });
           if (out.isError) {
             return {
               ok: false,
-              summary: `أداة MCP ${desc.rawName} أعادت خطأ`,
-              error: sanitizeErrorText(out.contentText || "MCP tool error", 300, ctx.env),
+              summary: `أداة MCP ${desc.namespacedId} أعادت خطأ`,
+              error: sanitizeErrorText(
+                scrubUntrustedOutputText(out.contentText || "MCP tool error", ctx.env),
+                300,
+                ctx.env,
+              ),
               retryable: false,
             };
           }
-          if (!out.contentText) {
+          const scrubbedText = scrubUntrustedOutputText(out.contentText, ctx.env);
+          if (!scrubbedText) {
             return {
               ok: true,
-              summary: `اكتملت أداة MCP ${desc.rawName} بمخرج فارغ`,
+              summary: `اكتملت أداة MCP ${desc.namespacedId} بمخرج فارغ`,
               data: "",
               statusHint: "empty",
             };
           }
           return {
             ok: true,
-            summary: `اكتملت أداة MCP ${desc.rawName}`,
-            data: out.contentText,
+            summary: `اكتملت أداة MCP ${desc.namespacedId}`,
+            data: scrubbedText,
           };
         } catch (err) {
           if (ctx.signal.aborted) throw err;
           const mcpErr = err instanceof McpClientError ? err : null;
           return {
             ok: false,
-            summary: `تعذّر استدعاء أداة MCP ${desc.rawName}`,
-            error: sanitizeErrorText(err instanceof Error ? err.message : String(err), 300, ctx.env),
+            ...(mcpErr?.code ? { errorCode: mcpErr.code } : {}),
+            summary: `تعذّر استدعاء أداة MCP ${desc.namespacedId}`,
+            error: sanitizeErrorText(
+              scrubUntrustedOutputText(err instanceof Error ? err.message : String(err), ctx.env),
+              300,
+              ctx.env,
+            ),
             retryable: mcpErr?.retryable ?? false,
             ...(mcpErr?.retryAfterMs !== undefined ? { retryAfterMs: mcpErr.retryAfterMs } : {}),
           };
@@ -1975,6 +2438,7 @@ export function getPublicToolCatalog(
   permissionLevel: ToolPermissionLevel;
   timeoutMs: number;
   readOnly: boolean;
+  requiresApproval: boolean;
   source: string;
 })[] {
   return Object.values(registry).map((tool) => ({
@@ -1988,8 +2452,21 @@ export function getPublicToolCatalog(
     permissionLevel: tool.permissionLevel,
     timeoutMs: tool.timeoutMs,
     readOnly: tool.readOnly === true,
+    requiresApproval: tool.requiresApproval === true || tool.defaultPolicy === "ask",
     source: tool.source ?? "native",
   }));
+}
+
+function isValidExposedToolId(tool: ToolDefinition<any, ToolResult>): boolean {
+  if (tool.source?.startsWith("mcp:")) {
+    return (
+      tool.id.length <= MCP_MAX_CANONICAL_ID_LEN &&
+      MCP_NAMESPACED_ID_RE.test(tool.id) &&
+      tool.mcpMetadata !== undefined &&
+      tool.id === `mcp.${tool.mcpMetadata.serverId}.${tool.mcpMetadata.rawName}`
+    );
+  }
+  return VALID_NATIVE_TOOL_NAME_RE.test(tool.id);
 }
 
 export function toOpenAiToolSpecs(
@@ -2000,14 +2477,16 @@ export function toOpenAiToolSpecs(
     type: "function";
     function: { name: string; description: string; parameters: Record<string, unknown> };
   }[] = [];
-  const seenNames = new Set<string>();
+  const seenNamesLower = new Set<string>();
   for (const tool of Object.values(registry)) {
     // لا تعرض أي أداة على أنها قابلة للتنفيذ إذا لم يكن لها Handler حقيقي أو كانت معطلة!
     if (!tool.execute || tool.implementationStatus === "not_implemented") continue;
-    if (!VALID_PROVIDER_TOOL_NAME_RE.test(tool.id) || seenNames.has(tool.id)) continue;
+    if (!isValidExposedToolId(tool)) continue;
+    const lower = tool.id.toLowerCase();
+    if (seenNamesLower.has(lower)) continue;
     const policy = policies[tool.id] ?? tool.defaultPolicy;
     if (policy === "off" || (policy !== "auto" && policy !== "ask")) continue;
-    seenNames.add(tool.id);
+    seenNamesLower.add(lower);
     specs.push({
       type: "function",
       function: {

@@ -445,6 +445,10 @@ describe("Client-Server SSE Integration (Batch 1 + Batch 2)", () => {
     useNabd.getState().setModel("local");
     useNabd.getState().setMode("agent");
     const firstPending = useNabd.getState().sendMessage("طلب يتوقف يدوياً");
+    // NABD-602: streamed text now passes through the sliding-window redactor,
+    // which can legitimately hold the tail back until either more text arrives
+    // or the quiet-timer fires. The delta here is shorter than the window, so
+    // the deadline must cover that timer rather than a single event-loop turn.
     await waitUntil(
       () =>
         Boolean(
@@ -453,6 +457,7 @@ describe("Client-Server SSE Integration (Batch 1 + Batch 2)", () => {
             ?.text.includes("دفعة أولى قبل الإيقاف"),
         ),
       "first partial delta delivered to client",
+      400,
     );
     assert.equal(useNabd.getState().busy, true);
     assert.equal(firstUpstreamCancelled, false);

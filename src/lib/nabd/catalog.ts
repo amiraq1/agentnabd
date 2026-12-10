@@ -38,6 +38,22 @@ export interface ToolInfo {
   policy: Policy;
   implementationStatus?: ToolImplementationStatus;
   availabilityNote?: string;
+  mandatoryApproval?: boolean;
+}
+
+export interface ServerToolCatalogEntry {
+  id: string;
+  name?: string;
+  desc?: string;
+  policy: Policy;
+  implementationStatus?: ToolImplementationStatus;
+  availabilityNote?: string;
+  executable?: boolean;
+  requiresApproval?: boolean;
+}
+
+export function isMandatoryApprovalTool(toolId: string): boolean {
+  return toolId === "terminal" || toolId === "mcp" || toolId.startsWith("mcp.");
 }
 
 export interface Project {
@@ -94,6 +110,12 @@ export interface ApprovalGatePreview {
   bodyPreview?: string;
   bodyTruncated?: boolean;
   allowlist?: string;
+  command?: string;
+  args?: string;
+  cwd?: string;
+  mcpServer?: string;
+  mcpTool?: string;
+  metadataHash?: string;
   [key: string]: unknown;
 }
 
@@ -290,7 +312,8 @@ export const DEFAULT_TOOLS: ToolInfo[] = [
     desc: "جلب روابط HTTPS العامة الآمنة (مع حماية SSRF) والبحث عند ضبط مزوّد بحث",
     policy: "ask",
     implementationStatus: "partially_implemented",
-    availabilityNote: "متاحة جزئياً: جلب روابط HTTPS العامة؛ البحث يتطلب TAVILY_API_KEY",
+    availabilityNote:
+      "متاحة جزئياً: جلب روابط HTTPS العامة (Firecrawl أو الجلب المباشر)، والبحث عبر Parallel MCP أو TAVILY_API_KEY",
   },
   {
     id: "github",
@@ -304,10 +327,11 @@ export const DEFAULT_TOOLS: ToolInfo[] = [
   {
     id: "terminal",
     name: "الطرفية المعزولة",
-    desc: "تنفيذ أوامر النظام — غير متاحة لعدم وجود حاوية عزل حقيقية",
+    desc: "تنفيذ أوامر القائمة البيضاء المحلية بدون Shell (معطّلة افتراضياً ومحظورة في Serverless)",
     policy: "off",
     implementationStatus: "not_implemented",
-    availabilityNote: "غير منفّذة حالياً: تتطلب بيئة عزل حقيقية على الخادم",
+    availabilityNote: "معطّلة افتراضياً على الخادم ومحظورة في Vercel/Serverless (تُفعّل عبر NABD_TERMINAL_ENABLED وNABD_TERMINAL_ALLOWLIST)",
+    mandatoryApproval: true,
   },
   {
     id: "browser",
@@ -320,10 +344,11 @@ export const DEFAULT_TOOLS: ToolInfo[] = [
   {
     id: "mcp",
     name: "خوادم MCP",
-    desc: "بروتوكول MCP — لا توجد خوادم متصلة حالياً",
+    desc: "أدوات MCP المعزولة (mcp.<server>.<tool>) وفق قائمة السماح NABD_MCP_SERVERS_ALLOWLIST",
     policy: "off",
     implementationStatus: "not_implemented",
-    availabilityNote: "غير منفّذة حالياً: لا توجد خوادم MCP مربوطة",
+    availabilityNote: "مقفلة افتراضياً (fail-closed) حتى ضبط NABD_MCP_SERVERS_ALLOWLIST",
+    mandatoryApproval: true,
   },
 ];
 
@@ -798,19 +823,91 @@ export function enabledTools(tools: ToolInfo[]): ToolInfo[] {
   return tools.filter((t) => t.policy !== "off" && t.implementationStatus !== "not_implemented");
 }
 
+function clampToolPolicy(
+  requested: Policy | undefined,
+  fallback: Policy,
+  implementationStatus: ToolImplementationStatus | undefined,
+  mandatoryApproval: boolean,
+): Policy {
+  if (implementationStatus === "not_implemented") return "off";
+  const valid: Policy =
+    requested === "auto" || requested === "ask" || requested === "off" ? requested : fallback;
+  if (mandatoryApproval && valid === "auto") return "ask";
+  return valid;
+}
+
 export function reconcileTools(persisted: ToolInfo[] | undefined): ToolInfo[] {
   const byId = new Map((persisted ?? []).map((t) => [t.id, t]));
   return DEFAULT_TOOLS.map((def) => {
     const saved = byId.get(def.id);
-    if (def.implementationStatus === "not_implemented") {
-      return { ...def, policy: "off" };
-    }
-    const policy: Policy =
-      saved?.policy === "auto" || saved?.policy === "ask" || saved?.policy === "off"
-        ? saved.policy
-        : def.policy;
-    return { ...def, policy };
+    const mandatoryApproval = Boolean(def.mandatoryApproval || isMandatoryApprovalTool(def.id));
+    const status = def.implementationStatus;
+    return {
+      ...def,
+      mandatoryApproval,
+      policy: clampToolPolicy(saved?.policy, def.policy, status, mandatoryApproval),
+    };
   });
+}
+
+export function syncToolsWithServerCatalog(
+  currentTools: ToolInfo[],
+  serverTools: readonly ServerToolCatalogEntry[],
+): ToolInfo[] {
+  const currentById = new Map(currentTools.map((t) => [t.id, t]));
+  const serverById = new Map(serverTools.map((t) => [t.id, t]));
+  const merged: ToolInfo[] = DEFAULT_TOOLS.map((def) => {
+    const cur = currentById.get(def.id);
+    const srv = serverById.get(def.id);
+    const nextStatus = srv?.implementationStatus ?? def.implementationStatus;
+    const mandatoryApproval = Boolean(def.mandatoryApproval || isMandatoryApprovalTool(def.id));
+    const defaultPolicy = clampToolPolicy(srv?.policy ?? def.policy, def.policy, nextStatus, mandatoryApproval);
+
+    let nextPolicy: Policy;
+    if (nextStatus === "not_implemented") {
+      nextPolicy = "off";
+    } else if (srv && srv.policy === "off") {
+      nextPolicy = "off";
+    } else if (cur && cur.implementationStatus !== "not_implemented") {
+      nextPolicy = clampToolPolicy(cur.policy, defaultPolicy, nextStatus, mandatoryApproval);
+    } else {
+      nextPolicy = defaultPolicy;
+    }
+
+    return {
+      ...def,
+      name: srv?.name || def.name,
+      desc: srv?.desc || def.desc,
+      implementationStatus: nextStatus,
+      availabilityNote: srv?.availabilityNote ?? def.availabilityNote,
+      mandatoryApproval,
+      policy: nextPolicy,
+    };
+  });
+
+  const knownIds = new Set(DEFAULT_TOOLS.map((d) => d.id));
+  for (const srv of serverTools) {
+    if (knownIds.has(srv.id)) continue;
+    const cur = currentById.get(srv.id);
+    const mandatoryApproval = Boolean(srv.requiresApproval || isMandatoryApprovalTool(srv.id));
+    const nextStatus = srv.implementationStatus ?? "implemented";
+    const fallback = clampToolPolicy(srv.policy, "ask", nextStatus, mandatoryApproval);
+    const nextPolicy =
+      cur && cur.implementationStatus !== "not_implemented"
+        ? clampToolPolicy(cur.policy, fallback, nextStatus, mandatoryApproval)
+        : fallback;
+    merged.push({
+      id: srv.id,
+      name: srv.name || srv.id,
+      desc: srv.desc || srv.id,
+      implementationStatus: nextStatus,
+      availabilityNote: srv.availabilityNote,
+      mandatoryApproval,
+      policy: nextPolicy,
+    });
+  }
+
+  return merged;
 }
 
 export async function readFileSafely(file: File): Promise<string> {

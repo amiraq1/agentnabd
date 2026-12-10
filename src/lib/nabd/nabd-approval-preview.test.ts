@@ -5,10 +5,13 @@ import test, { afterEach, beforeEach, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   buildApprovalPreviewViewModel,
+  clipWithMarker,
+  renderArgvForDisplay,
   sanitizeApprovalGateForStore,
   sanitizeApprovalGatePreview,
   scrubClientSecrets,
 } from "./approval-preview.ts";
+import { buildTerminalApprovalDisplay } from "./agent/terminal.server.ts";
 import type { ApprovalGate, ApprovalGatePreview } from "./catalog.ts";
 import { formatSseEvent, type SseEvent } from "./sse-types.ts";
 import { activeConversation, useNabd } from "./store.ts";
@@ -363,6 +366,46 @@ test("buildApprovalPreviewViewModel maps actual preview fields cleanly without i
   assert.equal(prVm.snippet, "Body snippet line 1");
   assert.equal(prVm.snippetTruncated, false);
   assert.equal(prVm.fields.find((f) => f.key === "allowlist"), undefined);
+
+  // 4. terminal_exec structured fields
+  const termVm = buildApprovalPreviewViewModel({
+    action: "terminal_exec",
+    command: "git",
+    args: '"status" "--short"',
+    cwd: "src",
+    allowlist: "configured (matched)",
+  });
+  assert.ok(termVm);
+  assert.equal(termVm.actionLabel, "تنفيذ أمر طرفية معزول");
+  assert.deepEqual(
+    termVm.fields.map((f) => [f.key, f.value, f.dir]),
+    [
+      ["command", "git", "ltr"],
+      ["args", '"status" "--short"', "ltr"],
+      ["cwd", "src", "ltr"],
+      ["allowlist", "مفعّلة ومطابقة (configured)", "auto"],
+    ],
+  );
+
+  // 5. mcp_call structured fields
+  const mcpVm = buildApprovalPreviewViewModel({
+    action: "mcp_call",
+    mcpServer: "docs",
+    mcpTool: "lookup_doc",
+    metadataHash: "0123456789abcdef0123456789abcdef",
+    allowlist: "configured (matched)",
+  });
+  assert.ok(mcpVm);
+  assert.equal(mcpVm.actionLabel, "استدعاء أداة MCP معزولة");
+  assert.deepEqual(
+    mcpVm.fields.map((f) => [f.key, f.value, f.dir]),
+    [
+      ["mcpServer", "docs", "ltr"],
+      ["mcpTool", "lookup_doc", "ltr"],
+      ["metadataHash", "0123456789abcdef…", "ltr"],
+      ["allowlist", "مفعّلة ومطابقة (configured)", "auto"],
+    ],
+  );
 });
 
 test("approval preview bounds and UI component accessibility/XSS hygiene invariants hold", () => {
@@ -392,4 +435,120 @@ test("approval preview bounds and UI component accessibility/XSS hygiene invaria
     workspaceSrc,
     /plan\.pendingApproval\.preview\s*\?\s*\(\s*<ApprovalPreview/,
   );
+});
+
+describe("NABD-301/303/401 — approval preview integrity", () => {
+  const env: NodeJS.ProcessEnv = { PATH: process.env.PATH };
+
+  it("G2: neutralizes bidi/control characters in the terminal approval preview", () => {
+    const display = buildTerminalApprovalDisplay(
+      {
+        command: "echo",
+        // U+202E reverses rendering; U+0007 is a control char; U+2066 isolates.
+        args: ["safe\u202Etxt.exe", "bell\x07", "\u2066iso\u2069"],
+      },
+      env,
+      "تشغيل أمر في الطرفية",
+    );
+
+    const serialized = JSON.stringify(display);
+    for (const dangerous of ["\u202E", "\x07", "\u2066", "\u2069"]) {
+      assert.equal(
+        serialized.includes(dangerous),
+        false,
+        `Preview leaked a bidi/control char: U+${dangerous.codePointAt(0)!.toString(16)}`,
+      );
+    }
+    // The text is still present, just neutralized — not silently dropped.
+    assert.match(String(display.preview.args), /safe/);
+  });
+
+  it("G4: shows an explicit omission marker when the preview is clipped", () => {
+    const longArg = "x".repeat(1200);
+    const display = buildTerminalApprovalDisplay({ command: "echo", args: [longArg] }, env, "test");
+
+    assert.match(String(display.preview.args), /… \(\+\d+ chars omitted\)/);
+    assert.match(String(display.preview.args), /chars omitted/);
+    // The marker must state the true number of omitted characters.
+    const omitted = Number(/(\d+) chars omitted/.exec(String(display.preview.args))?.[1]);
+    assert.ok(omitted > 0);
+
+    // Under the limit there is no marker at all.
+    const short = buildTerminalApprovalDisplay({ command: "echo", args: ["ok"] }, env, "test");
+    assert.equal(String(short.preview.args).includes("chars omitted"), false);
+  });
+
+  it("G4: clipWithMarker keeps short text verbatim and reports exact omission", () => {
+    assert.equal(clipWithMarker("short", 10), "short");
+    const clipped = clipWithMarker("abcdefghij", 4);
+    assert.equal(clipped, "abcd … (+6 chars omitted)");
+  });
+
+  it("NABD-301: argv display distinguishes ['a','b'] from ['a b']", () => {
+    const twoArgs = renderArgvForDisplay(["a", "b"]);
+    const oneArg = renderArgvForDisplay(["a b"]);
+    assert.notEqual(twoArgs, oneArg);
+    assert.equal(twoArgs, '"a" "b"');
+    assert.equal(oneArg, '"a b"');
+  });
+
+  it("NABD-303: a whitespace-bearing argument is now resolved and checked", async () => {
+    const { mkdtempSync, writeFileSync, mkdirSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const { createToolRegistry } = await import("./agent/tools.server.ts");
+
+    const workspace = mkdtempSync(join(tmpdir(), "nabd-ws-"));
+    try {
+      // A *real* file whose name contains a space. Before NABD-303 the validator
+      // did `\s`-test and skipped it, so the path was never resolved at all.
+      writeFileSync(join(workspace, "config backup.json"), "{}");
+      mkdirSync(join(workspace, "sub"), { recursive: true });
+      writeFileSync(join(workspace, "sub", "a b.txt"), "x");
+
+      const env303: NodeJS.ProcessEnv = {
+        PATH: process.env.PATH,
+        NABD_TERMINAL_ENABLED: "true",
+        NABD_TERMINAL_ALLOWLIST: "git",
+      };
+      const reg = createToolRegistry({ env: env303 });
+
+      // The whitespace-named file lives *inside* the workspace ⇒ allowed.
+      const inside = await reg.terminal!.execute!(
+        { command: "git", args: ["hash-object", "config backup.json"] },
+        {
+          requestId: "req-ws-inside",
+          subjectId: "user-ws",
+          signal: new AbortController().signal,
+          attachments: [],
+          env: env303,
+          fetchImpl: fetch,
+          workspaceRoot: workspace,
+        },
+      );
+      assert.equal(
+        inside.ok,
+        true,
+        `Whitespace-named in-workspace file must be allowed, got ${inside.errorCode}`,
+      );
+
+      // The same trick with an escaping path must be *rejected* now that it is
+      // actually resolved — the pre-fix code skipped it and let it through.
+      const escaping = await reg.terminal!.execute!(
+        { command: "git", args: ["hash-object", "link out/secret.txt"] },
+        {
+          requestId: "req-ws-escape",
+          subjectId: "user-ws",
+          signal: new AbortController().signal,
+          attachments: [],
+          env: env303,
+          fetchImpl: fetch,
+          workspaceRoot: workspace,
+        },
+      );
+      assert.equal(escaping.ok, false);
+    } finally {
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  });
 });

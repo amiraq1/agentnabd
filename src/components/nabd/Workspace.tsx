@@ -42,6 +42,7 @@ import {
   formatBytes,
   formatStamp,
   getModelEffectiveCapability,
+  isMandatoryApprovalTool,
   modelById,
   nowTime,
   readFileSafely,
@@ -1817,6 +1818,13 @@ function ToolsDialog() {
       <div className="tool-list">
         {tools.map((tool) => {
           const unavailable = tool.implementationStatus === "not_implemented";
+          const mandatoryAsk = Boolean(tool.mandatoryApproval || isMandatoryApprovalTool(tool.id));
+          const currentPolicy = draft[tool.id] ?? tool.policy;
+          const selectValue = unavailable
+            ? "off"
+            : mandatoryAsk && currentPolicy === "auto"
+              ? "ask"
+              : currentPolicy;
           const statusLabel =
             tool.implementationStatus === "implemented"
               ? "مكتملة"
@@ -1835,10 +1843,10 @@ function ToolsDialog() {
                 className="policy"
                 aria-label={`سياسة ${tool.name}`}
                 disabled={unavailable}
-                value={unavailable ? "off" : (draft[tool.id] ?? tool.policy)}
+                value={selectValue}
                 onChange={(e) => setDraft((prev) => ({ ...prev, [tool.id]: e.target.value as Policy }))}
               >
-                {!unavailable ? <option value="auto">تلقائي</option> : null}
+                {!unavailable && !mandatoryAsk ? <option value="auto">تلقائي</option> : null}
                 {!unavailable ? <option value="ask">يتطلب موافقة</option> : null}
                 <option value="off">معطّل</option>
               </select>
@@ -1872,7 +1880,7 @@ function SettingsDialog() {
       <div className="modal-head">
         <div>
           <h2>الإعدادات والربط</h2>
-          <p>المظهر، حرارة النموذج، نقطة خادم Go، ومفتاح Firecrawl ورابط Parallel MCP.</p>
+          <p>المظهر، حرارة النموذج، نقطة الخادم، ورابط Parallel MCP.</p>
         </div>
         <button className="icon-btn" type="button" aria-label="إغلاق" onClick={close}>
           <X />

@@ -1,6 +1,7 @@
 import { z } from "zod";
 import {
   extractDatabaseUrlSecrets,
+  extractMultiUserAccessTokens,
   isSensitiveSecretEnvKey,
 } from "./agent/secret-gate.server.ts";
 import { validateSafeHttpsUrlSyntax } from "./agent/ssrf.server.ts";
@@ -79,8 +80,8 @@ export const ChatPayloadSchema = z
     model: z.string().trim().max(64).optional(),
     mode: z.enum(["chat", "agent"]).optional(),
     web: z.boolean().optional(),
-    tools: z.array(z.string().trim().max(32)).max(16).optional(),
-    toolPolicies: z.record(z.string().trim().max(32), ToolPolicySchema).optional(),
+    tools: z.array(z.string().trim().max(64)).max(32).optional(),
+    toolPolicies: z.record(z.string().trim().max(64), ToolPolicySchema).optional(),
     systemPrompt: z.string().max(MAX_SYSTEM_PROMPT_CHARS).optional(),
     temperature: z.number().finite().min(0).max(2).optional(),
     firecrawlApiKey: z.never().optional(),
@@ -165,40 +166,86 @@ function parseAllowedOriginsEnv(raw: string | undefined): string[] {
   return out;
 }
 
+function isProductionRuntime(env: NodeJS.ProcessEnv): boolean {
+  return (
+    env.NODE_ENV === "production" ||
+    env.VERCEL === "1" ||
+    env.VERCEL_ENV === "production"
+  );
+}
+
+function platformOrigins(env: NodeJS.ProcessEnv): string[] {
+  const hosts = [
+    env.VERCEL_PROJECT_PRODUCTION_URL,
+    env.VERCEL_BRANCH_URL,
+    env.VERCEL_URL,
+  ];
+  const out: string[] = [];
+  for (const raw of hosts) {
+    const host = raw?.trim();
+    if (!host || !VALID_HOST_RE.test(host)) continue;
+    out.push(`https://${host}`);
+  }
+  return out;
+}
+
+/**
+ * Accepted `Origin` values for state-changing requests.
+ *
+ * F-07 Host-header trust hardening:
+ * - `NABD_ALLOWED_ORIGINS` and platform-provided Vercel URLs are always trusted.
+ * - In production (`NODE_ENV=production` or `VERCEL=1`), attacker-controllable
+ *   `Host` / `X-Forwarded-Host` headers are NOT trusted unless
+ *   `NABD_TRUST_HOST_ORIGIN=true` is set explicitly.
+ * - When `NABD_ALLOWED_ORIGINS` is explicitly set in production, `reqUrl.origin`
+ *   is also excluded (unless `NABD_TRUST_HOST_ORIGIN=true`) so a proxy-populated
+ *   Host cannot widen the allowlist.
+ */
 export function collectAllowedOrigins(
   request: Request,
   env: NodeJS.ProcessEnv = process.env,
 ): Set<string> {
   const allowed = new Set<string>();
   const reqUrl = new URL(request.url);
-  allowed.add(reqUrl.origin);
+  const explicitOrigins = parseAllowedOriginsEnv(env.NABD_ALLOWED_ORIGINS);
+  const prod = isProductionRuntime(env);
+  const trustHostHeaders = !prod || env.NABD_TRUST_HOST_ORIGIN === "true";
 
-  for (const explicit of parseAllowedOriginsEnv(env.NABD_ALLOWED_ORIGINS)) {
+  for (const explicit of explicitOrigins) {
     allowed.add(explicit);
   }
-
-  const hostHeader = request.headers.get("host")?.trim();
-  if (hostHeader && VALID_HOST_RE.test(hostHeader)) {
-    try {
-      allowed.add(new URL(`${reqUrl.protocol}//${hostHeader}`).origin);
-    } catch {
-      // Ignore malformed host header.
-    }
+  for (const platform of platformOrigins(env)) {
+    allowed.add(platform);
   }
 
-  // NABD-005: لا تثق بترويسات X-Forwarded-* إلا عند وجود Reverse Proxy موثوق ومحدد.
-  if (isTrustedReverseProxy(env)) {
-    const protoHeader = request.headers.get("x-forwarded-proto")?.split(",")[0]?.trim();
-    const proto =
-      protoHeader === "http" || protoHeader === "https"
-        ? `${protoHeader}:`
-        : reqUrl.protocol;
-    const xfHost = request.headers.get("x-forwarded-host")?.split(",")[0]?.trim();
-    if (xfHost && VALID_HOST_RE.test(xfHost)) {
+  if (trustHostHeaders || explicitOrigins.length === 0) {
+    allowed.add(reqUrl.origin);
+  }
+
+  if (trustHostHeaders) {
+    const hostHeader = request.headers.get("host")?.trim();
+    if (hostHeader && VALID_HOST_RE.test(hostHeader)) {
       try {
-        allowed.add(new URL(`${proto}//${xfHost}`).origin);
+        allowed.add(new URL(`${reqUrl.protocol}//${hostHeader}`).origin);
       } catch {
-        // Ignore malformed forwarded host.
+        // Ignore malformed host header.
+      }
+    }
+
+    // NABD-005: لا تثق بترويسات X-Forwarded-* إلا عند وجود Reverse Proxy موثوق ومحدد.
+    if (isTrustedReverseProxy(env)) {
+      const protoHeader = request.headers.get("x-forwarded-proto")?.split(",")[0]?.trim();
+      const proto =
+        protoHeader === "http" || protoHeader === "https"
+          ? `${protoHeader}:`
+          : reqUrl.protocol;
+      const xfHost = request.headers.get("x-forwarded-host")?.split(",")[0]?.trim();
+      if (xfHost && VALID_HOST_RE.test(xfHost)) {
+        try {
+          allowed.add(new URL(`${proto}//${xfHost}`).origin);
+        } catch {
+          // Ignore malformed forwarded host.
+        }
       }
     }
   }
@@ -266,6 +313,8 @@ export type RateLimitOperation =
   | "chat"
   | "agent_approve"
   | "github_write"
+  | "mcp_call"
+  | "terminal_exec"
   | "approve"
   | "login";
 
@@ -446,9 +495,19 @@ export function collectKnownSecrets(
   const addEnvEntry = (key: string, val: string | undefined) => {
     if (!isSensitiveSecretEnvKey(key)) return;
     addSecret(val);
-    if (val && key.toUpperCase() === "DATABASE_URL") {
+    if (!val) return;
+    const upper = key.toUpperCase();
+    if (
+      upper === "DATABASE_URL" ||
+      upper === "POSTGRES_URL" ||
+      upper === "NEON_DATABASE_URL"
+    ) {
       for (const piece of extractDatabaseUrlSecrets(val)) {
         addSecret(piece);
+      }
+    } else if (upper === "NABD_ACCESS_TOKENS") {
+      for (const tok of extractMultiUserAccessTokens(val)) {
+        addSecret(tok);
       }
     }
   };

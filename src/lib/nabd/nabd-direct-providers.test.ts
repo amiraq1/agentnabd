@@ -14,7 +14,9 @@ import {
   STORAGE_NAME,
   getModelEffectiveCapability,
   modelById,
+  reconcileTools,
   resolveAgentComposerCompatibility,
+  syncToolsWithServerCatalog,
   type ProviderCapabilitySnapshot,
 } from "./catalog.ts";
 import { handleChatPost } from "./chat-handler.server.ts";
@@ -649,12 +651,16 @@ describe("Server direct provider routing & fail-closed Agent Mode guardrails", (
 
 describe("Store mode persistence & Workspace composer controls", () => {
   const prevState = useNabd.getState();
+  const realFetch = globalThis.fetch;
 
   afterEach(() => {
+    globalThis.fetch = realFetch;
     useNabd.setState({
       mode: prevState.mode,
       nav: prevState.nav,
       selectedModel: prevState.selectedModel,
+      tools: prevState.tools,
+      authStatus: prevState.authStatus,
     });
   });
 
@@ -717,5 +723,73 @@ describe("Store mode persistence & Workspace composer controls", () => {
     assert.match(src, /className=\{`composer-compat-banner is-\$\{compat\.status\}`\}/);
     assert.match(src, /getModelEffectiveCapability\(item, providers\)/);
     assert.match(src, /role="tab"/);
+  });
+
+  it("syncs tool catalog from /api/nabd/tools only when authenticated and never lowers mandatory ask or unimplemented off", async () => {
+    // 1. Catalog clamping invariants
+    const synced = syncToolsWithServerCatalog(useNabd.getState().tools, [
+      { id: "terminal", policy: "ask", implementationStatus: "implemented", requiresApproval: true },
+      { id: "mcp", policy: "ask", implementationStatus: "partially_implemented", requiresApproval: true },
+      { id: "browser", policy: "auto", implementationStatus: "not_implemented", requiresApproval: false },
+    ]);
+    assert.equal(synced.find((t) => t.id === "terminal")?.implementationStatus, "implemented");
+    assert.equal(synced.find((t) => t.id === "terminal")?.policy, "ask");
+    assert.equal(synced.find((t) => t.id === "mcp")?.policy, "ask");
+    assert.equal(synced.find((t) => t.id === "browser")?.policy, "off");
+
+    // 2. Client saveTools & reconcileTools refuse to lower mandatory ask or enable not_implemented
+    useNabd.setState({ tools: synced });
+    useNabd.getState().saveTools({ terminal: "auto", mcp: "auto", browser: "auto", web: "auto" });
+    assert.equal(useNabd.getState().tools.find((t) => t.id === "terminal")?.policy, "ask");
+    assert.equal(useNabd.getState().tools.find((t) => t.id === "mcp")?.policy, "ask");
+    assert.equal(useNabd.getState().tools.find((t) => t.id === "browser")?.policy, "off");
+    assert.equal(useNabd.getState().tools.find((t) => t.id === "web")?.policy, "auto");
+
+    const reconciled = reconcileTools([
+      { id: "terminal", name: "t", desc: "d", policy: "auto", implementationStatus: "not_implemented" },
+    ]);
+    assert.equal(reconciled.find((t) => t.id === "terminal")?.policy, "off");
+
+    // 3. refreshAuthStatus does NOT fetch /api/nabd/tools when unauthenticated
+    const fetchedUrls: string[] = [];
+    let authed = false;
+    globalThis.fetch = (async (input) => {
+      const url = String(input);
+      fetchedUrls.push(url);
+      if (url === "/api/nabd/session") {
+        return new Response(
+          JSON.stringify({
+            authenticated: authed,
+            authRequired: true,
+            authConfigured: true,
+            mode: "token",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url === "/api/nabd/tools") {
+        return new Response(
+          JSON.stringify({
+            tools: [
+              { id: "terminal", policy: "ask", implementationStatus: "implemented", requiresApproval: true },
+              { id: "browser", policy: "off", implementationStatus: "not_implemented", requiresApproval: false },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    }) as typeof fetch;
+
+    await useNabd.getState().refreshAuthStatus();
+    assert.deepEqual(fetchedUrls, ["/api/nabd/session"]);
+
+    // 4. Once authenticated, refreshAuthStatus fetches /api/nabd/tools and syncs enabled server tools
+    fetchedUrls.length = 0;
+    authed = true;
+    await useNabd.getState().refreshAuthStatus();
+    assert.deepEqual(fetchedUrls, ["/api/nabd/session", "/api/nabd/tools"]);
+    assert.equal(useNabd.getState().tools.find((t) => t.id === "terminal")?.implementationStatus, "implemented");
+    assert.equal(useNabd.getState().tools.find((t) => t.id === "terminal")?.policy, "ask");
   });
 });

@@ -30,6 +30,22 @@ import { readStructuredStream } from "./stream.ts";
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = resolve(TEST_DIR, "../../..");
 const MIGRATION_PATH = resolve(ROOT_DIR, "migrations/0002_approvals.sql");
+// NABD-204/G6: production applies migrations in order, so an approvals table
+// also has `request_id` (introduced by 0004). Fixtures that only replay 0002
+// would let the store's INSERT name a column that does not exist, which is a
+// fixture gap rather than a behaviour under test.
+const MIGRATION_0004_PATH = resolve(ROOT_DIR, "migrations/0004_approvals_request_id.sql");
+
+/**
+ * Replays the approvals migration chain onto a PGlite instance, in the same
+ * order `scripts/migrate.mjs` applies it in production.
+ */
+async function execApprovalsMigrations(pg: PGlite): Promise<void> {
+  await pg.exec(readFileSync(MIGRATION_PATH, "utf8"));
+  if (existsSync(MIGRATION_0004_PATH)) {
+    await pg.exec(readFileSync(MIGRATION_0004_PATH, "utf8"));
+  }
+}
 const ORIGIN = "https://nabd.example";
 
 function makeLocalAgentLlmFetch(options: {
@@ -366,7 +382,7 @@ describe("PR #2 — Server-Side Atomic Approvals", () => {
         ? readFileSync(MIGRATION_PATH, "utf8")
         : "";
       assert.ok(migrationSql.length > 0, "Migration file must exist");
-      await pg.exec(migrationSql);
+      await execApprovalsMigrations(pg);
 
       const sql = Object.assign(
         async () => [],
@@ -463,7 +479,7 @@ describe("PR #2 — Server-Side Atomic Approvals", () => {
         ? readFileSync(MIGRATION_PATH, "utf8")
         : "";
       assert.ok(migrationSql.length > 0, "Migration file must exist");
-      await pg.exec(migrationSql);
+      await execApprovalsMigrations(pg);
       const sql = Object.assign(
         async () => [],
         {

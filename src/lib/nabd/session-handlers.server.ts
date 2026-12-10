@@ -1,11 +1,19 @@
 import { z } from "zod";
 import {
+  NABD_SESSION_COOKIE,
+  authorizeApiRequest,
   buildClearSessionCookieHeader,
   buildSessionCookieHeader,
-  constantTimeTokenMatch,
   createSignedSessionToken,
   getSessionStatus,
+  matchAccessToken,
+  parseAccessTokenConfig,
+  readCookieValue,
+  revokeSession,
+  verifySignedSessionToken,
+  type SessionRevocationStore,
 } from "./auth.server.ts";
+import { createToolRegistry, getPublicToolCatalog } from "./agent/tools.server.ts";
 import {
   extractClientIp,
   isJsonContentType,
@@ -39,6 +47,39 @@ export async function handleSessionGet(
   });
 }
 
+export async function handleToolsGet(
+  request: Request,
+  options?: {
+    env?: NodeJS.ProcessEnv;
+    revocationStore?: SessionRevocationStore;
+  },
+): Promise<Response> {
+  const env = options?.env ?? process.env;
+  const auth = await authorizeApiRequest(request, {
+    env,
+    revocationStore: options?.revocationStore,
+  });
+  if (!auth.ok) {
+    return new Response(
+      JSON.stringify({ ok: false, code: auth.code, error: auth.message }),
+      {
+        status: auth.status,
+        headers:
+          auth.status === 401
+            ? { ...JSON_HEADERS, "www-authenticate": "Bearer" }
+            : JSON_HEADERS,
+      },
+    );
+  }
+  return new Response(
+    JSON.stringify({ tools: getPublicToolCatalog(createToolRegistry({ env })) }),
+    {
+      status: 200,
+      headers: JSON_HEADERS,
+    },
+  );
+}
+
 export async function handleSessionPost(
   request: Request,
   options?: {
@@ -62,12 +103,14 @@ export async function handleSessionPost(
     });
   }
 
-  const configuredToken = env.NABD_ACCESS_TOKEN?.trim();
-  if (!configuredToken) {
+  const tokenConfig = parseAccessTokenConfig(env);
+  if (!tokenConfig.ok) {
     return new Response(
       JSON.stringify({
         ok: false,
-        error: "رمز الوصول (NABD_ACCESS_TOKEN) غير مهيأ على الخادم.",
+        error: env.NABD_ACCESS_TOKENS?.trim()
+          ? "إعداد رموز الوصول متعدد المستخدمين (NABD_ACCESS_TOKENS) غير صالح على الخادم."
+          : "رمز الوصول (NABD_ACCESS_TOKEN) غير مهيأ على الخادم.",
       }),
       { status: 503, headers: JSON_HEADERS },
     );
@@ -115,15 +158,16 @@ export async function handleSessionPost(
     });
   }
 
-  if (!constantTimeTokenMatch(configuredToken, validated.data.token)) {
+  const entry = matchAccessToken(tokenConfig, validated.data.token);
+  if (!entry) {
     return new Response(JSON.stringify({ ok: false, error: "رمز الوصول غير صحيح." }), {
       status: 401,
       headers: JSON_HEADERS,
     });
   }
 
-  const signedToken = createSignedSessionToken(configuredToken, {
-    subjectId: "nabd-user",
+  const signedToken = createSignedSessionToken(tokenConfig.signingMaterial, {
+    subjectId: entry.name,
     sessionSecret: env.NABD_SESSION_SECRET,
   });
   const setCookie = buildSessionCookieHeader(signedToken, request, { env });
@@ -147,6 +191,7 @@ export async function handleSessionPost(
 export async function handleSessionDelete(
   request: Request,
   env: NodeJS.ProcessEnv = process.env,
+  options?: { revocationStore?: SessionRevocationStore },
 ): Promise<Response> {
   if (!isSameOriginRequest(request, env)) {
     return new Response(JSON.stringify({ ok: false, error: "غير مسموح بالطلبات عبر النطاقات." }), {
@@ -155,11 +200,50 @@ export async function handleSessionDelete(
     });
   }
 
-  return new Response(JSON.stringify({ ok: true, authenticated: false }), {
-    status: 200,
-    headers: {
-      ...JSON_HEADERS,
-      "set-cookie": buildClearSessionCookieHeader(request, env),
+  // NABD-503: a failed server-side revocation must NOT be reported as a clean
+  // logout. The cookie is still cleared locally, but if the sid was not recorded
+  // the cookie remains replayable until its TTL expires, so the caller needs to
+  // know. `ok: false` + `revocation: "failed"` keeps the response shape stable
+  // while making the partial failure visible and actionable.
+  let revocation: "none" | "revoked" | "failed" = "none";
+  let revocationError: string | undefined;
+
+  const tokenConfig = parseAccessTokenConfig(env);
+  if (tokenConfig.ok) {
+    const cookieVal = readCookieValue(request.headers.get("cookie"), NABD_SESSION_COOKIE);
+    if (cookieVal) {
+      const payload = verifySignedSessionToken(cookieVal, tokenConfig.signingMaterial, {
+        sessionSecret: env.NABD_SESSION_SECRET,
+      });
+      if (payload?.sid) {
+        try {
+          await revokeSession(payload.sid, payload.exp * 1000, {
+            revocationStore: options?.revocationStore,
+            env,
+          });
+          revocation = "revoked";
+        } catch (err) {
+          console.error("[session] failed to revoke session:", err);
+          revocation = "failed";
+          revocationError = "session_revocation_failed";
+        }
+      }
+    }
+  }
+
+  return new Response(
+    JSON.stringify({
+      ok: revocation !== "failed",
+      authenticated: false,
+      revocation,
+      ...(revocationError ? { error: revocationError } : {}),
+    }),
+    {
+      status: 200,
+      headers: {
+        ...JSON_HEADERS,
+        "set-cookie": buildClearSessionCookieHeader(request, env),
+      },
     },
-  });
+  );
 }

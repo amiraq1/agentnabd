@@ -229,6 +229,68 @@ describe("Server-side DB approvals across independent instances", () => {
     assert.equal(replay.ok, false);
     if (!replay.ok) assert.equal(replay.status, 409);
   });
+
+  it("G6 (NABD-204): invalidateRun only touches the target user's rows for that run", async () => {
+    const store = createApprovalStore();
+
+    // Same requestId for two different users, plus a different requestId for
+    // the same user. Only the (run, user) pair must be invalidated.
+    const targetRun = `req-${Date.now()}-target`;
+    const otherRun = `req-${Date.now()}-other`;
+
+    const mineTarget = await createRecord(store, {
+      subjectId: "user:1",
+      requestId: targetRun,
+      validatedArgs: { action: "read", scope: "attachments", target: "notes.txt" },
+    });
+    const otherUserSameRun = await createRecord(store, {
+      subjectId: "user:2",
+      requestId: targetRun,
+      validatedArgs: { action: "read", scope: "attachments", target: "notes.txt" },
+    });
+    const mineOtherRun = await createRecord(store, {
+      subjectId: "user:1",
+      requestId: otherRun,
+      validatedArgs: { action: "read", scope: "attachments", target: "notes.txt" },
+    });
+
+    const invalidated = await store.invalidateRun(targetRun, "user:1");
+    assert.equal(invalidated, 1, "exactly one row (user:1 + targetRun) must be consumed");
+
+    // The target row is now consumed and can no longer be approved.
+    const mineAfter = await store.get(mineTarget.approvalId);
+    assert.ok(mineAfter);
+    assert.notEqual(mineAfter.status, "pending");
+    const approveAfter = await store.verifyAndResolve({
+      approvalId: mineTarget.approvalId,
+      requestId: mineTarget.requestId,
+      toolCallId: mineTarget.toolCallId,
+      subjectId: "user:1",
+      decision: "approve",
+    });
+    assert.equal(approveAfter.ok, false, "an invalidated run must not be approvable");
+
+    // Cross-user isolation: user:2 shares the requestId and must be untouched.
+    const otherUserAfter = await store.get(otherUserSameRun.approvalId);
+    assert.ok(otherUserAfter);
+    assert.equal(
+      otherUserAfter.status,
+      "pending",
+      "invalidateRun must never consume another user's approval for the same requestId",
+    );
+
+    // Same-user isolation: a different run for user:1 must also be untouched.
+    const otherRunAfter = await store.get(mineOtherRun.approvalId);
+    assert.ok(otherRunAfter);
+    assert.equal(
+      otherRunAfter.status,
+      "pending",
+      "invalidateRun must never consume approvals belonging to a different requestId",
+    );
+
+    // Second call is a no-op rather than double-counting.
+    assert.equal(await store.invalidateRun(targetRun, "user:1"), 0);
+  });
 });
 
 describe("HTTP end-to-end approval flow across two instances without client tokens", () => {

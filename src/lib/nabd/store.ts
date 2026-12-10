@@ -10,6 +10,7 @@ import {
   SEED_PROJECTS,
   STORAGE_NAME,
   enabledTools,
+  isMandatoryApprovalTool,
   isModelKnown,
   modelById,
   normalizeEndpoint,
@@ -17,6 +18,7 @@ import {
   nowTime,
   reconcileConversations,
   reconcileTools,
+  syncToolsWithServerCatalog,
   type ApprovalGate,
   type ChatMessage,
   type Conversation,
@@ -27,6 +29,7 @@ import {
   type Policy,
   type Project,
   type ProviderCapabilitySnapshot,
+  type ServerToolCatalogEntry,
   type Settings,
   type ThemeMode,
   type ToolInfo,
@@ -868,6 +871,21 @@ export const useNabd = create<NabdState>()(
                   checked: false,
                 },
           }));
+          if (data.authenticated) {
+            try {
+              const toolsRes = await fetch("/api/nabd/tools", { credentials: "same-origin" });
+              if (toolsRes.ok) {
+                const toolsData = (await toolsRes.json()) as { tools?: ServerToolCatalogEntry[] };
+                if (Array.isArray(toolsData.tools)) {
+                  set((state) => ({
+                    tools: syncToolsWithServerCatalog(state.tools, toolsData.tools!),
+                  }));
+                }
+              }
+            } catch {
+              // ignore tool catalog sync failures after auth refresh
+            }
+          }
         } catch {
           set((state) => ({ authStatus: { ...state.authStatus, checked: true } }));
         }
@@ -1035,11 +1053,16 @@ export const useNabd = create<NabdState>()(
       },
       saveTools: (policies) => {
         set((state) => ({
-          tools: state.tools.map((tool) =>
-            tool.implementationStatus === "not_implemented"
-              ? { ...tool, policy: "off" }
-              : { ...tool, policy: policies[tool.id] ?? tool.policy },
-          ),
+          tools: state.tools.map((tool) => {
+            if (tool.implementationStatus === "not_implemented") {
+              return { ...tool, policy: "off" };
+            }
+            const requested = policies[tool.id] ?? tool.policy;
+            const mandatoryAsk = Boolean(tool.mandatoryApproval || isMandatoryApprovalTool(tool.id));
+            const policy: Policy =
+              mandatoryAsk && requested === "auto" ? "ask" : requested;
+            return { ...tool, policy };
+          }),
           dialog: null,
         }));
         get().notify(`حُفظت الصلاحيات (${enabledTools(get().tools).length} مفعّلة)`);

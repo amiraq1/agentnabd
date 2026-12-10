@@ -1,22 +1,25 @@
 import { pendingMigrations } from "../../scripts/migration-plan.mjs";
+import { resolveDbConfig } from "./nabd/db-config.server.ts";
 
 /** Which database backend is active. */
 export type DbSource = "neon" | "pglite";
 
-// An empty/whitespace DATABASE_URL (an easy misconfig in deploy UIs) must mean
-// "unset" — otherwise production would silently run on the PGLite fallback.
-const rawDatabaseUrl =
-  typeof process !== "undefined" ? process.env.DATABASE_URL : undefined;
-const databaseUrl =
-  rawDatabaseUrl && rawDatabaseUrl.trim() ? rawDatabaseUrl : undefined;
+// Authoritative resolver shared with the security layer (P3-02).
+// An empty/whitespace URL means "unset"; conflicting or malformed URLs are
+// retained as errors and every query fails closed instead of silently picking one.
+const dbConfig = resolveDbConfig(
+  typeof process !== "undefined" ? process.env : {},
+);
+const databaseUrl = dbConfig.databaseUrl;
 
 /**
- * Active backend: real **Neon** when `DATABASE_URL` is set (deployed / configured
- * sandbox), otherwise a local embedded **PGLite** (Postgres compiled to WASM) so
- * the app has a working database even with nothing configured — the live preview
- * included. Swap in Neon later by just setting `DATABASE_URL`; no code changes.
+ * Active backend: real **Neon/Postgres** when a DB URL is set (deployed /
+ * configured sandbox), otherwise a local embedded **PGLite** (Postgres compiled
+ * to WASM) so the app has a working database even with nothing configured — the
+ * live preview included. Swap in Neon later by just setting `DATABASE_URL`; no
+ * code changes.
  */
-export const dbSource: DbSource = databaseUrl ? "neon" : "pglite";
+export const dbSource: DbSource = dbConfig.backend === "postgres" ? "neon" : "pglite";
 
 /**
  * Minimal shared SQL surface, satisfied by both Neon and PGLite. Both the
@@ -93,7 +96,12 @@ function createNeonSql(): Promise<Sql> {
     types.setTypeParser(OID_INT8, Number);
     types.setTypeParser(OID_DATE, identity);
     types.setTypeParser(OID_INTERVAL, identity);
-    const pool = new Pool({ connectionString: databaseUrl });
+    const pool = new Pool({
+      connectionString: databaseUrl,
+      connectionTimeoutMillis: 5_000,
+      idleTimeoutMillis: 30_000,
+      max: 10,
+    });
     return toSql(async <T>(text: string, params: unknown[]) => {
       const res = await pool.query(text, params);
       return res.rows as T[];
@@ -194,6 +202,45 @@ async function createPgliteSql(): Promise<Sql> {
 
 let sqlPromise: Promise<Sql> | null = null;
 
+/**
+ * Tools whose safety depends on a durable, cross-instance store: approvals must
+ * survive between the request that asks and the request that approves, and
+ * revoked session ids must be visible to every instance. The embedded PGlite
+ * fallback is in-memory and per-process, so enabling these in production would
+ * silently lose approvals and re-validate logged-out cookies (NABD-203/501).
+ */
+const PERSISTENCE_REQUIRED_ENV_KEYS = [
+  // GitHub write reads GITHUB_TOKEN (github-write.server.ts, tools.server.ts);
+  // NABD_GITHUB_TOKEN is accepted as a deployment alias if a token is wired to it.
+  "GITHUB_TOKEN",
+  "NABD_GITHUB_TOKEN",
+  "NABD_TERMINAL_ENABLED",
+  "NABD_MCP_SERVERS_ALLOWLIST",
+] as const;
+
+/**
+ * Refuse to boot production on the in-memory PGlite fallback when a
+ * write-capable tool is enabled. Development and test keep working unchanged
+ * (single process, no cross-instance exposure).
+ */
+export function assertProductionPersistence(env: NodeJS.ProcessEnv = process.env): void {
+  const cfg = resolveDbConfig(env);
+  if (cfg.backend !== "pglite") return;
+  const isProduction =
+    env.NODE_ENV === "production" ||
+    env.VERCEL === "1" ||
+    env.VERCEL_ENV === "production";
+  if (!isProduction) return;
+  const enabled = PERSISTENCE_REQUIRED_ENV_KEYS.filter((key) => env[key]?.trim());
+  if (enabled.length === 0) return;
+  throw new Error(
+    "[db] Refusing to start: the in-memory PGlite fallback cannot persist approvals " +
+      "or session revocations across instances/restarts, but " +
+      `${enabled.join(", ")} is set. Configure DATABASE_URL (Postgres/Neon) ` +
+      "or disable those tools.",
+  );
+}
+
 async function createSql(): Promise<Sql> {
   if (typeof window !== "undefined") {
     throw new Error(
@@ -201,6 +248,12 @@ async function createSql(): Promise<Sql> {
         "or a server route loader, never from client code.",
     );
   }
+  if (dbConfig.errors.length > 0) {
+    throw new Error(
+      `[db] invalid database configuration: ${dbConfig.errors.join("; ")}`,
+    );
+  }
+  assertProductionPersistence();
   return dbSource === "neon" ? createNeonSql() : createPgliteSql();
 }
 

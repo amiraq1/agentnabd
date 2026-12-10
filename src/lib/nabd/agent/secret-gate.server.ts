@@ -10,7 +10,7 @@ export const GATE_MAX_PR_BODY_BYTES = 16 * 1024;
 export const MIN_ENV_SECRET_LENGTH = 8;
 
 const SENSITIVE_ENV_KEY_RE =
-  /(?:^|_)(?:KEY|TOKEN|SECRET|PASSWORD|PASS|AUTH_TOKEN|AUTH_KEY|AUTH_SECRET|CREDENTIAL|CREDENTIALS|PRIVATE_KEY|API_KEY)$|^DATABASE_URL$/i;
+  /(?:^|_)(?:KEY|TOKEN|TOKENS|SECRET|PASSWORD|PASS|AUTH_TOKEN|AUTH_KEY|AUTH_SECRET|CREDENTIAL|CREDENTIALS|PRIVATE_KEY|API_KEY)$|^(?:DATABASE_URL|POSTGRES_URL|NEON_DATABASE_URL)$/i;
 const PUBLIC_ENV_PREFIX_RE = /^(?:VITE_|NEXT_PUBLIC_|PUBLIC_)/i;
 const BENIGN_NON_SECRET_VALUES = new Set([
   "true",
@@ -34,7 +34,10 @@ const EXPLICIT_SECRET_ENV_KEYS: ReadonlySet<string> = new Set([
   "UPSTASH_REDIS_REST_TOKEN",
   "KV_REST_API_TOKEN",
   "UNOROUTER_API_KEY",
+  "NABD_ACCESS_TOKENS",
   "DATABASE_URL",
+  "POSTGRES_URL",
+  "NEON_DATABASE_URL",
 ]);
 
 const PEM_PRIVATE_KEY_RE = /-----BEGIN\s+(?:[A-Z0-9]+\s+)*PRIVATE\s+KEY-----/i;
@@ -61,7 +64,7 @@ const WORKSPACE_ALLOWED_ROOTS = new Set([
   "README.md",
 ]);
 
-const WORKSPACE_FORBIDDEN_SEGMENT_RE =
+export const WORKSPACE_FORBIDDEN_SEGMENT_RE =
   /^(?:\.env(?:\..*)?|\.git|node_modules|\.grok|\.vercel|.*secret.*|.*credential.*|.*\.pem|.*\.key)$/i;
 
 export class SecretGateBlockedError extends Error {
@@ -188,6 +191,34 @@ export interface SecretEnvEntry {
   value: string;
 }
 
+export function extractMultiUserAccessTokens(raw: string): string[] {
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  const out: string[] = [];
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        for (const v of Object.values(parsed as Record<string, unknown>)) {
+          if (typeof v === "string" && v.trim().length >= MIN_ENV_SECRET_LENGTH) {
+            out.push(v.trim());
+          }
+        }
+      }
+    } catch {
+      /* ignore malformed JSON */
+    }
+    return out;
+  }
+  for (const item of trimmed.split(",")) {
+    const sep = item.indexOf(":");
+    if (sep <= 0) continue;
+    const tok = item.slice(sep + 1).trim();
+    if (tok.length >= MIN_ENV_SECRET_LENGTH) out.push(tok);
+  }
+  return out;
+}
+
 export function collectActiveEnvSecrets(
   env: NodeJS.ProcessEnv = process.env,
 ): SecretEnvEntry[] {
@@ -205,11 +236,21 @@ export function collectActiveEnvSecrets(
 
   for (const [key, val] of Object.entries(env)) {
     if (!val || !isSensitiveSecretEnvKey(key)) continue;
-    if (key.toUpperCase() === "DATABASE_URL") {
+    const upper = key.toUpperCase();
+    if (
+      upper === "DATABASE_URL" ||
+      upper === "POSTGRES_URL" ||
+      upper === "NEON_DATABASE_URL"
+    ) {
       const fullTrimmed = val.trim();
-      push("env:DATABASE_URL", fullTrimmed);
+      push(`env:${upper}`, fullTrimmed);
       for (const piece of extractDatabaseUrlSecrets(fullTrimmed)) {
-        push("env:DATABASE_URL_COMPONENT", piece);
+        push(`env:${upper}_COMPONENT`, piece);
+      }
+    } else if (upper === "NABD_ACCESS_TOKENS") {
+      push("env:NABD_ACCESS_TOKENS", val);
+      for (const tok of extractMultiUserAccessTokens(val)) {
+        push("env:NABD_ACCESS_TOKENS_ENTRY", tok);
       }
     } else {
       push(`env:${key}`, val);
@@ -385,7 +426,62 @@ function decodeBase64Candidate(slice: string, urlSafe: boolean): Buffer | null {
 
 export type SecretScanResult =
   | { ok: true }
-  | { ok: false; rule: string; encoding: "direct" | "base64" | "base64url" };
+  | { ok: false; rule: string; encoding: "direct" | "base64" | "base64url" | "hex" };
+
+/**
+ * NABD-401 — hex-encoded payload detection.
+ *
+ * A secret can leave the workspace hex-encoded just as easily as Base64-encoded
+ * (`echo -n "$TOKEN" | xxd -p`). The Base64 pass cannot see these: a hex string
+ * of even length is alphabet-disjoint from Base64 only by accident, and decoding
+ * it as Base64 yields binary noise. This helper collects candidate hex runs so
+ * the scanner can decode and re-scan them.
+ *
+ * Thresholds are deliberately strict to avoid flagging ordinary hex-looking text
+ * (commit SHAs, colour codes, UUID fragments):
+ *  - even length only (odd-length hex cannot be a byte string),
+ *  - at least 32 hex chars = 16 decoded bytes, which is the shortest plausible
+ *    secret (a 128-bit token); shorter runs are overwhelmingly identifiers,
+ *  - must decode to mostly-printable text, checked by the caller.
+ */
+const HEX_CANDIDATE_RE = /(?<![0-9a-fA-F])[0-9a-fA-F]{32,}(?![0-9a-fA-F])/g;
+
+export const MIN_HEX_CANDIDATE_CHARS = 32;
+
+function extractHexCandidates(text: string): string[] {
+  const candidates = new Set<string>();
+  HEX_CANDIDATE_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = HEX_CANDIDATE_RE.exec(text)) !== null) {
+    const tok = m[0];
+    if (tok.length < MIN_HEX_CANDIDATE_CHARS) continue;
+    if (tok.length % 2 !== 0) continue;
+    candidates.add(tok);
+  }
+  return [...candidates];
+}
+
+/**
+ * Rejects hex runs that decode to something no secret would look like: all-zero
+ * padding, pure identifier-ish lowercase, or high-entropy binary noise. A real
+ * encoded secret decodes to printable text (a token, a key, a JSON blob).
+ */
+function isPlausibleHexPayload(buf: Buffer, utf8: string): boolean {
+  if (buf.length < 16) return false;
+  if (!isDecodedTextPlausible(buf, utf8)) return false;
+  // All one byte value (e.g. "00" repeated) is padding, not a secret.
+  const first = buf[0]!;
+  let uniform = true;
+  for (const byte of buf) {
+    if (byte !== first) {
+      uniform = false;
+      break;
+    }
+  }
+  if (uniform) return false;
+  return true;
+}
+
 
 /**
  * Scan arbitrary text for configured environment secrets (including decomposed
@@ -405,7 +501,7 @@ export function scanTextForSecrets(
   const scanRecursive = (
     input: string,
     depth: number,
-    encoding: "direct" | "base64" | "base64url",
+    encoding: "direct" | "base64" | "base64url" | "hex",
     decodedBuf?: Buffer,
   ): SecretScanResult => {
     const directHit = scanDirectText(input, envEntries, depth > 0, decodedBuf);
@@ -413,6 +509,31 @@ export function scanTextForSecrets(
       return { ok: false, rule: directHit, encoding };
     }
     if (depth >= 2) return { ok: true };
+
+    // NABD-401: hex-encoded payloads. Tried before Base64 because a hex run is
+    // alphabet-exclusive — running it through the Base64 pass would only produce
+    // noise and waste the decode budget.
+    for (const cand of extractHexCandidates(input)) {
+      const buf = Buffer.from(cand, "hex");
+      if (buf.length * 2 !== cand.length) continue;
+      const utf8 = buf.toString("utf8");
+      if (utf8.includes("\ufffd")) continue;
+      if (visited.has(utf8)) continue;
+      if (!isPlausibleHexPayload(buf, utf8)) continue;
+      visited.add(utf8);
+
+      // `utf8` as a substring is deliberately NOT scanned for the raw secret:
+      // the decoded value is the payload, and re-scanning it directly is what
+      // makes `hex(token)` equivalent to `token`.
+      const hexHit = scanDirectText(utf8, envEntries, true, buf);
+      if (hexHit) {
+        return { ok: false, rule: hexHit, encoding: "hex" };
+      }
+      if (depth + 1 < 2 && utf8.length >= 12) {
+        const deeper = scanRecursive(utf8, depth + 1, "hex", buf);
+        if (!deeper.ok) return deeper;
+      }
+    }
 
     const candidates = extractBase64Candidates(input);
     for (const cand of candidates) {
@@ -636,6 +757,144 @@ export async function validateWorkspaceFilesystemPath(
     return { ok: true, targetReal, normalizedPath: normalized };
   } catch {
     return { ok: false, error: "تعذّرت قراءة الملف المطلوب من مساحة العمل" };
+  }
+}
+
+/**
+ * Validate and resolve a working directory inside `workspaceRoot`, blocking `..`,
+ * `.env*`, `.github/workflows/**`, `.git`, forbidden segments, and symlinks at
+ * every path prefix segment via `lstat`.
+ */
+export async function validateWorkspaceDirectoryPath(
+  rawDir: string | undefined,
+  workspaceRoot: string,
+): Promise<
+  | { ok: true; cwdReal: string; rootReal: string; normalizedCwd: string }
+  | { ok: false; errorCode: "invalid_args" | "sensitive_path" | "symlink_blocked"; error: string }
+> {
+  let rootReal: string;
+  try {
+    const rootLink = await lstat(workspaceRoot);
+    if (rootLink.isSymbolicLink()) {
+      return {
+        ok: false,
+        errorCode: "symlink_blocked",
+        error: "ممنوع الخروج من مساحة العمل عبر الروابط الرمزية",
+      };
+    }
+    rootReal = await realpath(workspaceRoot);
+    const rootStat = await stat(rootReal);
+    if (!rootStat.isDirectory()) {
+      return {
+        ok: false,
+        errorCode: "invalid_args",
+        error: "جذر مساحة العمل غير صالح",
+      };
+    }
+  } catch {
+    return {
+      ok: false,
+      errorCode: "invalid_args",
+      error: "تعذّر التحقق من جذر مساحة العمل",
+    };
+  }
+
+  const trimmed = (rawDir ?? ".").trim();
+  if (!trimmed || trimmed === "." || trimmed === "./") {
+    return { ok: true, cwdReal: rootReal, rootReal, normalizedCwd: "." };
+  }
+
+  if (
+    trimmed.includes("\0") ||
+    trimmed.includes("\\") ||
+    hasPathControlChars(trimmed) ||
+    trimmed.startsWith("/") ||
+    trimmed === "~" ||
+    trimmed.startsWith("~/") ||
+    /^[a-zA-Z]:/.test(trimmed) ||
+    trimmed.includes("//")
+  ) {
+    return {
+      ok: false,
+      errorCode: "invalid_args",
+      error: "مسار العمل (cwd) غير صالح: يجب أن يكون مساراً نسبياً داخل مساحة العمل",
+    };
+  }
+
+  const rawSegments = trimmed.split("/").filter(Boolean);
+  if (rawSegments.some((s) => s === "..")) {
+    return {
+      ok: false,
+      errorCode: "invalid_args",
+      error: "ممنوع تجاوز حدود المجلد باستخدام .. في cwd",
+    };
+  }
+
+  let normalized = path.posix.normalize(trimmed);
+  while (normalized.startsWith("./") || normalized.startsWith("/")) {
+    normalized = normalized.replace(/^(?:\.\/|\/)+/, "");
+  }
+  normalized = normalized.replace(/\/+$/, "");
+  if (!normalized || normalized === ".") {
+    return { ok: true, cwdReal: rootReal, rootReal, normalizedCwd: "." };
+  }
+  if (normalized === ".." || normalized.startsWith("../")) {
+    return {
+      ok: false,
+      errorCode: "invalid_args",
+      error: "مسار العمل (cwd) غير صالح بعد التطبيع",
+    };
+  }
+
+  const segments = normalized.split("/").filter(Boolean);
+  if (
+    isSensitiveNormalizedPath(normalized) ||
+    segments.some((s) => WORKSPACE_FORBIDDEN_SEGMENT_RE.test(s))
+  ) {
+    return {
+      ok: false,
+      errorCode: "sensitive_path",
+      error: "ممنوع تعيين مسار العمل داخل .env* أو .github/workflows أو .git",
+    };
+  }
+
+  try {
+    let current = rootReal;
+    for (const seg of segments) {
+      current = path.join(current, seg);
+      const segStat = await lstat(current);
+      if (segStat.isSymbolicLink()) {
+        return {
+          ok: false,
+          errorCode: "symlink_blocked",
+          error: "ممنوع استخدام الروابط الرمزية (symlinks) في cwd",
+        };
+      }
+    }
+    const cwdReal = await realpath(current);
+    const rel = path.relative(rootReal, cwdReal);
+    if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+      return {
+        ok: false,
+        errorCode: "symlink_blocked",
+        error: "ممنوع الخروج من مساحة العمل عبر الروابط الرمزية",
+      };
+    }
+    const st = await stat(cwdReal);
+    if (!st.isDirectory()) {
+      return {
+        ok: false,
+        errorCode: "invalid_args",
+        error: "المسار المحدد في cwd ليس مجلداً",
+      };
+    }
+    return { ok: true, cwdReal, rootReal, normalizedCwd: normalized };
+  } catch {
+    return {
+      ok: false,
+      errorCode: "invalid_args",
+      error: "تعذّر التحقق من مجلد العمل المطلوب",
+    };
   }
 }
 

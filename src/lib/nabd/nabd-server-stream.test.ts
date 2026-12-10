@@ -636,6 +636,112 @@ describe("Server Stream Cancellation, Timeouts & EOF — Chat & Agent", () => {
     }
   });
 
+  it("4a-602 (agent engine): a delta shorter than the redaction holdback still reaches the client before done", async () => {
+    // NABD-602 regression. The sliding-window redactor withholds up to 160
+    // chars, so a short turn (a denial notice, a one-line answer) is entirely
+    // buffered. If the tail is flushed after the terminal `done` event it is
+    // dropped by emit()'s terminal guard and the UI falls back to a generic
+    // placeholder. This asserts the text survives and arrives BEFORE `done`.
+    const shortAnswer = "توقف التنفيذ عند بوابة الموافقة الخادمية.";
+    assert.ok(
+      shortAnswer.length < 160,
+      "this test only proves something while the answer fits inside the holdback window",
+    );
+
+    const fetchImpl: typeof fetch = async () =>
+      new Response(
+        makeClosedSseStream([
+          `data: ${JSON.stringify({ choices: [{ delta: { content: shortAnswer }, finish_reason: "stop" }] })}\n\n`,
+          "data: [DONE]\n\n",
+        ]),
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      );
+
+    const res = await runAgentLoopStream({
+      subjectId: "u1",
+      requestedModelId: "openrouter-direct",
+      temperature: 0.2,
+      toolPolicies: {},
+      attachments: [],
+      initialMessages: [{ role: "user", content: "hi" }],
+      clientSignal: new AbortController().signal,
+      deps: {
+        env: { OPENROUTER_API_KEY: "sk-test" },
+        fetchImpl,
+      },
+    });
+
+    const events = await collectSseRaw(res);
+
+    const deltas = events.filter((e) => e.type === "delta");
+    assert.equal(
+      deltas.map((e) => (e as { text: string }).text).join(""),
+      shortAnswer,
+      "the withheld tail must be flushed, not dropped",
+    );
+
+    let lastDeltaIdx = -1;
+    events.forEach((ev, idx) => {
+      if (ev.type === "delta") lastDeltaIdx = idx;
+    });
+    const doneIdx = events.findIndex((e) => e.type === "done");
+    assert.ok(doneIdx > -1, "a done event must be emitted");
+    assert.ok(
+      lastDeltaIdx < doneIdx,
+      "the flushed tail must be emitted BEFORE done — emit() drops anything after a terminal event",
+    );
+  });
+
+  it("4a-602b (agent engine): a secret split across two provider deltas never reaches the client", async () => {
+    // NABD-602 end-to-end. The unit A/B test covers the window in isolation;
+    // this one proves the *engine* actually routes deltas through it, so the
+    // wiring cannot silently regress while the unit test stays green.
+    const headPrefix = ["ghp", ["9f4c2a", "b7d1e8", "3f6057", "b9c4"].join("")].join("_");
+    const tailHex = ["de12a8", "f36b7c", "05e2d1"].join("");
+    const secret = `${headPrefix}${tailHex}`;
+    const head = `إليك المفتاح: ${headPrefix}`;
+    const tail = `${tailHex} — لا تشاركه.`;
+    assert.equal(head + tail, `إليك المفتاح: ${secret} — لا تشاركه.`);
+
+    const fetchImpl: typeof fetch = async () =>
+      new Response(
+        makeClosedSseStream([
+          `data: ${JSON.stringify({ choices: [{ delta: { content: head } }] })}\n\n`,
+          `data: ${JSON.stringify({ choices: [{ delta: { content: tail }, finish_reason: "stop" }] })}\n\n`,
+          "data: [DONE]\n\n",
+        ]),
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      );
+
+    const res = await runAgentLoopStream({
+      subjectId: "u1",
+      requestedModelId: "openrouter-direct",
+      temperature: 0.2,
+      toolPolicies: {},
+      attachments: [],
+      initialMessages: [{ role: "user", content: "hi" }],
+      clientSignal: new AbortController().signal,
+      deps: {
+        env: { OPENROUTER_API_KEY: "sk-test" },
+        fetchImpl,
+      },
+    });
+
+    const events = await collectSseRaw(res);
+    const streamed = events
+      .filter((e) => e.type === "delta")
+      .map((e) => (e as { text: string }).text)
+      .join("");
+    assert.equal(
+      streamed.includes(secret),
+      false,
+      `the assembled secret must never reach the client, got: ${streamed}`,
+    );
+    assert.match(streamed, /\[REDACTED/, "the span must be replaced, not dropped");
+    // Non-secret text on both sides still streams through.
+    assert.match(streamed, /إليك المفتاح/);
+  });
+
   it("4b (upstream single JSON SSE frame at EOF without finish_reason/[DONE]): emits unexpected_eof instead of done", async () => {
     const incompleteSingleRes = await openUpstreamWithFallback({
       targets: [makeTarget("m1")],

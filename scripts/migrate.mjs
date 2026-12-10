@@ -2,9 +2,15 @@
 /**
  * Deploy-time database migrator (node-postgres, `pg`).
  *
- * Runs during `npm run build` — on every Vercel deploy — applying pending files
- * in ../migrations to DATABASE_URL. Each file is applied in one transaction and
- * recorded in a `_migrations` table, so it runs once and is safe to re-run.
+ * Runs during `npm run release` (`db:migrate`) as a standalone release step — applying pending files
+ * in ../migrations to DATABASE_URL. All pending files are applied inside ONE
+ * transaction, together with their `_migrations` bookkeeping rows, so either the
+ * whole batch lands or none of it does; `pg_advisory_xact_lock` keeps concurrent
+ * deployers from interleaving. Each file is recorded in `_migrations` once it
+ * succeeds, so re-runs skip it.
+ *
+ * The connection is borrowed from a `pg.Pool` of size 1 and released in a
+ * `finally` block; `pool.end()` follows in the caller.
  *
  * The read is RECURSIVE (migrations/**), so the auth schema shipped in
  * migrations/auth/0001_auth.sql is applied without being moved into the top
@@ -93,13 +99,23 @@ export async function applyMigrationsWithClient(
 }
 
 async function main() {
-  const databaseUrl = process.env.DATABASE_URL;
-  if (!databaseUrl) {
+  const dbEnvKeys = ["DATABASE_URL", "POSTGRES_URL", "NEON_DATABASE_URL"];
+  const configured = dbEnvKeys
+    .map((key) => ({ key, value: process.env[key]?.trim() }))
+    .filter((entry) => Boolean(entry.value));
+  if (configured.length === 0) {
     console.log(
       "[migrate] DATABASE_URL not set — skipping (the PGLite fallback migrates itself).",
     );
     return;
   }
+  const distinct = new Set(configured.map((entry) => entry.value));
+  if (distinct.size > 1) {
+    throw new Error(
+      `Conflicting database URLs configured (${configured.map((e) => e.key).join(", ")}); configure exactly one.`,
+    );
+  }
+  const databaseUrl = configured[0].value;
 
   const entries = await listMigrationFiles(migrationsDir);
   // An app with no schema of its own must not pay for a database connection.
